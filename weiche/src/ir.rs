@@ -19,7 +19,7 @@ pub use snapshot::{
     Binding, ForwardingPolicy, GatewaySnapshot, Listener, PublishedSnapshot, Revision,
     SocketRoutes,
 };
-pub use tls::{BackendTls, ServerTls};
+pub use tls::{BackendTls, ServerTls, SubjectAltName};
 pub use transport::{
     SniRoutes, StreamListener, StreamRoute, TlsSocket, Transport, weighted_by,
 };

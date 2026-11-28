@@ -1,21 +1,26 @@
 //! resolve listener certificates and Service TLS policies against the local stores.
 //! terminating HTTPS listeners use one kubernetes.io/tls Secret with tls.crt and tls.key.
 //! cross-namespace references require a ReferenceGrant from the Secret namespace.
-//! a BackendTLSPolicy selects a Service or named port, its DNS identity and either
+//! a BackendTLSPolicy selects a Service or named port, its SNI and peer identities, and either
 //! one ConfigMap containing ca.crt or the process's system trust store.
 use super::{
-    super::ir::{BackendTls, Protocol, RefError, ServerTls},
+    super::ir::{BackendTls, Protocol, RefError, ServerTls, SubjectAltName},
     GatewayStores,
 };
 use compio::tls::rustls::pki_types::{CertificateDer, DnsName, pem::PemObject};
 use k8s_openapi::api::core::v1::Service;
 use kube::{ResourceExt, runtime::reflector::ObjectRef};
+use regex::Regex;
 use std::{
     collections::HashMap,
-    sync::{Arc, OnceLock},
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::{Arc, LazyLock, OnceLock},
 };
 use weiche_gtwapi::v1::{
-    backendtlspolicies::BackendTlsPolicy,
+    backendtlspolicies::{
+        BackendTlsPolicy, BackendTlsPolicyValidationSubjectAltNames as San,
+        BackendTlsPolicyValidationSubjectAltNamesType as SanType,
+    },
     gateways::{GatewayListeners, GatewayListenersTlsMode},
 };
 
@@ -198,6 +203,78 @@ impl Policies {
     }
 }
 
+/// check the RFC 3986 components of a URI identity without normalizing its bytes.
+fn absolute_uri(value: &str) -> bool {
+    // an absolute identity needs a scheme and a nonempty scheme-specific part.
+    // percent escapes and the query and fragment delimiters are significant.
+    static URI: LazyLock<Regex> = LazyLock::new(|| {
+        let pchar = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})";
+        let path = format!(r"(?:{pchar}|/)*");
+        let query = format!(r"(?:{pchar}|[/?])*");
+        Regex::new(&format!(
+            r"\A[A-Za-z][A-Za-z0-9+.-]*:(?<part>(?://(?<authority>[^/?#]*))?{path}(?:\?{query})?(?:#{query})?)\z"
+        )).expect("static URI grammar")
+    });
+    // gateway API requires a DNS name or IP address in hierarchical authorities.
+    static AUTHORITY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\A(?:(?:[A-Za-z0-9._~!$&'()*+,;=:-]|%[0-9A-Fa-f]{2})*@)?",
+            r"(?<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]*)?\z",
+        ))
+        .expect("static URI authority grammar")
+    });
+    let Some(uri) = URI.captures(value) else { return false };
+    let Some(authority) = uri.name("authority") else {
+        return !uri["part"].is_empty();
+    };
+    let Some(authority) = AUTHORITY.captures(authority.as_str()) else { return false };
+    let host = &authority["host"];
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(ip) => ip.parse::<Ipv6Addr>().is_ok(),
+        None => host.parse::<Ipv4Addr>().is_ok() || DnsName::try_from(host).is_ok(),
+    }
+}
+
+/// resolve the tagged identity without allowing an invalid entry to widen trust.
+fn subject_alt_name(san: &San) -> Result<SubjectAltName, TlsError> {
+    // the CRD treats an empty unused member of this tagged union as absent.
+    let hostname = san.hostname.as_deref().filter(|v| !v.is_empty());
+    let uri = san.uri.as_deref().filter(|v| !v.is_empty());
+    match (&san.r#type, hostname, uri) {
+        (SanType::Hostname, Some(host), None) => {
+            // the wildcard, when present, occupies a complete leftmost DNS label.
+            let wildcard = host.strip_prefix("*.");
+            let dns = DnsName::try_from(wildcard.unwrap_or(host))
+                .map_err(|_| {
+                    TlsError::new(
+                        "Invalid",
+                        "subjectAltNames hostname must be a DNS name",
+                    )
+                })?
+                .to_owned();
+            Ok(if wildcard.is_some() {
+                SubjectAltName::Wildcard(dns)
+            } else {
+                SubjectAltName::Hostname(dns)
+            })
+        }
+        (SanType::Uri, None, Some(uri)) => {
+            // keep the validated spelling for exact URI SAN matching.
+            if !absolute_uri(uri) {
+                return Err(TlsError::new(
+                    "Invalid",
+                    "subjectAltNames URI must be absolute",
+                ));
+            }
+            Ok(SubjectAltName::Uri(uri.to_owned()))
+        }
+        _ => Err(TlsError::new(
+            "Invalid",
+            "subjectAltNames must supply the value selected by type",
+        )),
+    }
+}
+
 /// construct a verifier only from the trust source selected by the policy.
 fn policy_tls(
     stores: &GatewayStores,
@@ -206,21 +283,25 @@ fn policy_tls(
     protocol: Protocol,
 ) -> Result<BackendTls, TlsError> {
     let validation = &policy.spec.validation;
+    // additional targets and implementation-specific options cannot be enforced.
     if policy.spec.target_refs.len() != 1
         || policy.spec.options.as_ref().is_some_and(|opts| !opts.is_empty())
-        || validation
-            .subject_alt_names
-            .as_ref()
-            .is_some_and(|names| !names.is_empty())
     {
         return Err(TlsError::new(
             "Invalid",
-            "supported policies have one Service target, hostname validation and default options",
+            "supported policies have one Service target and default options",
         ));
     }
     let hostname = DnsName::try_from(validation.hostname.as_str()).map_err(|_| {
         TlsError::new("Invalid", "validation.hostname must be a DNS hostname")
     })?;
+    // a supplied list must authorize at least one identity. an empty list must
+    // not silently grant access using the SNI hostname.
+    let names: Arc<[_]> = match validation.subject_alt_names.as_deref() {
+        None => Arc::default(),
+        Some([]) => return Err(TlsError::new("Invalid", "subjectAltNames is empty")),
+        Some(names) => names.iter().map(subject_alt_name).collect::<Result<_, _>>()?,
+    };
     let refs = validation.ca_certificate_refs.as_deref().unwrap_or_default();
     match (refs, validation.well_known_ca_certificates.as_deref().unwrap_or("")) {
         ([reference], "") => {
@@ -256,7 +337,7 @@ fn policy_tls(
             let roots = CertificateDer::pem_slice_iter(pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| invalid("malformed PEM"))?;
-            BackendTls::new(hostname, &roots, protocol, Arc::default())
+            BackendTls::new(hostname, &roots, protocol, names)
                 .map_err(|e| invalid(&e.to_string()))
         }
         ([], "System") => {
@@ -264,7 +345,7 @@ fn policy_tls(
             static ROOTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
             let roots =
                 ROOTS.get_or_init(|| rustls_native_certs::load_native_certs().certs);
-            BackendTls::new(hostname, roots, protocol, Arc::default())
+            BackendTls::new(hostname, roots, protocol, names)
                 .map_err(|e| TlsError::new("Invalid", e.to_string()))
         }
         _ => Err(TlsError::new(
