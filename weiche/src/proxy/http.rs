@@ -4,6 +4,7 @@ mod body;
 mod cors;
 mod filter;
 mod replay;
+mod retry;
 mod router;
 pub mod server;
 pub mod wire;
@@ -277,9 +278,8 @@ impl ProxyService {
             access.service_name = backend.service_name.clone();
         }
         let filters = &backend.filters;
-        let key = backend.cluster.select().ok_or(ProxyError::NoEndpoints)?;
-        let endpoint = self.pool.endpoint(key).ok_or(ProxyError::NoEndpoints)?;
-        let mut upgrade = Upgrade::request(&mut request, endpoint.key.protocol)?;
+        let cluster = &backend.cluster;
+        let upgrade = Upgrade::request(&mut request, cluster.spec.protocol)?;
         let (mut request, body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
             &mut request,
@@ -298,7 +298,7 @@ impl ProxyService {
         prepare_request(
             &mut request,
             authority,
-            &endpoint.key,
+            &cluster.spec,
             listener.tls,
             selection.grpc,
             trailers,
@@ -307,16 +307,9 @@ impl ProxyService {
         if let Some(upgrade) = &upgrade {
             upgrade.restore(&mut request.headers);
         }
-        let mut request = Some(Request::from_parts(request, body));
-        let address = endpoint.key.address;
-        if let Some(access) = access {
-            access.forwarding(&endpoint.key);
-        }
-        let mut exchange = self
-            .pool
-            .send(endpoint, &mut request, &mut upgrade, selection.budget, true)
-            .await
-            .map_err(|error| ProxyError::backend(address, error))?;
+        let request = Request::from_parts(request, body);
+        let mut exchange =
+            self.dispatch(cluster, request, upgrade, selection, access).await?;
         strip_hop_headers(exchange.response.headers_mut());
         Ok(exchange)
     }

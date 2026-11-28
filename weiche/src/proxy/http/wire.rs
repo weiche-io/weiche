@@ -1,6 +1,9 @@
 //! translate HTTP wire formats and produce local HTTP and gRPC responses.
 use super::super::super::log;
-use super::super::{super::ir::Protocol, admission::EndpointKey, up::Exchange};
+use super::super::{
+    super::ir::{ClusterSpec, Protocol},
+    up::Exchange,
+};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, Version, header,
     request::Parts,
@@ -47,13 +50,17 @@ pub fn is_grpc<B>(request: &Request<B>) -> bool {
             })
 }
 
+/// identify the deadline error shared by upstream dispatch and backoff.
+pub fn timed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+}
+
 impl ProxyError {
     /// distinguish an expired dispatch from a failed backend transport.
     pub fn backend(address: SocketAddr, error: anyhow::Error) -> Self {
-        if error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
-        {
+        if timed_out(&error) {
             Self::Timeout
         } else {
             log!(
@@ -170,7 +177,7 @@ pub fn normalize_authority<B>(request: &mut Request<B>) -> Result<Authority, Pro
 pub fn prepare_request(
     request: &mut Parts,
     authority: Authority,
-    endpoint: &EndpointKey,
+    backend: &ClusterSpec,
     downstream_tls: bool,
     grpc: bool,
     trailers: bool,
@@ -184,7 +191,7 @@ pub fn prepare_request(
     uri.path_and_query = path.or(uri.path_and_query);
     uri.path_and_query
         .get_or_insert_with(|| PathAndQuery::from_static("/"));
-    match endpoint.protocol {
+    match backend.protocol {
         Protocol::Http1 => {
             // an HTTP/3 upload can carry data or trailers without declaring its length.
             // keep polling through FIN even after the advertised length has arrived.
@@ -209,7 +216,7 @@ pub fn prepare_request(
             // encode authority once; some HTTP/2 servers reject a duplicate Host field.
             headers.remove(header::HOST);
             if grpc || uri.scheme.is_none() {
-                let tls = if grpc { endpoint.tls.is_some() } else { downstream_tls };
+                let tls = if grpc { backend.tls.is_some() } else { downstream_tls };
                 uri.scheme = Some(if tls { Scheme::HTTPS } else { Scheme::HTTP });
             }
             uri.authority = Some(authority);

@@ -2826,6 +2826,7 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

@@ -40,6 +40,15 @@ impl Deadlines {
             .min()
     }
 
+    /// charge the backoff to the overall request or default header deadline.
+    pub async fn backoff(self, delay: Duration) -> anyhow::Result<()> {
+        self.dispatch(self.request, async {
+            runtime::time::sleep(delay).await;
+            Ok(())
+        })
+        .await
+    }
+
     /// wait for response headers, giving an expired deadline precedence over a body error.
     pub async fn dispatch<T>(
         self,
