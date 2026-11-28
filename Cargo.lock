@@ -2842,6 +2842,7 @@ dependencies = [
  "ring",
  "rmp-serde",
  "rustls-native-certs",
+ "rustls-webpki",
  "send_wrapper",
  "serde",
  "serde_json",

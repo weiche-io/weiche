@@ -256,7 +256,7 @@ fn policy_tls(
             let roots = CertificateDer::pem_slice_iter(pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| invalid("malformed PEM"))?;
-            BackendTls::new(hostname, &roots, protocol)
+            BackendTls::new(hostname, &roots, protocol, Arc::default())
                 .map_err(|e| invalid(&e.to_string()))
         }
         ([], "System") => {
@@ -264,7 +264,7 @@ fn policy_tls(
             static ROOTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
             let roots =
                 ROOTS.get_or_init(|| rustls_native_certs::load_native_certs().certs);
-            BackendTls::new(hostname, roots, protocol)
+            BackendTls::new(hostname, roots, protocol, Arc::default())
                 .map_err(|e| TlsError::new("Invalid", e.to_string()))
         }
         _ => Err(TlsError::new(
