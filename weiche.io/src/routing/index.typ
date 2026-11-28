@@ -90,8 +90,8 @@ default `1`; `weight: 0` disables a backend) and the following filters:
   `exposeHeaders`, `allowCredentials`, and `maxAge` (default `5` seconds).
 
 `RequestRedirect` and `URLRewrite` cannot be combined on the same rule or
-between a rule and its backend filters (`IncompatibleFilters`). Rule-level
-`retry` and `RequestMirror` are not currently supported.
+between a rule and its backend filters (`IncompatibleFilters`). Weiche rejects
+the `RequestMirror` filter.
 
 == Timeouts
 
@@ -99,6 +99,26 @@ between a rule and its backend filters (`IncompatibleFilters`). Rule-level
 `timeouts.backendRequest` (per-backend attempt budget) using `ms`, `s`, `m`, and
 `h` units. A value of `0s` disables the corresponding timeout. When omitted, the
 proxy enforces a default 10-second response-header timeout.
+
+== Retries
+
+An `HTTPRoute` rule can set `retry.attempts` to the maximum number of
+additional attempts. The default is one when `retry` is present. An explicit
+zero disables retries. `retry.codes` lists the backend HTTP responses that
+authorize replay, for example `[502, 503]`. Choose codes that indicate the
+backend can safely repeat the operation for every method matched by the rule.
+
+Each retry selects an endpoint of the same weighted Service. A failed dial
+leaves the original upload available for any method. After dispatch, Weiche
+can replay a complete payload of up to 32 KiB along with its trailing fields.
+An early response to an unfinished upload goes straight to the client.
+HTTP/2 stream refusal also permits replay. A backend timeout after dispatch
+permits replay only for an idempotent method.
+
+`retry.backoff` sets a fixed delay between attempts and defaults to `25ms`.
+Each attempt gets a fresh `timeouts.backendRequest` budget. The initial
+attempt, backoff and retries all count toward `timeouts.request`. Expiry
+before response headers produces HTTP 504.
 
 == Upstream protocols (`appProtocol`)
 
@@ -274,8 +294,11 @@ certificate verification when Weiche connects to an upstream `Service`.
 - A `BackendTLSPolicy` must reside in the same namespace as its target `Service`
   and specify a single `targetRefs` entry (`group: ""`, `kind: Service`, with
   optional `sectionName` matching a named `Service` port).
-- `validation.hostname` must be a valid DNS hostname used for SNI and
-  certificate verification.
+- `validation.hostname` supplies the upstream SNI and the default certificate
+  identity. Set `validation.subjectAltNames` to authenticate against an explicit
+  list of DNS or URI identities. The leaf certificate must match at least one
+  entry and chain to a configured root. A peer identity mismatch fails the
+  handshake while the valid policy remains `Accepted`.
 - Provide trust roots via either a single same-namespace `ConfigMap` in
   `validation.caCertificateRefs` containing `ca.crt` (in `data` or
   `binaryData`), or `validation.wellKnownCACertificates: System` to use the
@@ -299,6 +322,9 @@ spec:
       sectionName: https
   validation:
     hostname: api-v2.apps.svc.cluster.local
+    subjectAltNames:
+      - type: URI
+        uri: spiffe://example.com/ns/apps/sa/api-v2
     caCertificateRefs:
       - group: ""
         kind: ConfigMap

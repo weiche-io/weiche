@@ -290,10 +290,12 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
   `HTTPRoute303RedirectStatusCode`, `HTTPRoute307RedirectStatusCode`,
   `HTTPRoute308RedirectStatusCode`, `HTTPRouteResponseHeaderModification`,
   `HTTPRouteBackendRequestHeaderModification`, `HTTPRouteBackendProtocolH2C`,
-  `HTTPRouteBackendProtocolWebSocket`.
+  `HTTPRouteBackendProtocolWebSocket`, `HTTPRouteRetryCodes`,
+  `HTTPRouteRetryConnectionError`.
 - *GRPCRoute*: `GRPCRoute`, `GRPCRouteNamedRouteRule`,
   `GRPCRouteRequestHeaderModifier`.
-- *Layer 4 & TLS*: `TLSRoute`, `TCPRoute`, `UDPRoute`, `BackendTLSPolicy`.
+- *Layer 4 & TLS*: `TLSRoute`, `TCPRoute`, `UDPRoute`, `BackendTLSPolicy`,
+  `BackendTLSPolicySANValidation`.
 
 == Current limitations
 
@@ -303,11 +305,10 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
 - Gateway-wide `Gateway.spec.tls` options are not supported.
 - `TLS` listeners support `Passthrough` mode only; `HTTPS` listeners support
   `Terminate` mode with a single `kubernetes.io/tls` `Secret`.
-- `HTTPRoute` rule `retry` and `RequestMirror` filters are not supported.
+- Weiche rejects the `RequestMirror` filter.
 - `BackendTLSPolicy` supports a single `Service` target, DNS
   `validation.hostname`, and either one same-namespace CA `ConfigMap` (`ca.crt`)
-  or `wellKnownCACertificates: System` (`subjectAltNames` and custom `options`
-  are not supported).
+  or `wellKnownCACertificates: System`. Policies must use the default `options`.
 
 = Status conditions <status-conditions>
 
