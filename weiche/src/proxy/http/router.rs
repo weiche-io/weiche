@@ -1,8 +1,8 @@
 //! select HTTP routes by hostname, path, method, headers and query parameters.
 use super::super::{
     super::ir::{
-        Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Route, RouteAction,
-        ValueMatch, hostname_matches, weighted_by,
+        Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Retry, Route,
+        RouteAction, ValueMatch, hostname_matches, weighted_by,
     },
     admission::Cluster,
     up::Deadlines,
@@ -40,6 +40,8 @@ pub struct Selection {
     pub cors: Option<cors::Decision>,
     /// request and attempt deadlines.
     pub budget: Deadlines,
+    /// retry policy retained with the selected weighted backend.
+    pub retry: Option<Arc<Retry>>,
 }
 
 /// the weighted Service reference chosen for this request.
@@ -277,6 +279,7 @@ impl Router {
                     action: RouteAction {
                         filters: route.action.filters.clone(),
                         timeouts: route.action.timeouts,
+                        retry: route.action.retry.clone(),
                         backends: route
                             .action
                             .backends
@@ -361,6 +364,7 @@ impl Router {
             rule: action.filters.clone(),
             backend,
             cors,
+            retry: action.retry.clone(),
             budget: Deadlines::new(start, action.timeouts, header_timeout),
         })
     }

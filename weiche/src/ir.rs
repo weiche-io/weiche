@@ -12,7 +12,7 @@ pub use backend::{
 };
 pub use cors::{Cors, Origin};
 pub use route::{
-    Backend, Filters, HeaderChange, PathModifier, Redirect, Route, RouteAction,
+    Backend, Filters, HeaderChange, PathModifier, Redirect, Retry, Route, RouteAction,
     RouteHost, Timeouts, hostname_matches,
 };
 pub use snapshot::{
