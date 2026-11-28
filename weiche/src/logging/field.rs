@@ -9,7 +9,7 @@ pub trait Argument {
     type Encoded<'a>
     where
         Self: 'a;
-    /// prepare the value for its text or JSON placeholder.
+    /// prepare the value for its JSON placeholder.
     fn argument(&self) -> Self::Encoded<'_>;
 }
 

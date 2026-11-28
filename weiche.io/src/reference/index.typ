@@ -75,9 +75,6 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [Grace period before killing the controller pod on shutdown.],
 
   [`controller.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
-  [`controller.log.format`],
-  [`text`],
-  [Log format (`text` or `json`) passed via `WEICHE_LOG_FORMAT`.],
 
   [`controller.nodeSelector`, `tolerations`, `affinity`,
     `topologySpreadConstraints`, `priorityClassName`],
@@ -122,9 +119,6 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [Resource requests and limits for each proxy container.],
 
   [`proxy.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
-  [`proxy.log.format`],
-  [`text`],
-  [Log format (`text` or `json`) passed via `WEICHE_LOG_FORMAT`.],
 
   [`proxy.nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`,
     `priorityClassName`],
@@ -194,7 +188,6 @@ The `weiche` binary exposes three subcommands:
   columns: 3,
   table.header([Variable], [Default], [Description]),
   [`RUST_LOG`], [`info`], [Log filter for controller and proxy, including per-target overrides.],
-  [`WEICHE_LOG_FORMAT`], [`text`], [Log output format: `text` or `json`.],
   [`WEICHE_WORKERS`],
   [Available CPU parallelism],
   [Positive integer pinning the number of `compio` worker threads in
@@ -229,7 +222,7 @@ method, original path (without the query string), HTTP version, and status.
 `duration_us` measures the interval from request headers to response selection.
 A stream that ends before response selection has a null status.
 
-Access events follow `WEICHE_LOG_FORMAT` and are enabled at the default
+The controller and proxy write one JSON object per log line. Access events are enabled at the default
 `info` level. Set `RUST_LOG=info,weiche::access=off` to keep operational logs
 only. Each producer thread has a bounded insomnilog queue. When it fills,
 new records are dropped and the backend reports the total at shutdown.

@@ -1,8 +1,7 @@
 //! enqueue application and dependency logs on the calling thread's insomnilog queue.
-use anyhow::bail;
 use insomnilog::{ConsoleSink, LogLevel, Logger, PatternFormatter, ShutdownGuard};
 use std::{
-    env, io,
+    io,
     sync::{Arc, OnceLock},
 };
 /// apply the existing target and span filters to native insomnilog events.
@@ -15,16 +14,8 @@ pub use insomnilog::{log_debug, log_error, log_info, log_warn};
 mod field;
 pub use field::{Argument, Timestamp};
 
-/// process-wide output settings, installed before starting any runtime.
-pub struct Output {
-    /// logger shared by producers, each of which owns a separate queue.
-    pub logger: Arc<Logger>,
-    /// select the structured template for application events.
-    pub json: bool,
-}
-
-/// absent when library callers have not installed a logging backend.
-pub static OUTPUT: OnceLock<Output> = OnceLock::new();
+/// logger shared by producers, absent until a backend is installed.
+pub static LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
 
 /// enqueue a named event, evaluating fields once and only when its filter matches.
 #[macro_export]
@@ -38,27 +29,20 @@ macro_rules! log {
     };
     (@emit $level:ident $emit:ident, target: $target:expr, $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
         if $crate::logging::event_enabled!(target: $target, $crate::logging::Level::$level, message $(, $key)*)
-            && let Some(output) = $crate::logging::OUTPUT.get()
+            && let Some(logger) = $crate::logging::LOGGER.get()
         {
             use $crate::logging::Argument as _;
             let timestamp = $crate::logging::Timestamp::now();
             // bind arguments once since insomnilog sizes each value before copying it.
             let ($($key,)*) = ($($value,)*);
             $(let $key = $key.argument();)*
-            if output.json {
-                let message = $message.argument();
-                let target = $target.argument();
-                $crate::logging::$emit!(output.logger, concat!(
-                    r#"{"timestamp":"{}","level":""#, stringify!($level),
-                    r#"","target":{},"fields":{"message":{}"#,
-                    $(r#",""#, stringify!($key), r#"":{}"#,)* "}}"
-                ), timestamp, target, message $(, $key)*);
-            } else {
-                $crate::logging::$emit!(output.logger, concat!(
-                    "{} ", stringify!($level), " ", $target, ": {}"
-                    $(, " ", stringify!($key), "={}")*
-                ), timestamp, $message $(, $key)*);
-            }
+            let message = $message.argument();
+            let target = $target.argument();
+            $crate::logging::$emit!(logger, concat!(
+                r#"{"timestamp":"{}","level":""#, stringify!($level),
+                r#"","target":{},"fields":{"message":{}"#,
+                $(r#",""#, stringify!($key), r#"":{}"#,)* "}}"
+            ), timestamp, target, message $(, $key)*);
         }
     }};
 }
@@ -92,36 +76,26 @@ impl io::Write for &DependencyWriter {
 
 /// register a supervised thread before it begins handling requests or watch events.
 pub fn prepare_thread() {
-    if OUTPUT.get().is_some() {
+    if LOGGER.get().is_some() {
         insomnilog::preallocate_thread();
     }
 }
 
 /// start the backend and retain its shutdown guard until the process role returns.
 pub fn init() -> anyhow::Result<ShutdownGuard> {
-    let json = match env::var("WEICHE_LOG_FORMAT").as_deref() {
-        Ok("json") => true,
-        Ok("text" | "") | Err(env::VarError::NotPresent) => false,
-        Ok(other) => bail!("unsupported WEICHE_LOG_FORMAT: {other}"),
-        Err(env::VarError::NotUnicode(_)) => {
-            bail!("WEICHE_LOG_FORMAT must be valid UTF-8")
-        }
-    };
     let guard = insomnilog::start(Default::default())?;
     let sink =
         Arc::new(ConsoleSink::new(PatternFormatter::new("{message}")?, LogLevel::Trace));
     let logger = insomnilog::create_logger("weiche", vec![sink], LogLevel::Trace)?;
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let subscriber = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
+        .json()
         .with_env_filter(filter)
-        .with_writer(DependencyWriter(logger.clone()));
-    if json {
-        subscriber.json().try_init().map_err(anyhow::Error::msg)?;
-    } else {
-        subscriber.try_init().map_err(anyhow::Error::msg)?;
-    }
-    OUTPUT.get_or_init(|| Output { logger, json });
+        .with_writer(DependencyWriter(logger.clone()))
+        .try_init()
+        .map_err(anyhow::Error::msg)?;
+    LOGGER.get_or_init(|| logger);
     insomnilog::preallocate_thread();
     Ok(guard)
 }

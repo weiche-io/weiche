@@ -4,9 +4,6 @@
 {{- if and (ne $port nil) (or (lt (int $port) 1) (gt (int $port) 65535)) -}}
 {{- fail "proxy.http3.advertisedPort must be between 1 and 65535" -}}
 {{- end -}}
-{{- if not (has $p.log.format (list "text" "json")) -}}
-{{- fail "proxy.log.format must be text or json" -}}
-{{- end -}}
 {{- $extra := dict -}}
 {{- range $p.extraEnv -}}
 {{- if has .name (list "POD_UID" "WEICHE_SNAPSHOT" "WEICHE_PROVISIONER_BINDING" "WEICHE_HTTP3" "WEICHE_HTTP3_PORT") -}}
@@ -73,10 +70,6 @@ spec:
         {{- if and $p.log.level (not (hasKey $extra "RUST_LOG")) }}
         - name: RUST_LOG
           value: {{ $p.log.level | quote }}
-        {{- end }}
-        {{- if and $p.log.format (not (hasKey $extra "WEICHE_LOG_FORMAT")) }}
-        - name: WEICHE_LOG_FORMAT
-          value: {{ $p.log.format | quote }}
         {{- end }}
         {{- with $p.extraEnv }}
         {{- toYaml . | nindent 8 }}

@@ -36,7 +36,6 @@ controller:
   terminationGracePeriodSeconds: 10
   log:
     level: info
-    format: text
   extraEnv: []
 
 proxy:
@@ -64,7 +63,6 @@ proxy:
   podAnnotations: {}
   log:
     level: info
-    format: text
   extraEnv: []
   service:
     type: ClusterIP
