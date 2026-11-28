@@ -74,7 +74,7 @@ pub fn response(exchange: &mut Exchange, version: Version, selection: Selection)
     let backend_changes = selection
         .backend
         .as_ref()
-        .map_or(&[][..], |(_, filters)| filters.response_headers.as_slice());
+        .map_or(&[][..], |backend| backend.filters.response_headers.as_slice());
     if !backend_changes.is_empty() || !selection.rule.response_headers.is_empty() {
         modify(headers, backend_changes);
         modify(headers, &selection.rule.response_headers);

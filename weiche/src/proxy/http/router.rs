@@ -35,11 +35,21 @@ pub struct Selection {
     /// listener rule and its response filters.
     pub rule: Arc<Filters>,
     /// selected target and backend-specific filters.
-    pub backend: Option<(Rc<Cluster>, Arc<Filters>)>,
+    pub backend: Option<SelectedBackend>,
     /// cross-origin decision made before request filters or upstream forwarding.
     pub cors: Option<cors::Decision>,
     /// request and attempt deadlines.
     pub budget: Deadlines,
+}
+
+/// the weighted Service reference chosen for this request.
+pub struct SelectedBackend {
+    /// round-robin state shared across references to the same endpoints.
+    pub cluster: Rc<Cluster>,
+    /// transformations configured on this reference.
+    pub filters: Arc<Filters>,
+    /// name to report even when the Service has no ready endpoints.
+    pub service_name: Option<Arc<str>>,
 }
 
 /// decoded first values, borrowing from the URI when no unescaping is necessary.
@@ -273,6 +283,7 @@ impl Router {
                             .iter()
                             .map(|b| Backend {
                                 weight: b.weight,
+                                service_name: b.service_name.clone(),
                                 filters: b.filters.clone(),
                                 cluster: b
                                     .cluster
@@ -338,8 +349,13 @@ impl Router {
             .and_then(|b| b.filters.cors.as_ref())
             .or(action.filters.cors.as_ref())
             .map(|policy| cors::Decision::new(policy, method, headers));
-        let backend = backend
-            .and_then(|b| Some((b.cluster.as_ref().ok()?.clone(), b.filters.clone())));
+        let backend = backend.and_then(|b| {
+            Some(SelectedBackend {
+                cluster: b.cluster.as_ref().ok()?.clone(),
+                filters: b.filters.clone(),
+                service_name: b.service_name.clone(),
+            })
+        });
         Some(Selection {
             grpc: matches!(route.http.path, PathMatch::Grpc { .. }),
             rule: action.filters.clone(),

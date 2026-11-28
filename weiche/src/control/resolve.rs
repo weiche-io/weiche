@@ -167,6 +167,9 @@ impl GatewayStores {
             .into_iter()
             .map(|(reference, filters)| Backend {
                 weight: reference.weight,
+                service_name: reference.service.then(|| {
+                    format!("{}/{}", reference.namespace, reference.name).into()
+                }),
                 cluster: resolve_backend(self, policies, namespace, source, reference)
                     .map(Arc::new),
                 filters: Arc::new(filters),

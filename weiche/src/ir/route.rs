@@ -28,6 +28,9 @@ pub struct Backend<T> {
     /// transformations scoped to this backend reference.
     #[serde(default)]
     pub filters: Arc<Filters>,
+    /// namespace-qualified Service name, absent from older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<Arc<str>>,
 }
 
 /// independent request and per-attempt budgets, with zero disabling a budget.

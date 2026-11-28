@@ -24,31 +24,51 @@ macro_rules! native {
 }
 native!(usize, u64, bool);
 
-/// borrowed UTF-8 field whose quoting is deferred to the backend.
-pub struct Quoted<'a>(&'a str);
+/// optional UTF-8 field whose JSON encoding is deferred to the backend.
+pub struct Quoted<'a>(Option<&'a str>);
 
 impl Argument for str {
     type Encoded<'a> = Quoted<'a>;
 
     fn argument(&self) -> Quoted<'_> {
-        Quoted(self)
+        Quoted(Some(self))
     }
 }
 
-// safety: the payload is exactly the UTF-8 bytes of the borrowed string.
+impl Argument for Option<&str> {
+    type Encoded<'a>
+        = Quoted<'a>
+    where
+        Self: 'a;
+
+    fn argument(&self) -> Quoted<'_> {
+        Quoted(*self)
+    }
+}
+
+// safety: a present string has a one-byte prefix, leaving an empty payload for null.
 unsafe impl CustomEncode for Quoted<'_> {
     fn payload_size(&self) -> usize {
-        self.0.len()
+        self.0.map_or(0, |text| 1 + text.len())
     }
 
     unsafe fn encode_payload(&self, dst: *mut u8) {
-        unsafe { ptr::copy_nonoverlapping(self.0.as_ptr(), dst, self.0.len()) }
+        if let Some(text) = self.0 {
+            unsafe {
+                dst.write(1);
+                ptr::copy_nonoverlapping(text.as_ptr(), dst.add(1), text.len());
+            }
+        }
     }
 
     fn decoder() -> Decoder {
         |bytes, out| {
-            let text = str::from_utf8(bytes).map_err(|_| fmt::Error)?;
-            out.write_str(&serde_json::to_string(text).map_err(|_| fmt::Error)?)
+            let text = bytes
+                .get(1..)
+                .map(str::from_utf8)
+                .transpose()
+                .map_err(|_| fmt::Error)?;
+            out.write_str(&serde_json::to_string(&text).map_err(|_| fmt::Error)?)
         }
     }
 }

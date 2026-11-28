@@ -96,7 +96,7 @@ async fn request(
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let (req, mut stream) = resolver.resolve_request().await?;
-    let access = Access::start(peer, &req);
+    let mut access = Access::start(peer, &req);
     let length = match ContentLength::parse(req.headers()) {
         Ok(length) => length,
         Err(code) => {
@@ -110,7 +110,9 @@ async fn request(
     let (upload, malformed) = Upload::new(recv, length);
     let req = req.map(|()| RequestBody::Http3(upload));
     let exchange = async {
-        let reply = service.call(binding, Some(tls_listener), peer, req).await;
+        let reply = service
+            .call(binding, Some(tls_listener), peer, req, access.as_mut())
+            .await;
         if let Some(access) = access {
             access.responded(reply.response.status());
         }

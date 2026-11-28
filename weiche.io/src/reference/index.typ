@@ -217,14 +217,40 @@ The `weiche` binary exposes three subcommands:
 == HTTP access logs
 
 The proxy emits one info-level event on the `weiche::access` target for each
-parsed HTTP/1, HTTP/2, or HTTP/3 request. Each event records the peer address,
-method, original path (without the query string), HTTP version, and status.
-`duration_us` measures the interval from request headers to response selection.
-A stream that ends before response selection has a null status.
+parsed HTTP/1, HTTP/2, or HTTP/3 request. Each event is one JSON line. This
+example shows a request forwarded to an IPv6 endpoint, indented for readability.
 
-The controller and proxy write one JSON object per log line. Access events are enabled at the default
-`info` level. Set `RUST_LOG=info,weiche::access=off` to keep operational logs
-only. Each producer thread has a bounded insomnilog queue. When it fills,
+```json
+{
+  "level": "INFO",
+  "target": "weiche::access",
+  "message": "http request",
+  "StartUTC": "2026-11-29T01:02:03.000000Z",
+  "ClientAddr": "[2001:db8::1]:50123",
+  "RequestMethod": "GET",
+  "RequestPath": "/orders",
+  "RequestProtocol": "HTTP/2.0",
+  "ServiceName": "shop/orders",
+  "ServiceAddr": "[2001:db8::2]:8443",
+  "ServiceURL": "https://[2001:db8::2]:8443",
+  "DownstreamStatus": 200,
+  "Duration": 1523000
+}
+```
+
+`ServiceName` identifies the resolved Kubernetes Service as `namespace/name`.
+It is null for snapshots published by older controllers. `ServiceAddr` and
+`ServiceURL` identify the endpoint used for the upstream attempt, even when
+the connection fails. A Service with no ready endpoints has a name and null
+endpoint fields. A local redirect or an unmatched route has null target fields.
+
+`RequestPath` contains the original path and excludes the query string.
+`Duration` measures nanoseconds from request headers to response selection.
+A request cancelled before response selection has a null `DownstreamStatus`.
+
+Controller and proxy operational logs also use JSON. Access events are enabled
+at the default `info` level. Set `RUST_LOG=info,weiche::access=off` to keep
+operational logs only. Each producer thread has a bounded insomnilog queue. When it fills,
 new records are dropped and the backend reports the total at shutdown.
 
 == Built-in proxy runtime defaults
