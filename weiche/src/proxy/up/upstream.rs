@@ -45,92 +45,96 @@ impl Exchange {
     }
 }
 
-/// only requests returned untouched by hyper are eligible for another attempt.
-enum Attempt {
-    /// response headers received from the selected backend.
-    Complete(Exchange),
-    /// original request was never dispatched.
-    Retry(Request<RequestBody>),
-}
-
 impl ConnectionPool {
-    /// retain the selected endpoint and overall deadline across one safe retry.
+    /// leave the request with the caller until a sender accepts it. without a
+    /// route retry policy, transparently replace one stale pooled connection.
     pub async fn send(
         &self,
         endpoint: Rc<Endpoint>,
-        mut request: Request<RequestBody>,
-        mut upgrade: Option<Upgrade>,
+        pending: &mut Option<Request<RequestBody>>,
+        upgrade: &mut Option<Upgrade>,
         budget: Deadlines,
+        recover_stale: bool,
     ) -> anyhow::Result<Exchange> {
-        for first in [true, false] {
-            let end = budget.attempt();
-            let attempt = async {
-                if endpoint.key.protocol == Protocol::Http2 {
-                    self.http2(&endpoint, request, end).await
-                } else {
-                    self.http1(endpoint.clone(), request, upgrade.take(), first, end)
-                        .await
+        let end = budget.attempt();
+        budget
+            .dispatch(end, async {
+                for first in [true, false] {
+                    let response = match endpoint.key.protocol {
+                        Protocol::Http2 => self.http2(&endpoint, pending, end).await?,
+                        Protocol::Http1 => {
+                            self.http1(endpoint.clone(), pending, upgrade, first, end)
+                                .await?
+                        }
+                    };
+                    if let Some(exchange) = response {
+                        return Ok(exchange);
+                    }
+                    // a configured route accounts for stale senders in its own retry budget.
+                    if !recover_stale {
+                        break;
+                    }
                 }
-            };
-            match budget.dispatch(end, attempt).await? {
-                Attempt::Complete(exchange) => return Ok(exchange),
-                Attempt::Retry(untouched) => request = untouched,
-            }
-        }
-        anyhow::bail!("backend closed before dispatch")
+                anyhow::bail!("backend closed before dispatch")
+            })
+            .await
     }
 
     /// dial a fresh connection for every upgrade, retaining its slot across the switch.
     async fn http1(
         &self,
         endpoint: Rc<Endpoint>,
-        request: Request<RequestBody>,
-        upgrade: Option<Upgrade>,
+        pending: &mut Option<Request<RequestBody>>,
+        upgrade: &mut Option<Upgrade>,
         first: bool,
         end: Option<Instant>,
-    ) -> anyhow::Result<Attempt> {
+    ) -> anyhow::Result<Option<Exchange>> {
         let mut lease = self.acquire(endpoint, first && upgrade.is_none()).await?;
+        // acquiring a lease can fail or time out without touching a streaming upload.
+        let request = pending.take().expect("request available for dispatch");
         let request = request.map(|body| TimedBody::new(body, end));
         let mut response = match lease.sender().try_send_request(request).await {
             Ok(response) => response,
             Err(mut error) => {
-                if lease.reused
-                    && let Some(request) = error.take_message()
-                {
+                // hyper returns the message only when no bytes were dispatched.
+                if let Some(request) = error.take_message() {
                     let (parts, body) = request.into_parts();
-                    return Ok(Attempt::Retry(Request::from_parts(
-                        parts,
-                        body.into_inner()?,
-                    )));
+                    *pending = Some(Request::from_parts(parts, body.into_inner()?));
+                    if lease.reused {
+                        return Ok(None);
+                    }
                 }
                 return Err(error.into_error().into());
             }
         };
         let (response, tunnel) = if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let offer =
-                upgrade.ok_or_else(|| anyhow::anyhow!("unexpected backend upgrade"))?;
+            let offer = upgrade
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("unexpected backend upgrade"))?;
             let tunnel = offer.accept(&mut response, lease)?;
             (response.map(PooledBody::upgraded), Some(tunnel))
         } else {
             (response.map(|b| PooledBody::new(b, ResponseLease::Http1(lease))), None)
         };
-        Ok(Attempt::Complete(Exchange::upstream(response, tunnel, end)))
+        Ok(Some(Exchange::upstream(response, tunnel, end)))
     }
 
     /// retire a stale HTTP/2 sender before retrying an undispatched stream.
     async fn http2(
         &self,
         endpoint: &Endpoint,
-        request: Request<RequestBody>,
+        pending: &mut Option<Request<RequestBody>>,
         end: Option<Instant>,
-    ) -> anyhow::Result<Attempt> {
+    ) -> anyhow::Result<Option<Exchange>> {
         let lease = self.acquire_http2(endpoint).await?;
+        // the caller retains the original body until admission and dialing succeed.
+        let request = pending.take().expect("request available for dispatch");
         match lease
             .sender()
             .try_send_request(request.map(|body| lease.upload(body, end)))
             .await
         {
-            Ok(response) => Ok(Attempt::Complete(Exchange::upstream(
+            Ok(response) => Ok(Some(Exchange::upstream(
                 response.map(|b| PooledBody::new(b, ResponseLease::Http2(lease))),
                 None,
                 end,
@@ -141,7 +145,8 @@ impl ConnectionPool {
                 };
                 endpoint.retire_http2(&lease);
                 let (parts, body) = request.into_parts();
-                Ok(Attempt::Retry(Request::from_parts(parts, body.into_inner()?)))
+                *pending = Some(Request::from_parts(parts, body.into_inner()?));
+                Ok(None)
             }
         }
     }

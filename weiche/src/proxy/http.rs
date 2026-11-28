@@ -279,7 +279,7 @@ impl ProxyService {
         let filters = &backend.filters;
         let key = backend.cluster.select().ok_or(ProxyError::NoEndpoints)?;
         let endpoint = self.pool.endpoint(key).ok_or(ProxyError::NoEndpoints)?;
-        let upgrade = Upgrade::request(&mut request, endpoint.key.protocol)?;
+        let mut upgrade = Upgrade::request(&mut request, endpoint.key.protocol)?;
         let (mut request, body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
             &mut request,
@@ -307,14 +307,14 @@ impl ProxyService {
         if let Some(upgrade) = &upgrade {
             upgrade.restore(&mut request.headers);
         }
-        let request = Request::from_parts(request, body);
+        let mut request = Some(Request::from_parts(request, body));
         let address = endpoint.key.address;
         if let Some(access) = access {
             access.forwarding(&endpoint.key);
         }
         let mut exchange = self
             .pool
-            .send(endpoint, request, upgrade, selection.budget)
+            .send(endpoint, &mut request, &mut upgrade, selection.budget, true)
             .await
             .map_err(|error| ProxyError::backend(address, error))?;
         strip_hop_headers(exchange.response.headers_mut());
