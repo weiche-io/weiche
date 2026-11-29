@@ -1,6 +1,12 @@
 name: test
 on:
   workflow_call:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to test using its GHCR Helm chart and image
+        required: false
+        type: string
   pull_request:
     paths: &weiche
       - 'weiche/**'
@@ -17,7 +23,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: test-${{ github.event.pull_request.number || github.ref }}
+  group: test-${{ github.event.pull_request.number || inputs.tag || github.ref }}
   cancel-in-progress: true
 jobs:
   test:
@@ -56,8 +62,10 @@ jobs:
           cache: false
       - if: steps.tools.outputs.cache-hit != 'true'
         run: make conformance-tools
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - if: inputs.tag == ''
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: inputs.tag == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
@@ -65,11 +73,18 @@ jobs:
           load: true
           cache-from: type=gha,scope=${{ matrix.cache }}
           cache-to: type=gha,scope=${{ matrix.cache }},mode=max
-      - if: github.event_name == 'pull_request' || github.ref_type == 'tag'
-        run: make IMAGE=localhost/weiche:spec conformance
+      - if: github.event_name == 'pull_request' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$TAG" ]; then
+            make TAG="$TAG" conformance
+          else
+            make IMAGE=localhost/weiche:spec conformance
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && hashFiles('target/conformance/report.yaml') != '' }}
+        if: ${{ !cancelled() && hashFiles('target/conformance/*report.yaml') != '' }}
         with:
           name: gateway-api-report-${{ matrix.arch }}
-          path: target/conformance/report.yaml
+          path: target/conformance/*report.yaml
           if-no-files-found: error
