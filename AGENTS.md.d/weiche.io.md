@@ -20,8 +20,9 @@
 ## typst templates and pages
 
 - keep only shared templates at `weiche.io/` root (`meta.typ` for site-wide
-  metadata, and `page.typ` for the html shell, header/footer chrome, TOC, and
-  helpers `page`, `article`, `canvas`, lazy `html-image`).
+  metadata, `page.typ` for the html shell, header/footer chrome, TOC, and
+  helpers `page`, `article`, `canvas`, lazy `html-image`, and `diagram.typ` for
+  shared CeTZ diagram primitives and semantic palette).
 - put all page content under `weiche.io/src/` — `src/index.typ` for the landing
   page and `src/<section>/{index.typ, meta.typ}` alongside page-local media for
   subpages — importing templates via root paths (`"/page.typ"`, `"/meta.typ"`)

@@ -9,10 +9,16 @@ ASSET_FONT_LICENSES := \
 	fonts/OFL-chakra-petch.txt
 ASSET_FONTS := $(ASSET_FONT_FILES) $(ASSET_FONT_LICENSES)
 
+TYPST_FONTS := \
+	.fonts/IBMPlexSans.ttf \
+	.fonts/IBMPlexMono-Regular.ttf \
+	.fonts/IBMPlexMono-SemiBold.ttf
+
 CURL ?= curl
 
 PLEX_SANS_TARBALL    := https://registry.npmjs.org/@fontsource-variable/ibm-plex-sans/-/ibm-plex-sans-5.3.0.tgz
 CHAKRA_PETCH_TARBALL := https://registry.npmjs.org/@fontsource/chakra-petch/-/chakra-petch-5.3.0.tgz
+GOOGLE_FONTS_OFL     := https://github.com/google/fonts/raw/main/ofl
 
 build/%.css: assets/%.css
 	$(call log,ASSET,$@)
@@ -40,3 +46,13 @@ $(addprefix build/,$(ASSET_FONTS)):
 	$(Q)$(MKDIR_P) $(@D)
 	$(Q)rm -f "$@.tmp"
 	$(Q)$(CURL) -fsSL "$(FONT_TARBALL)" | tar -xzO "$(FONT_MEMBER)" > "$@.tmp" && mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }
+
+.fonts/IBMPlexSans.ttf:          TTF_URL := $(GOOGLE_FONTS_OFL)/ibmplexsans/IBMPlexSans%5Bwdth%2Cwght%5D.ttf
+.fonts/IBMPlexMono-Regular.ttf:  TTF_URL := $(GOOGLE_FONTS_OFL)/ibmplexmono/IBMPlexMono-Regular.ttf
+.fonts/IBMPlexMono-SemiBold.ttf: TTF_URL := $(GOOGLE_FONTS_OFL)/ibmplexmono/IBMPlexMono-SemiBold.ttf
+
+$(TYPST_FONTS):
+	$(call log,FONT,$@)
+	$(Q)$(MKDIR_P) $(@D)
+	$(Q)rm -f "$@.tmp"
+	$(Q)$(CURL) -fsSL "$(TTF_URL)" -o "$@.tmp" && mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }

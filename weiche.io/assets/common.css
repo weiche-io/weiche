@@ -30,7 +30,9 @@ LLC and Docsy contributors). Licensed under the Apache License, Version 2.0.
   --link: #2b5f8c;
   --action: #2b5f8c;
   --on-action: #fff;
+  --accent-soft: #e9f1f7;
   --copper: #9c5530;
+  --copper-soft: #f6ede7;
   --grid: rgba(33, 32, 28, 0.055);
   --shade: rgba(48, 46, 39, 0.09);
   --sans: "Plex Sans", system-ui, sans-serif;
@@ -48,7 +50,9 @@ LLC and Docsy contributors). Licensed under the Apache License, Version 2.0.
     --link: #8cbce4;
     --action: #8cbce4;
     --on-action: #141c24;
+    --accent-soft: #1c2936;
     --copper: #d99a6c;
+    --copper-soft: #2e221b;
     --grid: rgba(236, 233, 227, 0.045);
     --shade: rgba(0, 0, 0, 0.3);
   }
@@ -394,6 +398,78 @@ pre {
   border-radius: 0.7rem;
   background: var(--panel);
   box-shadow: 0 2px 6px var(--shade);
+}
+figure.diagram,
+.prose figure {
+  width: 100%;
+  margin: 1.25rem 0 1.5rem;
+}
+figure.diagram svg,
+.prose figure svg {
+  display: block;
+  width: 100% !important;
+  max-width: 100%;
+  height: auto !important;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--paper);
+}
+figure.diagram figcaption,
+.prose figcaption {
+  margin-top: 0.65rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+@media (prefers-color-scheme: dark) {
+  figure.diagram svg [fill="#ffffff" i],
+  .prose figure svg [fill="#ffffff" i] {
+    fill: var(--panel);
+  }
+  figure.diagram svg [fill="#efede8" i],
+  .prose figure svg [fill="#efede8" i] {
+    fill: var(--inset);
+  }
+  figure.diagram svg [fill="#21201c" i],
+  .prose figure svg [fill="#21201c" i] {
+    fill: var(--ink);
+  }
+  figure.diagram svg [fill="#56534c" i],
+  .prose figure svg [fill="#56534c" i] {
+    fill: var(--muted);
+  }
+  figure.diagram svg [fill="#2b5f8c" i],
+  .prose figure svg [fill="#2b5f8c" i] {
+    fill: var(--action);
+  }
+  figure.diagram svg [fill="#e9f1f7" i],
+  .prose figure svg [fill="#e9f1f7" i] {
+    fill: var(--accent-soft);
+  }
+  figure.diagram svg [fill="#9c5530" i],
+  .prose figure svg [fill="#9c5530" i] {
+    fill: var(--copper);
+  }
+  figure.diagram svg [fill="#f6ede7" i],
+  .prose figure svg [fill="#f6ede7" i] {
+    fill: var(--copper-soft);
+  }
+  figure.diagram svg [stroke="#d9d7d1" i],
+  .prose figure svg [stroke="#d9d7d1" i] {
+    stroke: var(--line);
+  }
+  figure.diagram svg [stroke="#56534c" i],
+  .prose figure svg [stroke="#56534c" i] {
+    stroke: var(--muted);
+  }
+  figure.diagram svg [stroke="#2b5f8c" i],
+  .prose figure svg [stroke="#2b5f8c" i] {
+    stroke: var(--action);
+  }
+  figure.diagram svg [stroke="#9c5530" i],
+  .prose figure svg [stroke="#9c5530" i] {
+    stroke: var(--copper);
+  }
 }
 code {
   font: 0.9em/1.7 var(--mono);
