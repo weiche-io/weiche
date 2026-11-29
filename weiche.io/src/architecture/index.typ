@@ -5,10 +5,6 @@
 #show: article.with(meta)
 
 #let dataplane-diagram = diagram(
-  caption: [Each worker thread binds both TCP and UDP `SO_REUSEPORT` sockets,
-    runs a thread-local `compio` `io_uring` loop, separates L7 HTTP pooling from
-    L4 stream/UDP relay, and receives live `Arc<PublishedSnapshot>` updates over
-    a watch channel.],
   scene(width: 18, height: 10.6, {
     import "@preview/cetz:0.5.2"
     import cetz.draw: content, rect
@@ -107,15 +103,12 @@ stack in the Gateway's namespace:
   only to that Gateway's snapshot `Secret`.
 - A compressed `Secret` carrying the compiled `GatewaySnapshot` IR.
 
-Each Gateway fails, scales, and rotates credentials independently without
-sharing a proxy process or broad cluster RBAC with other Gateways.
-
 = Snapshot wire protocol
 
-Instead of running an xDS control server, the controller compiles validated
-routes, listener certificates, backend TLS verifiers, and resolved endpoints
-into a `GatewaySnapshot`, serializes it with MessagePack, and writes the
-compressed payload into the Gateway's snapshot `Secret`.
+The controller compiles validated routes, listener certificates, backend TLS
+verifiers, and resolved endpoints into a `GatewaySnapshot`, serializes it with
+MessagePack, and writes the compressed payload into the Gateway's snapshot
+`Secret`.
 
 Inside each proxy pod, a watch task observes updates to that `Secret`, decodes
 the new snapshot, and publishes an immutable `Arc<PublishedSnapshot>` over an
@@ -135,9 +128,6 @@ runtime and keeps its own:
 - Upstream connection pool (HTTP/1.1, HTTP/2, backend TLS with CA and SAN
   verification) and per-route retry state for L7 traffic, alongside direct L4
   stream and UDP datagram relays.
-
-Because requests stay on the worker that accepted them, the forwarding hot path
-requires no cross-thread locks or shared connection pool contention.
 
 == HTTP/3 and cBPF Connection ID steering
 

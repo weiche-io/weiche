@@ -216,9 +216,8 @@ The `weiche` binary exposes three subcommands:
 
 == HTTP access logs
 
-The proxy emits one info-level event on the `weiche::access` target for each
-parsed HTTP/1, HTTP/2, or HTTP/3 request. Each event is one JSON line. This
-example shows a request forwarded to an IPv6 endpoint, indented for readability.
+The proxy emits one JSON info-level event on the `weiche::access` target for
+each parsed HTTP/1, HTTP/2, or HTTP/3 request:
 
 ```json
 {
@@ -239,10 +238,10 @@ example shows a request forwarded to an IPv6 endpoint, indented for readability.
 ```
 
 `ServiceName` identifies the resolved Kubernetes Service as `namespace/name`.
-It is null for snapshots published by older controllers. `ServiceAddr` and
-`ServiceURL` identify the endpoint used for the upstream attempt, even when
-the connection fails. A Service with no ready endpoints has a name and null
-endpoint fields. A local redirect or an unmatched route has null target fields.
+`ServiceAddr` and `ServiceURL` identify the endpoint used for the upstream
+attempt, even when the connection fails. A Service with no ready endpoints has a
+name and null endpoint fields. A local redirect or an unmatched route has null
+target fields.
 
 `RequestPath` contains the original path and excludes the query string.
 `Duration` measures nanoseconds from request headers to response selection.
@@ -296,19 +295,6 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
   `GRPCRouteRequestHeaderModifier`.
 - *Layer 4 & TLS*: `TLSRoute`, `TCPRoute`, `UDPRoute`, `BackendTLSPolicy`,
   `BackendTLSPolicySANValidation`.
-
-== Current limitations
-
-- `GatewayClass.spec.parametersRef` and
-  `Gateway.spec.infrastructure.parametersRef` are not supported
-  (`InvalidParameters`).
-- Gateway-wide `Gateway.spec.tls` options are not supported.
-- `TLS` listeners support `Passthrough` mode only; `HTTPS` listeners support
-  `Terminate` mode with a single `kubernetes.io/tls` `Secret`.
-- Weiche rejects the `RequestMirror` filter.
-- `BackendTLSPolicy` supports a single `Service` target, DNS
-  `validation.hostname`, and either one same-namespace CA `ConfigMap` (`ca.crt`)
-  or `wellKnownCACertificates: System`. Policies must use the default `options`.
 
 = Status conditions <status-conditions>
 

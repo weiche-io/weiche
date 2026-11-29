@@ -90,8 +90,7 @@ default `1`; `weight: 0` disables a backend) and the following filters:
   `exposeHeaders`, `allowCredentials`, and `maxAge` (default `5` seconds).
 
 `RequestRedirect` and `URLRewrite` cannot be combined on the same rule or
-between a rule and its backend filters (`IncompatibleFilters`). Weiche rejects
-the `RequestMirror` filter.
+between a rule and its backend filters (`IncompatibleFilters`).
 
 == Timeouts
 
@@ -284,9 +283,8 @@ certificate verification when Weiche connects to an upstream `Service`.
   optional `sectionName` matching a named `Service` port).
 - `validation.hostname` supplies the upstream SNI and the default certificate
   identity. Set `validation.subjectAltNames` to authenticate against an explicit
-  list of DNS or URI identities. The leaf certificate must match at least one
-  entry and chain to a configured root. A peer identity mismatch fails the
-  handshake while the valid policy remains `Accepted`.
+  list of DNS or URI identities; the leaf certificate must match at least one
+  entry and chain to a configured root.
 - Provide trust roots via either a single same-namespace `ConfigMap` in
   `validation.caCertificateRefs` containing `ca.crt` (in `data` or
   `binaryData`), or `validation.wellKnownCACertificates: System` to use the

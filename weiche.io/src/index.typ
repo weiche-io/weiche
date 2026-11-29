@@ -2,19 +2,11 @@
 #import "/meta.typ": site
 #import "/diagram.typ": deploy-card, diagram, flow-arrow, group-box, namespace-box, node-card, palette, pill-node, route-group, scene, svc-pods, t-sub
 #show: page.with(
-  title: site.name + " — An experimental Kubernetes gateway, built in Rust",
+  title: site.name + " — A Kubernetes gateway, built in Rust",
   main-class: "landing",
 )
 
 #let topology-diagram = diagram(
-  caption: [
-    Each accepted Gateway owns an isolated Service and proxy Deployment
-    (`weiche proxy` Pods). Declarative Route resources (dashed) match incoming
-    HTTP, gRPC, TLS, TCP, and UDP traffic, and the proxy forwards directly to
-    backend Pod IPs discovered via each Service's `EndpointSlice`. See
-    #html.a(href: "architecture/")[Architecture] for the control plane and
-    io_uring data plane details.
-  ],
   scene(width: 18, height: 11.4, {
     import "@preview/cetz:0.5.2"
     import cetz.draw: content
@@ -106,8 +98,7 @@
 
 #html.header(class: "hero wrap", {
   html.h1(id: "title")[#site.name]
-  html.p(class: "lede")[An experimental Kubernetes gateway built in Rust with
-    io_uring.]
+  html.p(class: "lede")[A Kubernetes gateway built in Rust with io_uring.]
   html.nav(class: "actions", aria-label: "Project resources", {
     html.a(class: "button primary", href: "guide/")[Get started]
     html.a(class: "button secondary", href: site.repository)[View source]
@@ -128,7 +119,7 @@
       ),
       (
         "Simple by design",
-        "Built for clusters that want a gateway without an enterprise proxy stack: one static Rust binary, isolated per-Gateway proxies, live TLS reloads and plain Gateway API resources.",
+        "One static Rust binary, isolated per-Gateway proxies, live TLS reloads and plain Gateway API resources.",
       ),
     ) {
       html.li({
