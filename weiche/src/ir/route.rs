@@ -16,7 +16,6 @@ pub struct RouteAction<T = Arc<ClusterSpec>> {
     #[serde(default)]
     pub timeouts: Timeouts,
     /// optional HTTP retry policy shared by matches of the same rule.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<Arc<Retry>>,
 }
 

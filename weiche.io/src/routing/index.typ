@@ -102,23 +102,11 @@ proxy enforces a default 10-second response-header timeout.
 
 == Retries
 
-An `HTTPRoute` rule can set `retry.attempts` to the maximum number of
-additional attempts. The default is one when `retry` is present. An explicit
-zero disables retries. `retry.codes` lists the backend HTTP responses that
-authorize replay, for example `[502, 503]`. Choose codes that indicate the
-backend can safely repeat the operation for every method matched by the rule.
-
-Each retry selects an endpoint of the same weighted Service. A failed dial
-leaves the original upload available for any method. After dispatch, Weiche
-can replay a complete payload of up to 32 KiB along with its trailing fields.
-An early response to an unfinished upload goes straight to the client.
-HTTP/2 stream refusal also permits replay. A backend timeout after dispatch
-permits replay only for an idempotent method.
-
-`retry.backoff` sets a fixed delay between attempts and defaults to `25ms`.
-Each attempt gets a fresh `timeouts.backendRequest` budget. The initial
-attempt, backoff and retries all count toward `timeouts.request`. Expiry
-before response headers produces HTTP 504.
+An `HTTPRoute` rule can configure `retry` with `attempts` (additional retries,
+default `1`, `0` disables retries), `codes` (retryable backend HTTP status
+codes), and `backoff` (fixed delay between attempts, default `25ms`). Each
+attempt gets a fresh `timeouts.backendRequest` budget within the overall
+`timeouts.request` deadline; bodies up to 32 KiB can be replayed after dispatch.
 
 == Upstream protocols (`appProtocol`)
 

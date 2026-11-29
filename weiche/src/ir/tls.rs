@@ -82,17 +82,8 @@ struct Material<S> {
 
 /// serialized certificate chain and private key.
 type Identity = (Vec<u8>, Vec<u8>);
-/// serialized inputs for rebuilding the upstream verifier.
-#[derive(Debug, Serialize, Deserialize)]
-struct Trust(
-    /// trust anchors in DER format from the selected CA source.
-    Vec<Vec<u8>>,
-    /// upstream protocol to advertise via ALPN.
-    Protocol,
-    /// optional identities after the two fields used by older snapshots.
-    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
-    Arc<[SubjectAltName]>,
-);
+/// serialized trust anchors, upstream ALPN protocol and optional peer SANs.
+type Trust = (Vec<Vec<u8>>, Protocol, Arc<[SubjectAltName]>);
 
 impl TryFrom<Material<Identity>> for ServerTls {
     type Error = anyhow::Error;
@@ -104,7 +95,7 @@ impl TryFrom<Material<Identity>> for ServerTls {
 impl TryFrom<Material<Trust>> for BackendTls {
     type Error = anyhow::Error;
     fn try_from(material: Material<Trust>) -> anyhow::Result<Self> {
-        let Trust(roots, protocol, names) = material.config;
+        let (roots, protocol, names) = material.config;
         let roots: Vec<_> = roots.into_iter().map(CertificateDer::from).collect();
         Self::new(DnsName::try_from(material.hostname)?, &roots, protocol, names)
     }
@@ -211,7 +202,7 @@ impl BackendTls {
             hostname: hostname.to_owned(),
             config: Config::new(
                 Arc::new(config),
-                Trust(
+                (
                     certs.iter().map(|c| c.as_ref().to_vec()).collect(),
                     protocol,
                     names.clone(),
