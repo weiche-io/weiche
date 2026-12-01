@@ -3,7 +3,6 @@
 #import "/diagram.typ": deploy-card, diagram, flow-arrow, group-box, namespace-box, node-card, palette, pill-node, route-group, scene, svc-pods, t-sub
 #show: page.with(
   title: site.name + " — A Kubernetes gateway, built in Rust",
-  main-class: "landing",
 )
 
 #let topology-diagram = diagram(
@@ -96,18 +95,18 @@
   }),
 )
 
-#html.header(class: "hero wrap", {
+#html.header({
   html.h1(id: "title")[#site.name]
-  html.p(class: "lede")[A Kubernetes gateway built in Rust with io_uring.]
-  html.nav(class: "actions", aria-label: "Project resources", {
-    html.a(class: "button primary", href: "guide/")[Get started]
-    html.a(class: "button secondary", href: site.repository)[View source]
+  html.p[A Kubernetes gateway built in Rust with io_uring.]
+  html.nav(aria-label: "Project resources", {
+    html.a(href: "guide/")[Get started]
+    html.a(href: site.repository)[View source]
   })
 })
 
-#html.section(class: "wrap features", aria-labelledby: "features", {
+#html.section(aria-labelledby: "features", {
   html.h2(id: "features")[Highlights]
-  html.ul(class: "feature-list", {
+  html.ul({
     for (name, detail) in (
       (
         "Thread-per-core io_uring data plane",
@@ -130,14 +129,14 @@
   })
 })
 
-#html.section(class: "wrap", aria-labelledby: "topology", {
+#html.section(aria-labelledby: "topology", {
   html.h2(id: "topology")[How it fits together]
   topology-diagram
 })
 
-#html.section(class: "wrap routes", aria-labelledby: "routes", {
+#html.section(aria-labelledby: "routes", {
   html.h2(id: "routes")[Gateway API resources]
-  html.ul(class: "route-list", {
+  html.ul({
     for (name, detail, doc) in (
       (
         "HTTPRoute",
