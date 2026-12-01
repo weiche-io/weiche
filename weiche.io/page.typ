@@ -1,3 +1,4 @@
+#import "@preview/catppuccin:1.1.0": flavors, set-code-theme
 #import "meta.typ": head, site
 #import "/build/nav.typ": items as nav-items
 
@@ -94,6 +95,7 @@
 ) = {
   let root = root-for(path)
   show image: html-image
+  show: set-code-theme.with(flavors.mocha)
   html.html(lang: "en", {
     html.head(head(
       title: title,

@@ -1,3 +1,6 @@
+/*! Code block colors from Catppuccin Mocha, https://github.com/catppuccin/typst
+    @preview/catppuccin:1.1.0. Copyright 2024 Catppuccin. MIT License. */
+
 /*!
 Paper palette and typography pairing (IBM Plex Sans + Chakra Petch) adapted
 from the OINK Hugo theme (https://github.com/pgsty/oink, commit ef3f119,
@@ -293,97 +296,43 @@ nav {
   white-space: nowrap;
 }
 pre {
-  margin: 0.9rem 0 1.2rem;
-  padding: 1rem 1.25rem;
   overflow-x: auto;
-  border: 1px solid var(--line);
-  border-radius: 0.7rem;
-  background: var(--panel);
-  box-shadow: 0 2px 6px var(--shade);
+  padding: 0.9rem 1rem;
+  border-radius: 0.4rem;
+  background: #1e1e2e;
+  color: #cdd6f4;
 }
-figure.diagram,
-.prose figure {
-  width: 100%;
-  margin: 1.25rem 0 1.5rem;
+
+code {
+  font: 0.9em/1.5 ui-monospace, monospace;
 }
-figure.diagram svg,
-.prose figure svg {
+
+:not(pre) > code {
+  padding: 0.1em 0.3em;
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  overflow-wrap: anywhere;
+}
+
+figure {
+  margin: 1.5rem 0;
+}
+
+figure svg {
   display: block;
   width: 100% !important;
-  max-width: 100%;
   height: auto !important;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 0.75rem;
-  background: var(--paper);
 }
-figure.diagram figcaption,
-.prose figcaption {
-  margin-top: 0.65rem;
-  font-size: 0.9rem;
-  color: var(--muted);
+
+img {
+  max-width: 100%;
+  height: auto;
 }
+
 @media (prefers-color-scheme: dark) {
-  figure.diagram svg [fill="#ffffff" i],
-  .prose figure svg [fill="#ffffff" i] {
-    fill: var(--panel);
+  figure svg {
+    filter: invert(0.92) hue-rotate(180deg);
   }
-  figure.diagram svg [fill="#efede8" i],
-  .prose figure svg [fill="#efede8" i] {
-    fill: var(--inset);
-  }
-  figure.diagram svg [fill="#21201c" i],
-  .prose figure svg [fill="#21201c" i] {
-    fill: var(--ink);
-  }
-  figure.diagram svg [fill="#56534c" i],
-  .prose figure svg [fill="#56534c" i] {
-    fill: var(--muted);
-  }
-  figure.diagram svg [fill="#2b5f8c" i],
-  .prose figure svg [fill="#2b5f8c" i] {
-    fill: var(--action);
-  }
-  figure.diagram svg [fill="#e9f1f7" i],
-  .prose figure svg [fill="#e9f1f7" i] {
-    fill: var(--accent-soft);
-  }
-  figure.diagram svg [fill="#9c5530" i],
-  .prose figure svg [fill="#9c5530" i] {
-    fill: var(--copper);
-  }
-  figure.diagram svg [fill="#f6ede7" i],
-  .prose figure svg [fill="#f6ede7" i] {
-    fill: var(--copper-soft);
-  }
-  figure.diagram svg [stroke="#d9d7d1" i],
-  .prose figure svg [stroke="#d9d7d1" i] {
-    stroke: var(--line);
-  }
-  figure.diagram svg [stroke="#56534c" i],
-  .prose figure svg [stroke="#56534c" i] {
-    stroke: var(--muted);
-  }
-  figure.diagram svg [stroke="#2b5f8c" i],
-  .prose figure svg [stroke="#2b5f8c" i] {
-    stroke: var(--action);
-  }
-  figure.diagram svg [stroke="#9c5530" i],
-  .prose figure svg [stroke="#9c5530" i] {
-    stroke: var(--copper);
-  }
-}
-code {
-  font: 0.9em/1.7 var(--mono);
-}
-pre code span {
-  color: inherit !important;
-}
-code:not(pre code) {
-  padding: 0.1rem 0.28rem;
-  border-radius: 0.25rem;
-  background: var(--inset);
-  overflow-wrap: anywhere;
 }
 
 @media (max-width: 48rem) {
