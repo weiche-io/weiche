@@ -50,20 +50,17 @@
   })
 })
 
-#let breadcrumbs(root, current) = html.nav(
-  class: "crumbs",
-  aria-label: "Breadcrumb",
-  {
-    html.a(href: root, site.name)
-    html.span(current)
-  },
-)
+#let breadcrumbs(root, current) = html.nav(aria-label: "Breadcrumb", {
+  html.a(href: root, site.name)
+  html.span(aria-hidden: true, "/")
+  html.span(current)
+})
 
 #let contents() = context {
   let sections = query(heading.where(level: 1))
   if sections.len() > 0 {
-    html.aside(class: "toc", {
-      html.p(id: "contents")[On this page]
+    html.aside({
+      html.p(id: "contents", html.strong[On this page])
       html.nav(aria-labelledby: "contents", {
         for section in sections { link(section.location(), section.body) }
       })
@@ -90,7 +87,6 @@
   title: site.name,
   description: site.description,
   path: derived-path,
-  main-class: "",
   body,
 ) = {
   let root = root-for(path)
@@ -105,7 +101,7 @@
     ))
     html.body({
       banner(root, path)
-      html.main(id: "main", class: main-class, body)
+      html.main(id: "main", body)
       footer(root, source-path: source-path)
     })
   })
@@ -121,15 +117,14 @@
     title: meta.title + " — " + site.name,
     description: meta.description,
     path: path,
-    main-class: "wrap reader",
     {
-      html.header(class: "page-intro", {
+      html.header({
         breadcrumbs(root-for(path), meta.breadcrumb)
         html.h1(meta.heading)
-        html.p(class: "lede", meta.intro)
+        html.p(meta.intro)
       })
       contents()
-      html.article(class: "prose", body)
+      html.article(body)
     },
   )
 }

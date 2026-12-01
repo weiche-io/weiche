@@ -183,118 +183,26 @@ nav {
   gap: 0.5rem 1.25rem;
 }
 
-.reader {
-  display: grid;
-  grid-template-columns: minmax(0, 46rem) minmax(10rem, 14rem);
-  grid-template-areas: "intro toc" "article toc";
-  justify-content: space-between;
-  align-content: start;
-  gap: 2rem clamp(2rem, 5vw, 6rem);
-  padding-block: 2.6rem 4.5rem;
+aside {
+  margin: 1.5rem 0;
+  padding-left: 1rem;
+  border-left: 2px solid var(--line);
 }
-.page-intro {
-  grid-area: intro;
-}
-.crumbs {
-  gap: 0.7rem;
-  font-size: 0.875rem;
-  color: var(--muted);
-}
-.crumbs a {
-  text-decoration: none;
-}
-.crumbs span::before {
-  content: "/";
-  margin-right: 0.7rem;
-  color: var(--copper);
-}
-.page-intro h1 {
-  font-size: clamp(2.5rem, 4.6vw, 4rem);
-  letter-spacing: -0.055em;
-  margin: 1.25rem 0 0.75rem;
-}
-.toc {
-  grid-area: toc;
-  align-self: start;
-  position: sticky;
-  top: 6.5rem;
-  border-left: 1px solid var(--line);
-  padding-left: 1.2rem;
-}
-.toc p {
-  font-size: 0.85rem;
-  font-weight: 650;
-  margin-bottom: 0.55rem;
-}
-.toc nav {
-  display: grid;
-  gap: 0.4rem;
-}
-.toc a {
-  font-size: 0.9rem;
-  color: var(--muted);
-  text-decoration: none;
-}
-.toc a:hover,
-.crumbs a:hover {
-  color: var(--link);
-  text-decoration: underline;
-}
-.prose {
-  grid-area: article;
-  min-width: 0;
-  line-height: 1.7;
-}
-.prose h2:not(:first-child) {
-  margin-top: 2rem;
-}
-.prose h2 {
-  border-top: 1px solid var(--line);
-  padding-top: 1.45rem;
-  font-size: 1.6rem;
-  letter-spacing: -0.035em;
-  margin-bottom: 0.75rem;
-}
-.prose h3 {
-  margin: 1.5rem 0 0.5rem;
-  font-size: 1.18rem;
-  letter-spacing: -0.02em;
-}
-.prose p + p,
-.prose ul + p,
-.prose ol + p,
-.prose pre + p,
-.prose table + p {
-  margin-top: 0.9rem;
-}
-.prose ul,
-.prose ol {
-  margin: 0.75rem 0 1rem;
-  padding-left: 1.4rem;
-}
-.prose li + li {
-  margin-top: 0.35rem;
-}
-.prose table {
+
+table {
   display: block;
-  width: 100%;
   overflow-x: auto;
   border-collapse: collapse;
-  margin: 1rem 0 1.25rem;
-  font-size: 0.94rem;
 }
-.prose th,
-.prose td {
-  padding: 0.55rem 0.75rem;
+
+th,
+td {
+  padding: 0.45rem 0.75rem;
   text-align: left;
   vertical-align: top;
   border-bottom: 1px solid var(--line);
 }
-.prose th {
-  font-weight: 600;
-  border-bottom-width: 2px;
-  white-space: nowrap;
-}
+
 pre {
   overflow-x: auto;
   padding: 0.9rem 1rem;
@@ -332,59 +240,5 @@ img {
 @media (prefers-color-scheme: dark) {
   figure svg {
     filter: invert(0.92) hue-rotate(180deg);
-  }
-}
-
-@media (max-width: 48rem) {
-  .reader {
-    display: flex;
-    flex-direction: column;
-    gap: 1.5rem;
-  }
-  .toc {
-    position: static;
-    align-self: stretch;
-  }
-  .toc nav {
-    display: flex;
-    gap: 0.35rem 1rem;
-    flex-wrap: wrap;
-  }
-}
-@media (max-width: 36rem) {
-  .site-header nav,
-  .site-footer nav {
-    gap: 1rem;
-  }
-}
-@media print {
-  :root {
-    color-scheme: light;
-    --paper: white;
-    --ink: black;
-    --muted: #333;
-    --line: #bbb;
-    --link: #222;
-    --panel: white;
-    --inset: #eee;
-  }
-  .site-header,
-  .site-footer,
-  .toc,
-  .crumbs,
-  .skip-link,
-  .actions {
-    display: none;
-  }
-  .reader {
-    display: block;
-  }
-  .wrap {
-    padding: 0;
-  }
-  pre {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    box-shadow: none;
   }
 }
