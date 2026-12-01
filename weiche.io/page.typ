@@ -18,27 +18,24 @@
   "../" * path.matches("/").len()
 }
 
-#let banner(root, path) = {
-  html.a(href: "#main", class: "skip-link")[Skip to content]
-  html.header(class: "site-header wrap", {
-    html.a(href: root, class: "brand", aria-label: site.name + " home", {
-      html.img(src: root + "weiche.svg", width: 34, height: 34, alt: "")
-      site.name
-    })
-    html.nav(aria-label: "Main navigation", {
-      for item in nav-items {
-        let current = if path == item.path { (aria-current: "page") } else {
-          (:)
-        }
-        html.a(href: root + item.path, ..current, item.label)
-      }
-      html.a(href: site.repository)[GitHub]
-    })
+#let banner(root, path) = html.header({
+  html.a(href: root, aria-label: site.name + " home", {
+    html.img(src: root + "weiche.svg", width: 34, height: 34, alt: "")
+    site.name
   })
-}
+  html.nav(aria-label: "Main navigation", {
+    for item in nav-items {
+      let current = if path == item.path { (aria-current: "page") } else {
+        (:)
+      }
+      html.a(href: root + item.path, ..current, item.label)
+    }
+    html.a(href: site.repository)[GitHub]
+  })
+})
 
-#let footer(root, source-path: none) = html.footer(class: "site-footer wrap", {
-  html.a(class: "footer-brand", href: root, site.name)
+#let footer(root, source-path: none) = html.footer({
+  html.a(href: root, site.name)
   html.nav(aria-label: "Project links", {
     let source = if source-path == none {
       site.repository
@@ -100,6 +97,7 @@
       root: root,
     ))
     html.body({
+      html.a(href: "#main")[Skip to content]
       banner(root, path)
       html.main(id: "main", body)
       footer(root, source-path: source-path)
