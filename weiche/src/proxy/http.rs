@@ -3,6 +3,8 @@ pub mod access;
 mod body;
 mod cors;
 mod filter;
+mod replay;
+mod retry;
 mod router;
 pub mod server;
 pub mod wire;
@@ -13,6 +15,7 @@ use super::{
     config::RuntimeConfig,
     up::{ConnectionPool, Exchange, Upgrade},
 };
+use access::Access;
 pub use body::{RequestBody, ResponseBody};
 use http::{HeaderValue, Request, StatusCode, Version, header, uri::Authority};
 use router::{Hosts, Router, Selection};
@@ -197,6 +200,7 @@ impl ProxyService {
         tls_listener: Option<&str>,
         peer: SocketAddr,
         mut request: Request<RequestBody>,
+        access: Option<&mut Access>,
     ) -> Exchange {
         let start = Instant::now();
         let version = request.version();
@@ -240,7 +244,7 @@ impl ProxyService {
         let exchange = if selection.cors.as_ref().is_some_and(|c| c.preflight) {
             Exchange::local(StatusCode::NO_CONTENT, "")
         } else {
-            self.forward(listener, peer, request, &authority, &selection)
+            self.forward(listener, peer, request, &authority, &selection, access)
                 .await
                 .unwrap_or_else(|error| error.response(selection.grpc))
         };
@@ -257,19 +261,25 @@ impl ProxyService {
         mut request: Request<RequestBody>,
         original: &Authority,
         selection: &Selection,
+        mut access: Option<&mut Access>,
     ) -> Result<Exchange, ProxyError> {
         let rule = &selection.rule;
         let backend = selection.backend.as_ref();
-        if let Some(r) = rule.redirect.as_ref().or_else(|| backend?.1.redirect.as_ref()) {
+        if let Some(r) =
+            rule.redirect.as_ref().or_else(|| backend?.filters.redirect.as_ref())
+        {
             let location = filter::location(r, listener, original, request.uri())?;
             let mut exchange = Exchange::local(r.status, "");
             exchange.response.headers_mut().insert(header::LOCATION, location);
             return Ok(exchange);
         }
-        let (cluster, filters) = backend.ok_or(ProxyError::InvalidBackend)?;
-        let key = cluster.select().ok_or(ProxyError::NoEndpoints)?;
-        let endpoint = self.pool.endpoint(key).ok_or(ProxyError::NoEndpoints)?;
-        let upgrade = Upgrade::request(&mut request, endpoint.key.protocol)?;
+        let backend = backend.ok_or(ProxyError::InvalidBackend)?;
+        if let Some(access) = access.as_deref_mut() {
+            access.service_name = backend.service_name.clone();
+        }
+        let filters = &backend.filters;
+        let cluster = &backend.cluster;
+        let upgrade = Upgrade::request(&mut request, cluster.spec.protocol)?;
         let (mut request, body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
             &mut request,
@@ -288,7 +298,7 @@ impl ProxyService {
         prepare_request(
             &mut request,
             authority,
-            &endpoint.key,
+            &cluster.spec,
             listener.tls,
             selection.grpc,
             trailers,
@@ -298,12 +308,8 @@ impl ProxyService {
             upgrade.restore(&mut request.headers);
         }
         let request = Request::from_parts(request, body);
-        let address = endpoint.key.address;
-        let mut exchange = self
-            .pool
-            .send(endpoint, request, upgrade, selection.budget)
-            .await
-            .map_err(|error| ProxyError::backend(address, error))?;
+        let mut exchange =
+            self.dispatch(cluster, request, upgrade, selection, access).await?;
         strip_hop_headers(exchange.response.headers_mut());
         Ok(exchange)
     }

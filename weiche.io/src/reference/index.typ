@@ -75,9 +75,6 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [Grace period before killing the controller pod on shutdown.],
 
   [`controller.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
-  [`controller.log.format`],
-  [`text`],
-  [Log format (`text` or `json`) passed via `WEICHE_LOG_FORMAT`.],
 
   [`controller.nodeSelector`, `tolerations`, `affinity`,
     `topologySpreadConstraints`, `priorityClassName`],
@@ -122,9 +119,6 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [Resource requests and limits for each proxy container.],
 
   [`proxy.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
-  [`proxy.log.format`],
-  [`text`],
-  [Log format (`text` or `json`) passed via `WEICHE_LOG_FORMAT`.],
 
   [`proxy.nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`,
     `priorityClassName`],
@@ -194,7 +188,6 @@ The `weiche` binary exposes three subcommands:
   columns: 3,
   table.header([Variable], [Default], [Description]),
   [`RUST_LOG`], [`info`], [Log filter for controller and proxy, including per-target overrides.],
-  [`WEICHE_LOG_FORMAT`], [`text`], [Log output format: `text` or `json`.],
   [`WEICHE_WORKERS`],
   [Available CPU parallelism],
   [Positive integer pinning the number of `compio` worker threads in
@@ -223,15 +216,40 @@ The `weiche` binary exposes three subcommands:
 
 == HTTP access logs
 
-The proxy emits one info-level event on the `weiche::access` target for each
-parsed HTTP/1, HTTP/2, or HTTP/3 request. Each event records the peer address,
-method, original path (without the query string), HTTP version, and status.
-`duration_us` measures the interval from request headers to response selection.
-A stream that ends before response selection has a null status.
+The proxy emits one JSON info-level event on the `weiche::access` target for
+each parsed HTTP/1, HTTP/2, or HTTP/3 request:
 
-Access events follow `WEICHE_LOG_FORMAT` and are enabled at the default
-`info` level. Set `RUST_LOG=info,weiche::access=off` to keep operational logs
-only. Each producer thread has a bounded insomnilog queue. When it fills,
+```json
+{
+  "level": "INFO",
+  "target": "weiche::access",
+  "message": "http request",
+  "StartUTC": "2026-11-29T01:02:03.000000Z",
+  "ClientAddr": "[2001:db8::1]:50123",
+  "RequestMethod": "GET",
+  "RequestPath": "/orders",
+  "RequestProtocol": "HTTP/2.0",
+  "ServiceName": "shop/orders",
+  "ServiceAddr": "[2001:db8::2]:8443",
+  "ServiceURL": "https://[2001:db8::2]:8443",
+  "DownstreamStatus": 200,
+  "Duration": 1523000
+}
+```
+
+`ServiceName` identifies the resolved Kubernetes Service as `namespace/name`.
+`ServiceAddr` and `ServiceURL` identify the endpoint used for the upstream
+attempt, even when the connection fails. A Service with no ready endpoints has a
+name and null endpoint fields. A local redirect or an unmatched route has null
+target fields.
+
+`RequestPath` contains the original path and excludes the query string.
+`Duration` measures nanoseconds from request headers to response selection.
+A request cancelled before response selection has a null `DownstreamStatus`.
+
+Controller and proxy operational logs also use JSON. Access events are enabled
+at the default `info` level. Set `RUST_LOG=info,weiche::access=off` to keep
+operational logs only. Each producer thread has a bounded insomnilog queue. When it fills,
 new records are dropped and the backend reports the total at shutdown.
 
 == Built-in proxy runtime defaults
@@ -271,24 +289,12 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
   `HTTPRoute303RedirectStatusCode`, `HTTPRoute307RedirectStatusCode`,
   `HTTPRoute308RedirectStatusCode`, `HTTPRouteResponseHeaderModification`,
   `HTTPRouteBackendRequestHeaderModification`, `HTTPRouteBackendProtocolH2C`,
-  `HTTPRouteBackendProtocolWebSocket`.
+  `HTTPRouteBackendProtocolWebSocket`, `HTTPRouteRetryCodes`,
+  `HTTPRouteRetryConnectionError`.
 - *GRPCRoute*: `GRPCRoute`, `GRPCRouteNamedRouteRule`,
   `GRPCRouteRequestHeaderModifier`.
-- *Layer 4 & TLS*: `TLSRoute`, `TCPRoute`, `UDPRoute`, `BackendTLSPolicy`.
-
-== Current limitations
-
-- `GatewayClass.spec.parametersRef` and
-  `Gateway.spec.infrastructure.parametersRef` are not supported
-  (`InvalidParameters`).
-- Gateway-wide `Gateway.spec.tls` options are not supported.
-- `TLS` listeners support `Passthrough` mode only; `HTTPS` listeners support
-  `Terminate` mode with a single `kubernetes.io/tls` `Secret`.
-- `HTTPRoute` rule `retry` and `RequestMirror` filters are not supported.
-- `BackendTLSPolicy` supports a single `Service` target, DNS
-  `validation.hostname`, and either one same-namespace CA `ConfigMap` (`ca.crt`)
-  or `wellKnownCACertificates: System` (`subjectAltNames` and custom `options`
-  are not supported).
+- *Layer 4 & TLS*: `TLSRoute`, `TCPRoute`, `UDPRoute`, `BackendTLSPolicy`,
+  `BackendTLSPolicySANValidation`.
 
 = Status conditions <status-conditions>
 

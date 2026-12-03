@@ -90,8 +90,7 @@ default `1`; `weight: 0` disables a backend) and the following filters:
   `exposeHeaders`, `allowCredentials`, and `maxAge` (default `5` seconds).
 
 `RequestRedirect` and `URLRewrite` cannot be combined on the same rule or
-between a rule and its backend filters (`IncompatibleFilters`). Rule-level
-`retry` and `RequestMirror` are not currently supported.
+between a rule and its backend filters (`IncompatibleFilters`).
 
 == Timeouts
 
@@ -99,6 +98,14 @@ between a rule and its backend filters (`IncompatibleFilters`). Rule-level
 `timeouts.backendRequest` (per-backend attempt budget) using `ms`, `s`, `m`, and
 `h` units. A value of `0s` disables the corresponding timeout. When omitted, the
 proxy enforces a default 10-second response-header timeout.
+
+== Retries
+
+An `HTTPRoute` rule can configure `retry` with `attempts` (additional retries,
+default `1`, `0` disables retries), `codes` (retryable backend HTTP status
+codes), and `backoff` (fixed delay between attempts, default `25ms`). Each
+attempt gets a fresh `timeouts.backendRequest` budget within the overall
+`timeouts.request` deadline; bodies up to 32 KiB can be replayed after dispatch.
 
 == Upstream protocols (`appProtocol`)
 
@@ -274,8 +281,10 @@ certificate verification when Weiche connects to an upstream `Service`.
 - A `BackendTLSPolicy` must reside in the same namespace as its target `Service`
   and specify a single `targetRefs` entry (`group: ""`, `kind: Service`, with
   optional `sectionName` matching a named `Service` port).
-- `validation.hostname` must be a valid DNS hostname used for SNI and
-  certificate verification.
+- `validation.hostname` supplies the upstream SNI and the default certificate
+  identity. Set `validation.subjectAltNames` to authenticate against an explicit
+  list of DNS or URI identities; the leaf certificate must match at least one
+  entry and chain to a configured root.
 - Provide trust roots via either a single same-namespace `ConfigMap` in
   `validation.caCertificateRefs` containing `ca.crt` (in `data` or
   `binaryData`), or `validation.wellKnownCACertificates: System` to use the
@@ -299,6 +308,9 @@ spec:
       sectionName: https
   validation:
     hostname: api-v2.apps.svc.cluster.local
+    subjectAltNames:
+      - type: URI
+        uri: spiffe://example.com/ns/apps/sa/api-v2
     caCertificateRefs:
       - group: ""
         kind: ConfigMap

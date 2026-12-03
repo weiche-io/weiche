@@ -3,10 +3,8 @@
 {{- $podAnnotations := merge (dict "weiche.io/settings" (include (print $.Template.BasePath "/settings.yaml") . | sha256sum)) (.Values.controller.podAnnotations | default dict) -}}
 {{- $nodeSelector := merge (dict "kubernetes.io/os" "linux") (.Values.controller.nodeSelector | default dict) -}}
 {{- $hasRustLog := false -}}
-{{- $hasLogFormat := false -}}
 {{- range .Values.controller.extraEnv -}}
 {{- if eq .name "RUST_LOG" -}}{{- $hasRustLog = true -}}{{- end -}}
-{{- if eq .name "WEICHE_LOG_FORMAT" -}}{{- $hasLogFormat = true -}}{{- end -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -63,10 +61,6 @@ spec:
             {{- if and .Values.controller.log.level (not $hasRustLog) }}
             - name: RUST_LOG
               value: {{ .Values.controller.log.level | quote }}
-            {{- end }}
-            {{- if and .Values.controller.log.format (not $hasLogFormat) }}
-            - name: WEICHE_LOG_FORMAT
-              value: {{ .Values.controller.log.format | quote }}
             {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}

@@ -13,7 +13,7 @@ use super::{
     http2::Upload,
     pool::ConnectionPool,
 };
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use compio::{runtime, tls::rustls::pki_types::ServerName};
 use cyper_core::{CompioExecutor, CompioTimer};
 use futures::TryFutureExt;
@@ -74,8 +74,7 @@ impl ConnectionPool {
 async fn open(endpoint: &EndpointKey, tcp: &TcpConfig) -> anyhow::Result<Io> {
     let stream = tcp::connect(endpoint.address, tcp).await?;
     let Some(tls) = &endpoint.tls else { return Ok(Io::plain(stream)?) };
-    let name = ServerName::try_from(tls.hostname.clone())
-        .context("invalid backend TLS hostname")?;
+    let name = ServerName::DnsName(tls.hostname.clone());
     let stream = TlsIo::connect(stream, name, tls.config()).await?;
     // the HTTP/2 client sends its preface immediately and requires h2 on TLS connections.
     ensure!(

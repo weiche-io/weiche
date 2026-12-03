@@ -11,8 +11,8 @@ use super::super::{
 use super::{cid, group, h3};
 use compio::{
     quic::{
-        Connecting, Endpoint, EndpointConfig, ServerConfig, TransportConfig,
-        crypto::rustls::QuicServerConfig,
+        Connecting, Endpoint, EndpointConfig, ServerBuilder, ServerConfig,
+        TransportConfig,
     },
     runtime::{
         self,
@@ -33,18 +33,19 @@ use tokio::sync::watch;
 struct Certificates(Vec<Arc<ServerTls>>);
 
 impl Certificates {
-    /// build the TLS configuration and retain its resolver for connections using it.
+    /// pair the HTTP/3 server builder with the certificate table used for its handshakes.
     fn configure(
         certs: &[Arc<ServerTls>],
-    ) -> io::Result<(Arc<Self>, Arc<QuicServerConfig>)> {
+    ) -> (Arc<Self>, ServerBuilder<rustls::ServerConfig>) {
         let keys = Arc::new(Self(certs.to_vec()));
-        let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[
+        let tls = rustls::ServerConfig::builder_with_protocol_versions(&[
             &rustls::version::TLS13,
         ])
         .with_no_client_auth()
         .with_cert_resolver(keys.clone());
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        Ok((keys, Arc::new(QuicServerConfig::try_from(tls).map_err(io::Error::other)?)))
+        let builder = ServerBuilder::new_with_rustls_server_config(tls)
+            .with_alpn_protocols(&["h3"]);
+        (keys, builder)
     }
 }
 
@@ -83,9 +84,9 @@ impl Listener {
         let (socket, reader) =
             worker.group.bind_quic(address, worker.id, quic.buffers)?;
         let mut updates = http.certs.subscribe();
-        let (keys, crypto) = Certificates::configure(&updates.borrow_and_update())?;
+        let (keys, builder) = Certificates::configure(&updates.borrow_and_update());
         let binding = http.binding.clone();
-        let mut config = ServerConfig::with_crypto(crypto);
+        let mut config = builder.build();
         let mut transport = TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(quic.max_concurrent_bidi_streams.into())
@@ -99,6 +100,7 @@ impl Listener {
         if let Ok(worker) = u16::try_from(worker.id) {
             endpoint.cid_generator(move || Box::new(cid::Generator(worker)));
         }
+        // the reuseport group owns the bound socket and routes its CIDs to this worker.
         let endpoint = Endpoint::new(socket, endpoint, Some(config.clone()), None)?;
         let (stop, shutdown) = watch::channel(false);
         let service = worker.server.service.clone();
@@ -142,9 +144,9 @@ async fn serve(
             _ = &mut stopping => break,
             changed = updates.changed() => {
                 if changed.is_err() { break; }
-                let (next, crypto) = Certificates::configure(&updates.borrow_and_update())?;
+                let (next, builder) = Certificates::configure(&updates.borrow_and_update());
                 keys = next;
-                config.crypto = crypto;
+                config.crypto = builder.build().crypto;
                 endpoint.set_server_config(Some(config.clone()));
             }
             Some(()) = connections.next(), if !connections.is_empty() => {},
@@ -195,6 +197,7 @@ async fn connection(
     let config = &worker.runtime;
     let mut stopping = std::pin::pin!(stopped(shutdown));
     let handshake = async {
+        // wait for the handshake before serving any 0-RTT data accepted by the builder.
         let mut transport = connecting.await?;
         let hello = transport.handshake_data()?;
         // a resumed connection must still select a listener from its handshake configuration.

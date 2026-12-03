@@ -1,7 +1,7 @@
 TYPST     ?= typst
-TYPST_CMD := $(TYPST) c --root . --features html
+TYPST_CMD := $(TYPST) c --root . --font-path .fonts --features html
 
-SITE_TMPLS := page.typ meta.typ build/nav.typ
+SITE_TMPLS := page.typ meta.typ diagram.typ build/nav.typ $(TYPST_FONTS)
 
 build/index.html: src/index.typ $(SITE_TMPLS)
 	$(call log,TYP,$<)

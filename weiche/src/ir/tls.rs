@@ -1,4 +1,5 @@
 //! prepared TLS settings shared by workers and compared by certificate content.
+mod san;
 use super::Protocol;
 use anyhow::ensure;
 use compio::tls::rustls::{
@@ -7,6 +8,7 @@ use compio::tls::rustls::{
     sign::{CertifiedKey, SingleCertAndKey},
 };
 use ring::digest::{self, SHA256};
+pub use san::SubjectAltName;
 use serde::{Deserialize, Serialize, Serializer};
 use std::{
     fmt,
@@ -80,8 +82,8 @@ struct Material<S> {
 
 /// serialized certificate chain and private key.
 type Identity = (Vec<u8>, Vec<u8>);
-/// serialized trust anchors and upstream ALPN selection.
-type Trust = (Vec<Vec<u8>>, Protocol);
+/// serialized trust anchors, upstream ALPN protocol and optional peer SANs.
+type Trust = (Vec<Vec<u8>>, Protocol, Arc<[SubjectAltName]>);
 
 impl TryFrom<Material<Identity>> for ServerTls {
     type Error = anyhow::Error;
@@ -93,9 +95,9 @@ impl TryFrom<Material<Identity>> for ServerTls {
 impl TryFrom<Material<Trust>> for BackendTls {
     type Error = anyhow::Error;
     fn try_from(material: Material<Trust>) -> anyhow::Result<Self> {
-        let (roots, protocol) = material.config;
+        let (roots, protocol, names) = material.config;
         let roots: Vec<_> = roots.into_iter().map(CertificateDer::from).collect();
-        Self::new(DnsName::try_from(material.hostname)?, &roots, protocol)
+        Self::new(DnsName::try_from(material.hostname)?, &roots, protocol, names)
     }
 }
 
@@ -159,8 +161,9 @@ impl ServerTls {
 #[derive(Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "Material<Trust>")]
 pub struct BackendTls {
-    /// verification name used in backend TLS handshakes.
-    pub hostname: String,
+    /// server name sent in the upstream ClientHello.
+    #[serde(serialize_with = "san::dns::serialize")]
+    pub hostname: DnsName<'static>,
     /// prepared client settings with their serialized trust inputs.
     config: Config<Arc<ClientConfig>, Trust>,
 }
@@ -171,6 +174,7 @@ impl BackendTls {
         hostname: DnsName<'_>,
         certs: &[CertificateDer<'_>],
         protocol: Protocol,
+        names: Arc<[SubjectAltName]>,
     ) -> anyhow::Result<Self> {
         let mut roots = RootCertStore::empty();
         for cert in certs {
@@ -178,20 +182,36 @@ impl BackendTls {
         }
         // an empty trust store would accept the policy but fail every backend handshake.
         ensure!(!roots.is_empty(), "CA bundle is empty");
-        let mut config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let builder = ClientConfig::builder();
+        // without explicit SANs the policy authenticates the SNI hostname as usual.
+        let builder = if names.is_empty() {
+            builder.with_root_certificates(roots)
+        } else {
+            let algorithms = builder.crypto_provider().signature_verification_algorithms;
+            builder.dangerous().with_custom_certificate_verifier(Arc::new(
+                san::Verifier { roots, algorithms, names: names.clone() },
+            ))
+        };
+        let mut config = builder.with_no_client_auth();
         let alpn = match protocol {
             Protocol::Http1 => &b"http/1.1"[..],
             Protocol::Http2 => b"h2",
         };
         config.alpn_protocols = vec![alpn.to_vec()];
         Ok(Self {
-            hostname: hostname.as_ref().to_owned(),
+            hostname: hostname.to_owned(),
             config: Config::new(
                 Arc::new(config),
-                (certs.iter().map(|c| c.as_ref().to_vec()).collect(), protocol),
-                certs.iter().map(AsRef::as_ref).chain([alpn]),
+                (
+                    certs.iter().map(|c| c.as_ref().to_vec()).collect(),
+                    protocol,
+                    names.clone(),
+                ),
+                certs
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .chain([alpn])
+                    .chain(names.iter().flat_map(SubjectAltName::fingerprint)),
             ),
         })
     }

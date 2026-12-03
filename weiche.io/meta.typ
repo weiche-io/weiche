@@ -2,7 +2,7 @@
 #let site = (
   name: "Weiche",
   url: "https://weiche.io",
-  description: "An experimental Kubernetes gateway, built in Rust.",
+  description: "A Kubernetes gateway, built in Rust.",
   repository: "https://github.com/weiche-io/weiche",
   source-ref: "master",
 )

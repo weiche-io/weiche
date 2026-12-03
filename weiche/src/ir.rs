@@ -12,14 +12,14 @@ pub use backend::{
 };
 pub use cors::{Cors, Origin};
 pub use route::{
-    Backend, Filters, HeaderChange, PathModifier, Redirect, Route, RouteAction,
+    Backend, Filters, HeaderChange, PathModifier, Redirect, Retry, Route, RouteAction,
     RouteHost, Timeouts, hostname_matches,
 };
 pub use snapshot::{
     Binding, ForwardingPolicy, GatewaySnapshot, Listener, PublishedSnapshot, Revision,
     SocketRoutes,
 };
-pub use tls::{BackendTls, ServerTls};
+pub use tls::{BackendTls, ServerTls, SubjectAltName};
 pub use transport::{
     SniRoutes, StreamListener, StreamRoute, TlsSocket, Transport, weighted_by,
 };

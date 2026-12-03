@@ -6,6 +6,9 @@ KIND_SHA256_arm64 := 8e1014e87c34901cc422a1445866835d1e666f2a61301c27e722bdeab5a
 KIND              := $(SPEC)/kind-$(KIND_VERSION)/kind
 NODE_IMAGE        := docker.io/kindest/node:v1.35.0
 PROFILES          := GATEWAY-HTTP,GATEWAY-GRPC,GATEWAY-TLS,GATEWAY-TCP,GATEWAY-UDP
+CONTACT           ?= https://github.com/weiche-io/weiche/issues
+MODE              ?= dedicated
+REPORT            ?= $(SPEC)/$(if $(TAG),standard-$(TAG)-$(MODE)-report.yaml,report.yaml)
 
 .PHONY: conformance-source conformance-tools conformance
 conformance-source: $(SUITE)/go.work
@@ -39,10 +42,18 @@ $(KIND):
 	chmod 755 "$@"
 
 conformance: $(SPEC)/conformance.test $(KIND)
+ifneq ($(TAG),)
+	$(call log,IMAGE,$(or $(IMAGE),ghcr.io/weiche-io/weiche:$(TAG)))
+	image="$(or $(IMAGE),ghcr.io/weiche-io/weiche:$(TAG))"
+ifeq ($(IMAGE),)
+	docker pull "$$image"
+endif
+else
 	$(call log,IMAGE,$(or $(IMAGE),localhost/weiche:spec))
 	image="$(or $(IMAGE),localhost/weiche:spec)"
 ifeq ($(IMAGE),)
 	docker build -t "$$image" .
+endif
 endif
 	run=$$(mktemp -d "$(abspath $(SPEC))/run.XXXXXXXX")
 	cluster=weiche-spec-$${run##*.}
@@ -58,8 +69,14 @@ endif
 	kubectl wait --for=condition=Established crd --all --timeout=2m
 	$(call log,APPLY,test/weiche.yaml)
 	kubectl create namespace gateway-conformance-infra
+ifneq ($(TAG),)
+	helm install weiche oci://ghcr.io/weiche-io/charts/weiche --version "$(TAG)" \
+	    --namespace weiche-spec --create-namespace -f test/weiche.yaml \
+	    --set "image.repository=$${image%:*}" --set "image.tag=$${image##*:}"
+else
 	helm install weiche charts/weiche --namespace weiche-spec --create-namespace -f test/weiche.yaml \
 	    --set "image.repository=$${image%:*}" --set "image.tag=$${image##*:}"
+endif
 	kubectl -n weiche-spec rollout status deployment/weiche --timeout=2m
 	kubectl wait --for=condition=Accepted gatewayclass/weiche --timeout=2m
 	# keep docker cp on the node's root filesystem because kind mounts /tmp separately.
@@ -70,12 +87,12 @@ endif
 	    /conformance.test -test.v -test.parallel=4 -test.run '^TestConformance$$' -test.timeout=35m \
 	    -gateway-class weiche -conformance-profiles $(PROFILES) \
 	    -organization weiche-io -project weiche -url https://github.com/weiche-io/weiche \
-	    -contact https://github.com/weiche-io/weiche/issues -version "$$(git rev-parse HEAD)" \
-	    -mode dedicated -report-output /report.yaml || status=$$?
+	    -contact "$(CONTACT)" -version "$(or $(TAG),$$(git rev-parse HEAD))" \
+	    -mode "$(MODE)" -report-output /report.yaml || status=$$?
 	if [ "$$status" -ne 0 ] && ! docker exec "$$node" test -f /report.yaml; then
 	    exit "$$status"
 	fi
-	$(call log,REPORT,$(SPEC)/report.yaml)
+	$(call log,REPORT,$(REPORT))
 	docker cp "$$node:/report.yaml" "$$run/report.yaml"
-	mv "$$run/report.yaml" "$(SPEC)/report.yaml"
+	mv "$$run/report.yaml" "$(REPORT)"
 	exit "$$status"

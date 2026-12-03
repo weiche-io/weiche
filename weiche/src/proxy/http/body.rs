@@ -3,6 +3,7 @@ use super::super::{
     net::h3::Upload,
     up::{PooledBody, TimedBody},
 };
+use super::replay::{Buffered, Recording};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -24,6 +25,10 @@ pub enum RequestBody {
         /// downstream receive stream and its framing state.
         Upload,
     ),
+    /// pass through the first upload while retaining a bounded copy.
+    Recording(Recording),
+    /// complete upload from a previous attempt.
+    Buffered(Buffered),
 }
 
 /// downstream response with either a complete local payload or a leased upstream body.
@@ -40,9 +45,9 @@ pub enum ResponseBody {
     ),
 }
 
-/// forward both inline body variants and normalize the first variant's transport error.
+/// forward inline body variants and normalize the first variant's transport error.
 macro_rules! forward_body {
-    ($name:ident, $first:ident, $second:ident) => {
+    ($name:ident, $first:ident, $($rest:ident),+) => {
         impl Body for $name {
             type Data = Bytes;
             type Error = io::Error;
@@ -56,7 +61,7 @@ macro_rules! forward_body {
                     Self::$first(body) => {
                         Pin::new(body).poll_frame(cx).map_err(io::Error::other)
                     }
-                    Self::$second(body) => Pin::new(body).poll_frame(cx),
+                    $(Self::$rest(body) => Pin::new(body).poll_frame(cx),)+
                 }
             }
 
@@ -64,7 +69,7 @@ macro_rules! forward_body {
             fn is_end_stream(&self) -> bool {
                 match self {
                     Self::$first(body) => body.is_end_stream(),
-                    Self::$second(body) => body.is_end_stream(),
+                    $(Self::$rest(body) => body.is_end_stream(),)+
                 }
             }
 
@@ -72,12 +77,12 @@ macro_rules! forward_body {
             fn size_hint(&self) -> SizeHint {
                 match self {
                     Self::$first(body) => body.size_hint(),
-                    Self::$second(body) => body.size_hint(),
+                    $(Self::$rest(body) => body.size_hint(),)+
                 }
             }
         }
     };
 }
 
-forward_body!(RequestBody, Incoming, Http3);
+forward_body!(RequestBody, Incoming, Http3, Recording, Buffered);
 forward_body!(ResponseBody, Full, Upstream);

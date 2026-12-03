@@ -15,6 +15,8 @@ pub struct RouteAction<T = Arc<ClusterSpec>> {
     /// route deadlines override the gateway's default header timeout.
     #[serde(default)]
     pub timeouts: Timeouts,
+    /// optional HTTP retry policy shared by matches of the same rule.
+    pub retry: Option<Arc<Retry>>,
 }
 
 /// backend-specific filters travel with the selected weighted reference.
@@ -28,6 +30,20 @@ pub struct Backend<T> {
     /// transformations scoped to this backend reference.
     #[serde(default)]
     pub filters: Arc<Filters>,
+    /// namespace-qualified Service name, absent from older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<Arc<str>>,
+}
+
+/// retry budget and backend responses explicitly declared retryable by the route.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retry {
+    /// maximum additional attempts after the initial request.
+    pub attempts: u64,
+    /// only these upstream status codes authorize another attempt.
+    pub codes: Vec<u16>,
+    /// fixed interval between the end of an attempt and the next dispatch.
+    pub backoff: Duration,
 }
 
 /// independent request and per-attempt budgets, with zero disabling a budget.

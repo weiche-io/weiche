@@ -2,7 +2,7 @@
 use super::{
     super::ir::{
         Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Protocol, RefError,
-        RouteAction, StreamRoute, Timeouts, Transport, ValueMatch,
+        Retry, RouteAction, StreamRoute, Timeouts, Transport, ValueMatch,
     },
     GatewayStores, filters,
     tls::Policies,
@@ -19,7 +19,7 @@ use weiche_gtwapi::v1::httproutes::{
     HttpRouteRules, HttpRouteRulesMatches,
     HttpRouteRulesMatchesHeadersType as HeaderType,
     HttpRouteRulesMatchesMethod as Method, HttpRouteRulesMatchesPathType as PathType,
-    HttpRouteRulesMatchesQueryParamsType as QueryType,
+    HttpRouteRulesMatchesQueryParamsType as QueryType, HttpRouteRulesRetry,
 };
 use weiche_gtwapi::v1::{
     grpcroutes::{
@@ -95,9 +95,7 @@ impl GatewayStores {
         rule: &HttpRouteRules,
         policies: &mut Policies,
     ) -> Result<HttpRule, ResolveError> {
-        if rule.retry.is_some() {
-            return Err(ResolveError::UnsupportedValue);
-        }
+        let retry = rule.retry.as_ref().map(retry_policy).transpose()?;
         let matches = match rule.matches.as_deref() {
             None | Some([]) => vec![Http::default()],
             Some(matches) => matches.iter().map(http_match).collect::<Result<_, _>>()?,
@@ -120,7 +118,12 @@ impl GatewayStores {
         let backends = self.resolve_backends(namespace, "HTTPRoute", policies, validated);
         Ok(HttpRule {
             matches,
-            action: RouteAction { backends, filters: Arc::new(filters), timeouts },
+            action: RouteAction {
+                backends,
+                filters: Arc::new(filters),
+                timeouts,
+                retry,
+            },
         })
     }
 
@@ -151,6 +154,7 @@ impl GatewayStores {
                 backends,
                 filters: Arc::new(filters),
                 timeouts: Default::default(),
+                retry: None,
             },
         })
     }
@@ -167,6 +171,9 @@ impl GatewayStores {
             .into_iter()
             .map(|(reference, filters)| Backend {
                 weight: reference.weight,
+                service_name: reference.service.then(|| {
+                    format!("{}/{}", reference.namespace, reference.name).into()
+                }),
                 cluster: resolve_backend(self, policies, namespace, source, reference)
                     .map(Arc::new),
                 filters: Arc::new(filters),
@@ -199,6 +206,25 @@ fn duration(mut input: &str) -> Result<Duration, ResolveError> {
         }
     }
     Err(ResolveError::UnsupportedValue)
+}
+
+/// compile the route's retry stanza before resolving its backend references.
+fn retry_policy(policy: &HttpRouteRulesRetry) -> Result<Arc<Retry>, ResolveError> {
+    let codes = policy.codes.as_deref().unwrap_or_default();
+    // only client and server error responses can trigger an HTTPRoute retry.
+    if codes.iter().any(|code| !(400..=599).contains(code)) {
+        return Err(ResolveError::UnsupportedValue);
+    }
+    Ok(Arc::new(Retry {
+        codes: codes.to_vec(),
+        attempts: policy.attempts.unwrap_or(1),
+        backoff: policy
+            .backoff
+            .as_deref()
+            .map(duration)
+            .transpose()?
+            .unwrap_or(Duration::from_millis(25)),
+    }))
 }
 
 /// parse both request budgets, preserving explicit zero durations.

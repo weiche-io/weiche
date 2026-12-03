@@ -156,7 +156,7 @@ impl Worker {
             drain,
         });
         let service = service_fn(|request| {
-            let access = Access::start(peer, &request);
+            let mut access = Access::start(peer, &request);
             let service = self.server.service.clone();
             let listener = listener.clone();
             let owner = owner.clone();
@@ -167,6 +167,7 @@ impl Worker {
                         owner.tls_listener.as_deref(),
                         peer,
                         request.map(RequestBody::Incoming),
+                        access.as_mut(),
                     )
                     .await;
                 if let Some(access) = access {

@@ -1,8 +1,8 @@
 //! select HTTP routes by hostname, path, method, headers and query parameters.
 use super::super::{
     super::ir::{
-        Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Route, RouteAction,
-        ValueMatch, hostname_matches, weighted_by,
+        Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Retry, Route,
+        RouteAction, ValueMatch, hostname_matches, weighted_by,
     },
     admission::Cluster,
     up::Deadlines,
@@ -35,11 +35,23 @@ pub struct Selection {
     /// listener rule and its response filters.
     pub rule: Arc<Filters>,
     /// selected target and backend-specific filters.
-    pub backend: Option<(Rc<Cluster>, Arc<Filters>)>,
+    pub backend: Option<SelectedBackend>,
     /// cross-origin decision made before request filters or upstream forwarding.
     pub cors: Option<cors::Decision>,
     /// request and attempt deadlines.
     pub budget: Deadlines,
+    /// retry policy retained with the selected weighted backend.
+    pub retry: Option<Arc<Retry>>,
+}
+
+/// the weighted Service reference chosen for this request.
+pub struct SelectedBackend {
+    /// round-robin state shared across references to the same endpoints.
+    pub cluster: Rc<Cluster>,
+    /// transformations configured on this reference.
+    pub filters: Arc<Filters>,
+    /// name to report even when the Service has no ready endpoints.
+    pub service_name: Option<Arc<str>>,
 }
 
 /// decoded first values, borrowing from the URI when no unescaping is necessary.
@@ -267,12 +279,14 @@ impl Router {
                     action: RouteAction {
                         filters: route.action.filters.clone(),
                         timeouts: route.action.timeouts,
+                        retry: route.action.retry.clone(),
                         backends: route
                             .action
                             .backends
                             .iter()
                             .map(|b| Backend {
                                 weight: b.weight,
+                                service_name: b.service_name.clone(),
                                 filters: b.filters.clone(),
                                 cluster: b
                                     .cluster
@@ -338,13 +352,19 @@ impl Router {
             .and_then(|b| b.filters.cors.as_ref())
             .or(action.filters.cors.as_ref())
             .map(|policy| cors::Decision::new(policy, method, headers));
-        let backend = backend
-            .and_then(|b| Some((b.cluster.as_ref().ok()?.clone(), b.filters.clone())));
+        let backend = backend.and_then(|b| {
+            Some(SelectedBackend {
+                cluster: b.cluster.as_ref().ok()?.clone(),
+                filters: b.filters.clone(),
+                service_name: b.service_name.clone(),
+            })
+        });
         Some(Selection {
             grpc: matches!(route.http.path, PathMatch::Grpc { .. }),
             rule: action.filters.clone(),
             backend,
             cors,
+            retry: action.retry.clone(),
             budget: Deadlines::new(start, action.timeouts, header_timeout),
         })
     }

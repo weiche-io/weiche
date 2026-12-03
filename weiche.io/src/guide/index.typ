@@ -9,10 +9,7 @@
 
 = Prerequisites <prerequisites>
 
-Weiche runs on Kubernetes clusters with Linux nodes that support `io_uring`.
-Multi-architecture container images (`linux/amd64` and `linux/arm64`) and the
-Helm chart are published to GitHub Container Registry. You need `kubectl` and
-`helm` configured against your cluster.
+Linux nodes with `io_uring` support, `kubectl`, and `helm`.
 
 = Install Gateway API CRDs <crds>
 
@@ -43,8 +40,7 @@ helm install weiche oci://ghcr.io/weiche-io/charts/weiche \
 By default, provisioned Gateway `Service`s use `ClusterIP`. Pass
 `--set proxy.service.type=LoadBalancer` on clusters with a load balancer
 controller, or `--set proxy.http3.enabled=true` to serve HTTP/3 on terminating
-HTTPS listeners. See #link("../reference/#helm-values")[Reference] for all Helm
-configuration options.
+HTTPS listeners.
 
 Confirm that the controller is running and has accepted the `weiche`
 `GatewayClass`:
@@ -149,8 +145,3 @@ load balancer IP):
 kubectl -n edge-gateways port-forward deployment/public 8080:80 &
 curl -H 'Host: echo.example.com' http://127.0.0.1:8080/hostname
 ```
-
-From here, explore #link("../routing/")[Routing] to add HTTPS, gRPC, TLS
-passthrough, TCP/UDP routes and `BackendTLSPolicy`, or read #link(
-  "../reference/",
-)[Reference] for all Helm values.
