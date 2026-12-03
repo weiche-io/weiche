@@ -1,9 +1,10 @@
 #import "/page.typ": canvas
 #import "@preview/cetz:0.5.2"
 
-// Unique light-mode hex palette aligned 1:1 with assets/common.css.
-// Each semantic role has a distinct hex so @media (prefers-color-scheme: dark)
-// can remap inline SVG attributes with zero JS and zero duplicate SVGs.
+// Paper palette adapted from the OINK Hugo theme (https://github.com/pgsty/oink,
+// commit ef3f119, assets/scss/td/_presets.scss). Copyright 2026 PGSTY
+// contributors, derived from Docsy, Copyright 2018 Google LLC and Docsy
+// contributors. Licensed under the Apache License, Version 2.0.
 #let palette = (
   panel: rgb("#ffffff"),
   inset: rgb("#efede8"),
@@ -27,7 +28,7 @@
 #let t-body = 7pt
 #let t-sub = 6.2pt
 
-#let diagram(caption: none, body) = html.figure(class: "diagram", {
+#let diagram(caption: none, body) = html.figure({
   canvas(body)
   if caption != none {
     html.figcaption(caption)
@@ -47,7 +48,7 @@
   )
   cetz.canvas(length: 1cm, {
     import cetz.draw: rect
-    // transparent bounding box; background color comes from CSS var(--paper).
+    // transparent bounding box; background color comes from the page canvas.
     rect((0, 0), (width, height), fill: none, stroke: none)
     body
   })

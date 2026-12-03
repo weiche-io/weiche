@@ -27,7 +27,7 @@ include mk/typst.mk
 
 .SECONDARY: $(STAGED_PAGES)
 
-web: build/index.html $(TARGET_PAGES) $(addprefix build/,$(ASSET_CSS) $(ASSET_STATIC) $(ASSET_FONTS))
+web: build/index.html $(TARGET_PAGES) $(addprefix build/,$(ASSET_CSS) $(ASSET_STATIC))
 
 build/nav.typ: $(SRC_META) src
 	$(call log,NAV,$@)

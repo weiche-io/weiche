@@ -1,3 +1,4 @@
+#import "@preview/catppuccin:1.1.0": flavors, set-code-theme
 #import "meta.typ": head, site
 #import "/build/nav.typ": items as nav-items
 
@@ -17,27 +18,24 @@
   "../" * path.matches("/").len()
 }
 
-#let banner(root, path) = {
-  html.a(href: "#main", class: "skip-link")[Skip to content]
-  html.header(class: "site-header wrap", {
-    html.a(href: root, class: "brand", aria-label: site.name + " home", {
-      html.img(src: root + "weiche.svg", width: 34, height: 34, alt: "")
-      site.name
-    })
-    html.nav(aria-label: "Main navigation", {
-      for item in nav-items {
-        let current = if path == item.path { (aria-current: "page") } else {
-          (:)
-        }
-        html.a(href: root + item.path, ..current, item.label)
-      }
-      html.a(href: site.repository)[GitHub]
-    })
+#let banner(root, path) = html.header({
+  html.a(href: root, aria-label: site.name + " home", {
+    html.img(src: root + "weiche.svg", width: 34, height: 34, alt: "")
+    site.name
   })
-}
+  html.nav(aria-label: "Main navigation", {
+    for item in nav-items {
+      let current = if path == item.path { (aria-current: "page") } else {
+        (:)
+      }
+      html.a(href: root + item.path, ..current, item.label)
+    }
+    html.a(href: site.repository)[GitHub]
+  })
+})
 
-#let footer(root, source-path: none) = html.footer(class: "site-footer wrap", {
-  html.a(class: "footer-brand", href: root, site.name)
+#let footer(root, source-path: none) = html.footer({
+  html.a(href: root, site.name)
   html.nav(aria-label: "Project links", {
     let source = if source-path == none {
       site.repository
@@ -49,20 +47,17 @@
   })
 })
 
-#let breadcrumbs(root, current) = html.nav(
-  class: "crumbs",
-  aria-label: "Breadcrumb",
-  {
-    html.a(href: root, site.name)
-    html.span(current)
-  },
-)
+#let breadcrumbs(root, current) = html.nav(aria-label: "Breadcrumb", {
+  html.a(href: root, site.name)
+  html.span(aria-hidden: true, "/")
+  html.span(current)
+})
 
 #let contents() = context {
   let sections = query(heading.where(level: 1))
   if sections.len() > 0 {
-    html.aside(class: "toc", {
-      html.p(id: "contents")[On this page]
+    html.aside({
+      html.p(id: "contents", html.strong[On this page])
       html.nav(aria-labelledby: "contents", {
         for section in sections { link(section.location(), section.body) }
       })
@@ -89,11 +84,11 @@
   title: site.name,
   description: site.description,
   path: derived-path,
-  main-class: "",
   body,
 ) = {
   let root = root-for(path)
   show image: html-image
+  show: set-code-theme.with(flavors.mocha)
   html.html(lang: "en", {
     html.head(head(
       title: title,
@@ -102,8 +97,9 @@
       root: root,
     ))
     html.body({
+      html.a(href: "#main")[Skip to content]
       banner(root, path)
-      html.main(id: "main", class: main-class, body)
+      html.main(id: "main", body)
       footer(root, source-path: source-path)
     })
   })
@@ -119,15 +115,14 @@
     title: meta.title + " — " + site.name,
     description: meta.description,
     path: path,
-    main-class: "wrap reader",
     {
-      html.header(class: "page-intro", {
+      html.header({
         breadcrumbs(root-for(path), meta.breadcrumb)
         html.h1(meta.heading)
-        html.p(class: "lede", meta.intro)
+        html.p(meta.intro)
       })
       contents()
-      html.article(class: "prose", body)
+      html.article(body)
     },
   )
 }

@@ -12,6 +12,10 @@ static ALLOCATOR: MiMalloc = MiMalloc;
 
 /// configure logging and start the requested process role.
 fn main() -> anyhow::Result<()> {
+    // compio-quic also enables ring. select AWS-LC before kube or backend TLS starts.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("install the TLS provider at startup");
     let _logs = logging::init()?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
