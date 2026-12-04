@@ -1,0 +1,35 @@
+name: PR title
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+permissions: {}
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Lint PR title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          fail() {
+            printf '::error::%s: %q\n' "$1" "$TITLE"
+            exit 1
+          }
+          if [[ "$TITLE" =~ ^[[:space:]] || "$TITLE" =~ [[:space:]]$ ]]; then
+            fail "PR title must not have leading or trailing whitespace"
+          fi
+          if [[ "$TITLE" == *"  "* ]]; then
+            fail "PR title must not contain consecutive spaces"
+          fi
+          if (( ${#TITLE} > 72 )); then
+            fail "PR title must be 72 characters or fewer (got ${#TITLE})"
+          fi
+          pattern='^([a-z0-9._-]+(, [a-z0-9._-]+)*|build\(deps(-dev)?\)): [a-z0-9].*[^.[:space:]]$'
+          if [[ ! "$TITLE" =~ $pattern ]]; then
+            fail "PR title must match '<scope>: <lowercase summary>' without a trailing period"
+          fi
