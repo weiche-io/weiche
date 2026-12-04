@@ -40,6 +40,8 @@ pub struct Plan {
     pub denied: bool,
     /// whether the gateway requested unsupported infrastructure parameters.
     pub invalid_parameters: bool,
+    /// whether the gateway requested an unsupported static address type.
+    pub unsupported_address: bool,
     /// gateway API reason paired with an observed provisioning failure.
     pub issue_reason: Option<&'static str>,
     /// provisioning failure to report on the gateway.
@@ -59,12 +61,20 @@ impl Plan {
                 .infrastructure
                 .as_ref()
                 .is_some_and(|i| i.parameters_ref.is_some());
+        // reject non-IP address types up front so Gateway.status reports UnsupportedAddress.
+        let unsupported_address =
+            !denied
+                && !invalid_parameters
+                && gateway.spec.addresses.iter().flatten().any(|addr| {
+                    addr.r#type.as_deref().unwrap_or("IPAddress") != "IPAddress"
+                });
         Self {
             gateway,
             addresses: vec![],
             programmed: false,
             denied,
             invalid_parameters,
+            unsupported_address,
             issue_reason: None,
             issue: None,
             listeners: vec![],
@@ -133,6 +143,7 @@ impl Plan {
     pub fn accepted(&self) -> bool {
         !self.denied
             && !self.invalid_parameters
+            && !self.unsupported_address
             && self.listeners.iter().any(|l| l.accepted)
     }
 

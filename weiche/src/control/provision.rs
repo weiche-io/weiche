@@ -136,7 +136,7 @@ pub async fn reconcile(
         .filter(|report| controlled_by(report.as_ref(), &uid));
     let requested_ips = requested_addresses(g, &options.service)
         .inspect_err(|error| {
-            plan.issue_reason = Some("AddressNotAssigned");
+            plan.issue_reason = Some("AddressNotUsable");
             plan.issue = Some(error.to_string());
         })
         .ok();
@@ -181,7 +181,23 @@ pub async fn reconcile(
     let Some(ips) = requested_ips else { return Ok(()) };
     let ports = plan.ports(options.http3);
     if !ports.is_empty() {
-        apply!(target.service(ports, &options.service, &ips));
+        if let Err(error) = applied
+            .ensure(client, &target, target.service(ports, &options.service, &ips))
+            .await
+        {
+            // kubernetes rejects out-of-range or already-allocated static clusterIPs with 422.
+            if !ips.is_empty()
+                && matches!(
+                    error.downcast_ref::<kube::Error>(),
+                    Some(kube::Error::Api(status)) if status.code == 422
+                )
+            {
+                plan.issue_reason = Some("AddressNotUsable");
+                plan.issue = Some(error.to_string());
+                return Ok(());
+            }
+            return Err(error);
+        }
     }
     let Some(service) = existing_service else { return Ok(()) };
     plan.addresses = if options.service.r#type == ServiceType::LoadBalancer {
@@ -317,6 +333,7 @@ pub async fn retired(
             || plans.iter().any(|p| {
                 !p.denied
                     && !p.invalid_parameters
+                    && !p.unsupported_address
                     && p.gateway.uid().as_deref() == Some(&owner.uid)
             })
         {
