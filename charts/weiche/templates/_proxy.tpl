@@ -4,16 +4,21 @@
 {{- if and (ne $port nil) (or (lt (int $port) 1) (gt (int $port) 65535)) -}}
 {{- fail "proxy.http3.advertisedPort must be between 1 and 65535" -}}
 {{- end -}}
+{{- $metrics := $p.metrics | default dict -}}
+{{- $annotations := $p.podAnnotations | default dict -}}
+{{- if $metrics.enabled -}}
+{{- $annotations = merge (dict) $annotations (dict "prometheus.io/scrape" "true" "prometheus.io/port" (printf "%d" (int $metrics.port)) "prometheus.io/path" "/metrics") -}}
+{{- end -}}
 {{- $extra := dict -}}
 {{- range $p.extraEnv -}}
-{{- if has .name (list "POD_UID" "WEICHE_SNAPSHOT" "WEICHE_PROVISIONER_BINDING" "WEICHE_HTTP3" "WEICHE_HTTP3_PORT") -}}
+{{- if has .name (list "POD_UID" "WEICHE_SNAPSHOT" "WEICHE_PROVISIONER_BINDING" "WEICHE_HTTP3" "WEICHE_HTTP3_PORT" "WEICHE_METRICS_ADDR") -}}
 {{- fail (printf "proxy.extraEnv cannot override %s" .name) -}}
 {{- end -}}
 {{- $_ := set $extra .name true -}}
 {{- end -}}
 metadata:
   labels: {{ $p.podLabels | toJson }}
-  annotations: {{ $p.podAnnotations | toJson }}
+  annotations: {{ $annotations | toJson }}
 spec:
   nodeSelector: {{ merge (dict "kubernetes.io/os" "linux") $p.nodeSelector | toJson }}
   terminationGracePeriodSeconds: {{ $p.terminationGracePeriodSeconds }}
@@ -52,6 +57,12 @@ spec:
       image: {{ include "weiche.image" . | quote }}
       imagePullPolicy: {{ .Values.image.pullPolicy }}
       args: ["proxy", "$(WEICHE_SNAPSHOT)"]
+      {{- if $metrics.enabled }}
+      ports:
+        - name: metrics
+          containerPort: {{ int $metrics.port }}
+          protocol: TCP
+      {{- end }}
       env:
         - name: WEICHE_SNAPSHOT
           valueFrom: {fieldRef: {fieldPath: spec.serviceAccountName}}
@@ -59,6 +70,10 @@ spec:
           value: {{ include "weiche.provisionerRole" . | quote }}
         - name: POD_UID
           valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+        {{- if $metrics.enabled }}
+        - name: WEICHE_METRICS_ADDR
+          value: {{ printf "[::]:%d" (int $metrics.port) | quote }}
+        {{- end }}
         {{- if $p.http3.enabled }}
         - name: WEICHE_HTTP3
           value: "true"

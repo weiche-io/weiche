@@ -3,6 +3,7 @@ use super::super::ir::{GatewaySnapshot, PublishedSnapshot, Revision};
 use anyhow::Context;
 use std::{
     env::{self, VarError},
+    net::SocketAddr,
     num::{NonZeroU16, NonZeroUsize},
     str::FromStr,
     sync::Arc,
@@ -73,6 +74,8 @@ pub struct RuntimeConfig {
     pub http_max_buffer: usize,
     /// maximum concurrent HTTP/2 streams.
     pub http2_max_concurrent_streams: u32,
+    /// optional dual-stack bind address for Prometheus /metrics scrapes.
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 impl RuntimeConfig {
@@ -114,6 +117,7 @@ impl RuntimeConfig {
             http_max_headers: 100,
             http_max_buffer: 32 * 1024,
             http2_max_concurrent_streams: 128,
+            metrics_addr: None,
         }
     }
 
@@ -133,6 +137,7 @@ impl RuntimeConfig {
         };
         config.quic.advertised_port =
             setting("WEICHE_HTTP3_PORT", "invalid WEICHE_HTTP3_PORT")?;
+        config.metrics_addr = super::super::metrics::listen_addr()?;
         Ok(config)
     }
 }

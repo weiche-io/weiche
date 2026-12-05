@@ -10,6 +10,7 @@ mod worker;
 
 use super::ir::GatewaySnapshot;
 use super::log;
+use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
 use compio::{driver::ProactorBuilder, runtime::Runtime};
@@ -135,24 +136,50 @@ pub async fn run(name: String, policy: RuntimeConfig) -> anyhow::Result<()> {
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
     let (stop, shutdown) = channel(false);
     let mut threads = Threads { stop, handles: Vec::new() };
+    let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
+    let metrics = ProxyMetrics::new(policy.workers.get());
     let http3 = policy.quic.enabled;
+    let metrics_addr = policy.metrics_addr;
     let watch_stop = shutdown.clone();
+    let watch_metrics = metrics.clone();
+    let metrics_admission = admission.clone();
     threads.spawn("weiche-proxy-watch".into(), move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("create control-plane Tokio runtime")?
-            .block_on(watch::run(name, http3, writer, state, watch_stop))
+            .block_on(async move {
+                let metrics_stop = watch_stop.clone();
+                let metrics_registry = watch_metrics.clone();
+                let metrics_server = async move {
+                    if let Some(addr) = metrics_addr {
+                        let render = Arc::new(move || {
+                            metrics_registry.render(
+                                metrics_admission.live(),
+                                metrics_admission.limit(),
+                                metrics_admission.rejected(),
+                            )
+                        });
+                        metrics::serve(addr, render, metrics_stop).await
+                    } else {
+                        std::future::pending().await
+                    }
+                };
+                tokio::select! {
+                    result = watch::run(name, http3, writer, state, watch_metrics, watch_stop) => result,
+                    result = metrics_server => result,
+                }
+            })
     })?;
 
     let listeners = Arc::new(listeners);
-    let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
     for id in 1..policy.workers.get() {
         // construct the worker-local future on its owning runtime.
         let config = reader.clone();
         let policy = policy.clone();
         let admission = admission.clone();
         let listeners = listeners.clone();
+        let worker_metrics = metrics.worker(id);
         let stop = shutdown.clone();
         let started = threads.spawn(format!("weiche-worker-{id}"), move || {
             let io = runtime().context("create worker compio runtime")?;
@@ -162,13 +189,29 @@ pub async fn run(name: String, policy: RuntimeConfig) -> anyhow::Result<()> {
                 worker = id,
                 driver = format!("{:?}", io.driver_type())
             );
-            io.block_on(worker::run(id, config, policy, admission, listeners, stop))
+            io.block_on(worker::run(
+                id,
+                config,
+                policy,
+                admission,
+                listeners,
+                worker_metrics,
+                stop,
+            ))
         });
         if started.is_err() {
             return threads.join(started).await;
         }
     }
-    let result =
-        worker::run(0, reader, policy, admission, listeners.clone(), shutdown).await;
+    let result = worker::run(
+        0,
+        reader,
+        policy,
+        admission,
+        listeners.clone(),
+        metrics.worker(0),
+        shutdown,
+    )
+    .await;
     threads.join(result.context("worker 0")).await
 }

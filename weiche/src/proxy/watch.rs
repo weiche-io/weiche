@@ -1,9 +1,12 @@
 //! consume this gateway's snapshot and acknowledge it after all local workers bind.
 use super::super::log;
 use super::{
-    super::ir::{
-        GatewaySnapshot, Transport,
-        wire::{self, CHUNK_KEY, MANIFEST_KEY, SNAPSHOT_KEY, SnapshotManifest},
+    super::{
+        ir::{
+            GatewaySnapshot, Transport,
+            wire::{self, CHUNK_KEY, MANIFEST_KEY, SNAPSHOT_KEY, SnapshotManifest},
+        },
+        metrics::ProxyMetrics,
     },
     config,
     net::{WorkerGroupState, WorkerStatus},
@@ -30,6 +33,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs, io,
     net::SocketAddr,
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::watch;
@@ -155,6 +159,7 @@ pub async fn run(
     http3: bool,
     mut tx: config::Writer,
     mut workers: watch::Receiver<WorkerGroupState>,
+    metrics: Arc<ProxyMetrics>,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     pending()?;
@@ -213,6 +218,7 @@ pub async fn run(
             } else {
                 pending()?;
             }
+            metrics.set_ready(next_local.is_some());
             local = next_local;
         }
         let next_ack = serving.as_ref().map(|(_, listeners)| listeners.clone());
@@ -268,19 +274,26 @@ pub async fn run(
                                 current.version != wire::version(&bytes)
                             }) {
                                 match Desired::apply(&bytes, &mut tx, http3) {
-                                    Ok(next) => desired = Some(next),
-                                    Err(e) => log!(
-                                        error,
-                                        "invalid proxy snapshot",
-                                        error = e.to_string(),
-                                        secret = secret.name_any()
-                                    ),
+                                    Ok(next) => {
+                                        metrics.snapshot_reloaded(Some(next.revision));
+                                        desired = Some(next);
+                                    }
+                                    Err(e) => {
+                                        metrics.snapshot_reloaded(None);
+                                        log!(
+                                            error,
+                                            "invalid proxy snapshot",
+                                            error = e.to_string(),
+                                            secret = secret.name_any()
+                                        );
+                                    }
                                 }
                             }
                         }
                         Err(e) => {
                             // keep the last valid snapshot serving across transient chunk fetch races.
                             pending_reload = true;
+                            metrics.snapshot_reloaded(None);
                             log!(
                                 warn,
                                 "could not load proxy snapshot",

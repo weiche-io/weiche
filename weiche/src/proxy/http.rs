@@ -10,7 +10,10 @@ pub mod server;
 pub mod wire;
 
 use super::{
-    super::ir::{Binding, ClusterSpec, PublishedSnapshot, Revision},
+    super::{
+        ir::{Binding, ClusterSpec, PublishedSnapshot, Revision},
+        metrics::WorkerMetrics,
+    },
     admission::{Cluster, EndpointKey},
     config::RuntimeConfig,
     up::{ConnectionPool, Exchange, Upgrade},
@@ -111,6 +114,8 @@ pub struct ProxyService {
     view: RefCell<WorkerView>,
     /// pool reconciled when the active snapshot changes.
     pool: Rc<ConnectionPool>,
+    /// worker-local cache-line-aligned metric shard.
+    metrics: Arc<WorkerMetrics>,
     /// alternative services for the HTTPS sockets with a bound QUIC endpoint.
     advertised: RefCell<BTreeMap<SocketAddr, (Rc<Binding>, HeaderValue)>>,
 }
@@ -120,6 +125,7 @@ impl ProxyService {
     pub fn new(
         snapshot: Arc<PublishedSnapshot>,
         runtime: &RuntimeConfig,
+        metrics: Arc<WorkerMetrics>,
     ) -> anyhow::Result<Self> {
         let (view, endpoints) = WorkerView::prepare(&snapshot, None)?;
         let pool = ConnectionPool::new(runtime);
@@ -128,6 +134,7 @@ impl ProxyService {
             view: RefCell::new(view),
             advertised: RefCell::default(),
             pool,
+            metrics,
         })
     }
 
@@ -195,6 +202,22 @@ impl ProxyService {
 
     /// route the original request and apply response filters to the selected response.
     pub async fn call(
+        &self,
+        listener: &Binding,
+        tls_listener: Option<&str>,
+        peer: SocketAddr,
+        request: Request<RequestBody>,
+        access: Option<&mut Access>,
+    ) -> Exchange {
+        let mut metric = self.metrics.start_request(request.version());
+        let exchange =
+            self.call_inner(listener, tls_listener, peer, request, access).await;
+        metric.finish(exchange.response.status());
+        exchange
+    }
+
+    /// evaluate routing, filters and forwarding for one downstream HTTP request.
+    async fn call_inner(
         &self,
         listener: &Binding,
         tls_listener: Option<&str>,

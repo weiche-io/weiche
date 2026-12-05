@@ -1,6 +1,6 @@
 [package]
 name = "weiche"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A Kubernetes networking gateway"
@@ -48,6 +48,7 @@ serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = [
     "macros",
+    "net",
     "rt",
     "io-util",
     "signal",

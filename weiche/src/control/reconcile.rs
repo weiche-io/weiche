@@ -1,5 +1,8 @@
 //! hold the Kubernetes writer lease while compiling and reconciling gateway workloads.
-use super::super::log;
+use super::super::{
+    log,
+    metrics::{self, ControlMetrics},
+};
 use super::{
     GatewayController, GatewayStores,
     config::Settings,
@@ -10,12 +13,14 @@ use super::{
 use anyhow::Context;
 use kube::{Client, ResourceExt};
 use kube_lease_manager::LeaseManagerBuilder;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 /// start resource watches and reconcile while holding the writer lease.
 pub async fn run() -> anyhow::Result<()> {
     let settings = Settings::load()?;
+    let metrics_addr = metrics::listen_addr()?;
+    let metrics = Arc::new(ControlMetrics::default());
     let options = &settings.installation;
     let mut lease_config = kube::Config::infer().await?;
     let client = Client::try_from(lease_config.clone())?;
@@ -37,6 +42,16 @@ pub async fn run() -> anyhow::Result<()> {
     let controller = GatewayController::new(client.clone());
     let stores = controller.stores();
     let (tx, rx) = watch::channel(());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let metrics_server = async {
+        if let Some(addr) = metrics_addr {
+            let m = metrics.clone();
+            let render = Arc::new(move || m.render());
+            metrics::serve(addr, render, stop_rx).await
+        } else {
+            std::future::pending().await
+        }
+    };
     let election = async {
         let mut leader = false;
         loop {
@@ -44,14 +59,16 @@ pub async fn run() -> anyhow::Result<()> {
                 biased;
                 next = lease.changed() => {
                     leader = next.context("controller lease lost or unavailable")?;
+                    metrics.set_leader(leader);
                     log!(info, "controller lease changed", leader = leader);
                 }
-                result = lead(&client, &stores, &settings, rx.clone()), if leader => return result,
+                result = lead(&client, &stores, &settings, &metrics, rx.clone()), if leader => return result,
             }
         }
     };
     let result = tokio::select! {
         result = election => result,
+        result = metrics_server => result,
         _ = controller.run(tx) => anyhow::bail!("gateway watches stopped"),
         _ = super::super::shutdown() => Ok(()),
     };
@@ -64,6 +81,7 @@ async fn lead(
     client: &Client,
     stores: &GatewayStores,
     settings: &Settings,
+    metrics: &ControlMetrics,
     mut changes: watch::Receiver<()>,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
@@ -128,6 +146,9 @@ async fn lead(
             log!(warn, "could not retire gateway resources", error = error.to_string());
             retry = true;
         }
+        let accepted = plans.iter().filter(|p| p.accepted()).count();
+        let programmed = plans.iter().filter(|p| p.programmed && p.accepted()).count();
+        metrics.reconciled(!retry, plans.len(), accepted, programmed);
         tokio::select! {
             change = changes.changed() => {change.context("gateway watches stopped")?;}
             _ = tokio::time::sleep(Duration::from_secs(if retry {1} else {30})) => {}
