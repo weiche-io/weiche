@@ -36,6 +36,9 @@ controller:
   terminationGracePeriodSeconds: 10
   log:
     level: info
+  metrics:
+    enabled: false
+    port: 9090
   extraEnv: []
 
 proxy:
@@ -73,3 +76,6 @@ proxy:
   http3:
     enabled: false
     advertisedPort: null
+  metrics:
+    enabled: false
+    port: 9090
