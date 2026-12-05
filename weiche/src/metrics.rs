@@ -134,6 +134,191 @@ impl Drop for RequestGuard {
     }
 }
 
+/// shared proxy metrics registry aggregated only on Prometheus scrapes.
+pub struct ProxyMetrics {
+    /// one cache-line-aligned shard per compio worker.
+    workers: Box<[Arc<WorkerMetrics>]>,
+    /// last applied gateway snapshot revision.
+    snapshot_revision: AtomicU64,
+    /// successful snapshot reloads.
+    snapshot_reloads_ok: AtomicU64,
+    /// failed snapshot reloads.
+    snapshot_reloads_err: AtomicU64,
+    /// 1 when all workers have bound the active snapshot, else 0.
+    ready: AtomicU64,
+}
+
+impl ProxyMetrics {
+    /// allocate one metric shard per worker thread.
+    pub fn new(workers: usize) -> Arc<Self> {
+        let shards = (0..workers)
+            .map(|_| Arc::new(WorkerMetrics::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Arc::new(Self {
+            workers: shards,
+            snapshot_revision: AtomicU64::new(0),
+            snapshot_reloads_ok: AtomicU64::new(0),
+            snapshot_reloads_err: AtomicU64::new(0),
+            ready: AtomicU64::new(0),
+        })
+    }
+
+    /// return the shard owned by the given worker index.
+    pub fn worker(&self, id: usize) -> Arc<WorkerMetrics> {
+        self.workers[id].clone()
+    }
+
+    /// record a snapshot reload outcome and revision.
+    pub fn snapshot_reloaded(&self, revision: Option<usize>) {
+        if let Some(rev) = revision {
+            self.snapshot_revision.store(rev as u64, Ordering::Relaxed);
+            self.snapshot_reloads_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.snapshot_reloads_err.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// record whether the proxy readiness marker is active.
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(u64::from(ready), Ordering::Relaxed);
+    }
+
+    /// render all proxy metrics in Prometheus text exposition format.
+    pub fn render(
+        &self,
+        active_conns: usize,
+        conn_limit: usize,
+        rejected_conns: u64,
+    ) -> String {
+        let mut out = String::with_capacity(4096);
+        let mut in_flight: i64 = 0;
+        let mut requests = [[0u64; 6]; 3];
+        let mut buckets = [[0u64; 12]; 3];
+        let mut duration_ns = [0u64; 3];
+        let mut retries = 0u64;
+        for shard in &self.workers {
+            in_flight += shard.in_flight.load(Ordering::Relaxed);
+            retries += shard.retries.load(Ordering::Relaxed);
+            for p in 0..3 {
+                duration_ns[p] += shard.duration_ns[p].load(Ordering::Relaxed);
+                for s in 0..6 {
+                    requests[p][s] += shard.requests[p][s].load(Ordering::Relaxed);
+                }
+                for b in 0..12 {
+                    buckets[p][b] += shard.buckets[p][b].load(Ordering::Relaxed);
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP weiche_http_requests_total Total downstream HTTP requests."
+        );
+        let _ = writeln!(out, "# TYPE weiche_http_requests_total counter");
+        for (p, proto) in PROTOCOLS.iter().enumerate() {
+            for (s, status) in STATUSES.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "weiche_http_requests_total{{protocol=\"{proto}\",status=\"{status}\"}} {}",
+                    requests[p][s]
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP weiche_http_request_duration_seconds Downstream HTTP request latency."
+        );
+        let _ = writeln!(out, "# TYPE weiche_http_request_duration_seconds histogram");
+        for (p, proto) in PROTOCOLS.iter().enumerate() {
+            let total: u64 = requests[p].iter().sum();
+            let mut cumulative = 0u64;
+            for (b, le) in BUCKETS_LE.iter().enumerate() {
+                cumulative += buckets[p][b];
+                let _ = writeln!(
+                    out,
+                    "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"{le}\"}} {cumulative}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"+Inf\"}} {total}"
+            );
+            let _ = writeln!(
+                out,
+                "weiche_http_request_duration_seconds_sum{{protocol=\"{proto}\"}} {:.9}",
+                duration_ns[p] as f64 / 1e9
+            );
+            let _ = writeln!(
+                out,
+                "weiche_http_request_duration_seconds_count{{protocol=\"{proto}\"}} {total}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP weiche_http_requests_in_flight Currently executing HTTP requests."
+        );
+        let _ = writeln!(out, "# TYPE weiche_http_requests_in_flight gauge");
+        let _ = writeln!(out, "weiche_http_requests_in_flight {}", in_flight.max(0));
+        let _ = writeln!(
+            out,
+            "# HELP weiche_upstream_retries_total Total upstream HTTP retry attempts."
+        );
+        let _ = writeln!(out, "# TYPE weiche_upstream_retries_total counter");
+        let _ = writeln!(out, "weiche_upstream_retries_total {retries}");
+        let _ = writeln!(
+            out,
+            "# HELP weiche_downstream_connections_active Active downstream connection permits."
+        );
+        let _ = writeln!(out, "# TYPE weiche_downstream_connections_active gauge");
+        let _ = writeln!(out, "weiche_downstream_connections_active {active_conns}");
+        let _ = writeln!(
+            out,
+            "# HELP weiche_downstream_connections_limit Maximum downstream connection permits."
+        );
+        let _ = writeln!(out, "# TYPE weiche_downstream_connections_limit gauge");
+        let _ = writeln!(out, "weiche_downstream_connections_limit {conn_limit}");
+        let _ = writeln!(
+            out,
+            "# HELP weiche_downstream_connections_rejected_total Downstream connections rejected by admission limit."
+        );
+        let _ =
+            writeln!(out, "# TYPE weiche_downstream_connections_rejected_total counter");
+        let _ = writeln!(
+            out,
+            "weiche_downstream_connections_rejected_total {rejected_conns}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP weiche_snapshot_revision Last applied gateway snapshot revision."
+        );
+        let _ = writeln!(out, "# TYPE weiche_snapshot_revision gauge");
+        let _ = writeln!(
+            out,
+            "weiche_snapshot_revision {}",
+            self.snapshot_revision.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP weiche_snapshot_reloads_total Total gateway snapshot reload attempts."
+        );
+        let _ = writeln!(out, "# TYPE weiche_snapshot_reloads_total counter");
+        let _ = writeln!(
+            out,
+            "weiche_snapshot_reloads_total{{result=\"ok\"}} {}",
+            self.snapshot_reloads_ok.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "weiche_snapshot_reloads_total{{result=\"error\"}} {}",
+            self.snapshot_reloads_err.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# HELP weiche_ready Whether the proxy is ready to serve.");
+        let _ = writeln!(out, "# TYPE weiche_ready gauge");
+        let _ = writeln!(out, "weiche_ready {}", self.ready.load(Ordering::Relaxed));
+        out
+    }
+}
+
 /// control-plane metrics registry for the gateway controller.
 #[derive(Default)]
 pub struct ControlMetrics {
