@@ -7,7 +7,9 @@ KIND              := $(SPEC)/kind-$(KIND_VERSION)/kind
 NODE_IMAGE        := docker.io/kindest/node:v1.35.0
 PROFILES          := GATEWAY-HTTP,GATEWAY-GRPC,GATEWAY-TLS,GATEWAY-TCP,GATEWAY-UDP
 CONTACT           ?= https://github.com/weiche-io/weiche/issues
-MODE              ?= dedicated
+MODE              ?= default
+USABLE_ADDRESS    ?= 10.96.200.10
+UNUSABLE_ADDRESS  ?= 192.0.2.1
 REPORT            ?= $(SPEC)/$(if $(TAG),standard-$(TAG)-$(MODE)-report.yaml,report.yaml)
 
 .PHONY: conformance-source conformance-tools conformance
@@ -72,7 +74,7 @@ endif
 ifneq ($(TAG),)
 	helm install weiche oci://ghcr.io/weiche-io/charts/weiche --version "$(TAG)" \
 	    --namespace weiche-spec --create-namespace -f test/weiche.yaml \
-	    --set "image.repository=$${image%:*}" --set "image.tag=$${image##*:}"
+	    $(if $(IMAGE),--set "image.repository=$${image%:*}" --set "image.tag=$${image##*:}")
 else
 	helm install weiche charts/weiche --namespace weiche-spec --create-namespace -f test/weiche.yaml \
 	    --set "image.repository=$${image%:*}" --set "image.tag=$${image##*:}"
@@ -88,7 +90,8 @@ endif
 	    -gateway-class weiche -conformance-profiles $(PROFILES) \
 	    -organization weiche-io -project weiche -url https://github.com/weiche-io/weiche \
 	    -contact "$(CONTACT)" -version "$(or $(TAG),$$(git rev-parse HEAD))" \
-	    -mode "$(MODE)" -report-output /report.yaml || status=$$?
+	    -mode "$(MODE)" -usable-address "$(USABLE_ADDRESS)" -unusable-address "$(UNUSABLE_ADDRESS)" \
+	    -report-output /report.yaml || status=$$?
 	if [ "$$status" -ne 0 ] && ! docker exec "$$node" test -f /report.yaml; then
 	    exit "$$status"
 	fi

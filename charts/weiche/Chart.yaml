@@ -1,6 +1,6 @@
 apiVersion: v2
 name: weiche
-description: Weiche gateway controller for clusters with Gateway API v1.7.0 standard CRDs
+description: Weiche gateway standard installation
 type: application
-version: 0.2.2
-appVersion: "0.2.2"
+version: 0.2.3
+appVersion: "0.2.3"

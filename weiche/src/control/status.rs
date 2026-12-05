@@ -110,6 +110,7 @@ const FEATURES: &[&str] = &[
     "GatewayInfrastructure",
     "GatewayPort8080",
     "GatewayRouteHostnameIntersectionPrecedence",
+    "GatewayStaticAddresses",
     "HTTPRoute",
     "HTTPRoute303RedirectStatusCode",
     "HTTPRoute307RedirectStatusCode",
@@ -278,6 +279,8 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
         )
     } else if plan.invalid_parameters {
         ("InvalidParameters", "gateway infrastructure parametersRef is not supported")
+    } else if plan.unsupported_address {
+        ("UnsupportedAddress", "only IPAddress gateway addresses are supported")
     } else {
         (
             if all_valid { "Accepted" } else { "ListenersNotValid" },

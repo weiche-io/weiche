@@ -86,7 +86,7 @@ async fn lead(
                 continue;
             }
             let mut plan = Plan::new(gateway, settings);
-            if plan.denied || plan.invalid_parameters {
+            if plan.denied || plan.invalid_parameters || plan.unsupported_address {
                 plans.push(plan);
                 continue;
             }

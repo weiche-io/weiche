@@ -3,7 +3,7 @@ use super::super::log;
 use super::{
     super::ir::{
         GatewaySnapshot, Transport,
-        wire::{self, SNAPSHOT_KEY},
+        wire::{self, CHUNK_KEY, MANIFEST_KEY, SNAPSHOT_KEY, SnapshotManifest},
     },
     config,
     net::{WorkerGroupState, WorkerStatus},
@@ -26,7 +26,12 @@ use kube::{
     },
 };
 use serde_json::json;
-use std::{collections::BTreeSet, fs, io, net::SocketAddr, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs, io,
+    net::SocketAddr,
+    time::Duration,
+};
 use tokio::sync::watch;
 
 /// readiness marker containing the last applied snapshot digest.
@@ -58,19 +63,48 @@ struct Desired {
     sockets: BTreeSet<(Transport, SocketAddr)>,
 }
 
+/// read an inline snapshot or reassemble a chunked snapshot using the local chunk cache.
+async fn load_payload(
+    secret: &Secret,
+    secrets: &Api<Secret>,
+    cache: &mut HashMap<String, Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
+    let data = secret.data.as_ref().context("missing snapshot data")?;
+    if let Some(bytes) = data.get(SNAPSHOT_KEY) {
+        cache.clear();
+        return Ok(bytes.0.clone());
+    }
+    let manifest_bytes = &data.get(MANIFEST_KEY).context("missing snapshot payload")?.0;
+    let manifest = SnapshotManifest::decode(manifest_bytes)?;
+    let mut payload = Vec::new();
+    for chunk_name in &manifest.chunks {
+        if !cache.contains_key(chunk_name) {
+            let chunk_secret = secrets
+                .get(chunk_name)
+                .await
+                .with_context(|| format!("fetch snapshot chunk {chunk_name}"))?;
+            let chunk_bytes = chunk_secret
+                .data
+                .and_then(|mut d| d.remove(CHUNK_KEY))
+                .with_context(|| format!("missing chunk payload in {chunk_name}"))?
+                .0;
+            cache.insert(chunk_name.clone(), chunk_bytes);
+        }
+        payload.extend_from_slice(&cache[chunk_name]);
+    }
+    // verify the reassembled bytes match the manifest digest before decoding.
+    ensure!(
+        wire::version(&payload) == manifest.version,
+        "reassembled snapshot digest mismatch"
+    );
+    let active: BTreeSet<&str> = manifest.chunks.iter().map(String::as_str).collect();
+    cache.retain(|k, _| active.contains(k.as_str()));
+    Ok(payload)
+}
+
 impl Desired {
     /// decode the snapshot and publish its listener configuration to the workers.
-    fn apply(
-        secret: &Secret,
-        tx: &mut config::Writer,
-        http3: bool,
-    ) -> anyhow::Result<Self> {
-        let bytes = &secret
-            .data
-            .as_ref()
-            .and_then(|data| data.get(SNAPSHOT_KEY))
-            .context("missing snapshot payload")?
-            .0;
+    fn apply(bytes: &[u8], tx: &mut config::Writer, http3: bool) -> anyhow::Result<Self> {
         let snapshot = GatewaySnapshot::decode(bytes)?;
         let listeners = snapshot.listener_version()?;
         let mut sockets: BTreeSet<_> = snapshot.streams.keys().copied().collect();
@@ -141,9 +175,12 @@ pub async fn run(
     let secrets = Api::<Secret>::namespaced(client.clone(), ns);
     let (store, writer) = reflector::store();
     let filter = watcher::Config::default().fields(&format!("metadata.name={name}"));
-    let stream = reflector::reflector(writer, watcher(secrets, filter)).default_backoff();
+    let stream =
+        reflector::reflector(writer, watcher(secrets.clone(), filter)).default_backoff();
     tokio::pin!(stream);
     let secret_ref = ObjectRef::new(&name).within(ns);
+    let mut chunk_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut pending_reload = false;
     let mut desired: Option<Desired> = None;
     let mut serving = None;
     let mut local = None;
@@ -192,10 +229,14 @@ pub async fn run(
                 }
             }
         }
+        let mut reload = false;
         tokio::select! {
             _ = &mut shutdown => break,
             _ = &mut stop => break,
             change = workers.changed() => { change.context("worker reports stopped")?; }
+            _ = tokio::time::sleep(Duration::from_secs(1)), if pending_reload => {
+                reload = true;
+            }
             _ = refresh.tick() => {
                 match authorized(&bindings, &binding_name).await {
                     Ok(false) => { log!(info, "gateway namespace authorization withdrawn"); break; }
@@ -205,17 +246,50 @@ pub async fn run(
             }
             event = stream.next() => match event.context("snapshot watch stopped")? {
                 Ok(Event::Apply(_) | Event::Delete(_) | Event::InitDone) => {
-                    desired = store.get(&secret_ref).and_then(|secret| {
-                        Desired::apply(&secret, &mut tx, http3)
-                            .inspect_err(|e| log!(error, "invalid proxy snapshot", error = e.to_string(), secret = secret.name_any()))
-                            .ok()
-                    });
-                    if desired.is_none() {
-                        tx.publish(GatewaySnapshot::default());
-                    }
+                    reload = true;
                 }
                 Ok(Event::Init | Event::InitApply(_)) => {}
                 Err(e) => log!(warn, "snapshot watch interrupted", error = e.to_string()),
+            }
+        }
+        if reload {
+            match store.get(&secret_ref) {
+                None => {
+                    chunk_cache.clear();
+                    pending_reload = false;
+                    desired = None;
+                    tx.publish(GatewaySnapshot::default());
+                }
+                Some(secret) => {
+                    match load_payload(&secret, &secrets, &mut chunk_cache).await {
+                        Ok(bytes) => {
+                            pending_reload = false;
+                            if desired.as_ref().is_none_or(|current| {
+                                current.version != wire::version(&bytes)
+                            }) {
+                                match Desired::apply(&bytes, &mut tx, http3) {
+                                    Ok(next) => desired = Some(next),
+                                    Err(e) => log!(
+                                        error,
+                                        "invalid proxy snapshot",
+                                        error = e.to_string(),
+                                        secret = secret.name_any()
+                                    ),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            // keep the last valid snapshot serving across transient chunk fetch races.
+                            pending_reload = true;
+                            log!(
+                                warn,
+                                "could not load proxy snapshot",
+                                error = e.to_string(),
+                                secret = secret.name_any()
+                            );
+                        }
+                    }
+                }
             }
         }
     }
