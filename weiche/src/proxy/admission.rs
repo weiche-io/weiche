@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -61,21 +61,45 @@ pub struct Admission {
     live: AtomicUsize,
     /// maximum number of concurrent permits.
     limit: usize,
+    /// total connections rejected because the limit was reached.
+    rejected: AtomicU64,
 }
 
 impl Admission {
     /// start a shared admission budget with no outstanding permits.
     pub fn new(limit: usize) -> Self {
-        Self { live: AtomicUsize::new(0), limit }
+        Self {
+            live: AtomicUsize::new(0),
+            limit,
+            rejected: AtomicU64::new(0),
+        }
     }
     /// admit a connection for the lifetime of its permit.
     pub fn acquire(self: &Arc<Self>) -> Option<Permit> {
-        self.live
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < self.limit).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Permit(self.clone()))
+        match self.live.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < self.limit).then_some(n + 1)
+        }) {
+            Ok(_) => Some(Permit(self.clone())),
+            Err(_) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// current number of active downstream connection permits.
+    pub fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    /// maximum configured downstream connection permits.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// total downstream connections rejected at admission.
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
     }
 }
 
