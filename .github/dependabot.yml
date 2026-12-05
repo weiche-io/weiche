@@ -13,6 +13,9 @@ updates:
         update-types:
           - major
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/docker-build"
+      - "/.github/actions/docker-setup"
     schedule:
       interval: "weekly"

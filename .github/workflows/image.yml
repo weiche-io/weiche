@@ -30,20 +30,11 @@ jobs:
           yq -oy -e '.package.version == strenv(TAG)' weiche/Cargo.toml
           yq -e '.version == strenv(TAG) and .appVersion == strenv(TAG)' charts/weiche/Chart.yaml
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - &login
-        name: Log in to GHCR
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-      - &buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        env:
-          DOCKER_BUILD_SUMMARY: 'false'
+        uses: ./.github/actions/docker-build
         with:
-          context: .
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
           platforms: linux/${{ matrix.arch }}
           cache-from: type=gha,scope=${{ matrix.cache }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,push=true
@@ -56,8 +47,12 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - *login
-      - *buildx
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/docker-setup
+        with:
+          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish multi-platform tag
         env:
           AMD64_DIGEST: ${{ needs.build.outputs.amd64 }}

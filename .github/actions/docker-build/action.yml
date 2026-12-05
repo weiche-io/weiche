@@ -1,0 +1,46 @@
+name: Build Docker image
+description: Build a Docker image from the checked-out repository with Buildx
+inputs:
+  ghcr-token:
+    description: Token for logging in to GHCR as the GitHub actor
+    required: false
+  platforms:
+    description: Target platforms for the build
+    required: false
+  tags:
+    description: Tags for the built image
+    required: false
+  load:
+    description: Load the image into the runner's Docker image store
+    default: 'false'
+  cache-from:
+    description: Buildx cache import sources
+    default: type=gha,scope=buildkit
+  cache-to:
+    description: Buildx cache export destinations
+    required: false
+  outputs:
+    description: Buildx output destinations
+    required: false
+outputs:
+  digest:
+    description: Digest of the built image
+    value: ${{ steps.build.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/docker-setup
+      with:
+        ghcr-token: ${{ inputs.ghcr-token }}
+    - id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      env:
+        DOCKER_BUILD_SUMMARY: 'false'
+      with:
+        context: .
+        platforms: ${{ inputs.platforms }}
+        tags: ${{ inputs.tags }}
+        load: ${{ inputs.load }}
+        cache-from: ${{ inputs.cache-from }}
+        cache-to: ${{ inputs.cache-to }}
+        outputs: ${{ inputs.outputs }}
