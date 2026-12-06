@@ -1,8 +1,11 @@
 //! record one access event for each parsed downstream HTTP request.
+mod address;
+
 use super::super::{
     super::logging::{self, Argument, Timestamp},
     admission::EndpointKey,
 };
+use address::Address;
 use http::{Method, Request, StatusCode, Uri, Version};
 use insomnilog::{Logger, log_info};
 use std::{net::SocketAddr, sync::Arc, time::Instant};
@@ -26,7 +29,7 @@ pub struct Access {
     /// namespace/name of the resolved Service selected for forwarding.
     pub service_name: Option<Arc<str>>,
     /// actual transport scheme and socket supplied to the upstream pool.
-    endpoint: Option<(&'static str, SocketAddr)>,
+    endpoint: Option<(SocketAddr, bool)>,
     /// selected status, absent if request handling is cancelled.
     status: Option<StatusCode>,
 }
@@ -54,8 +57,7 @@ impl Access {
 
     /// retain the attempted endpoint across connection errors and cancellation.
     pub fn forwarding(&mut self, endpoint: &EndpointKey) {
-        let scheme = if endpoint.tls.is_some() { "https" } else { "http" };
-        self.endpoint = Some((scheme, endpoint.address));
+        self.endpoint = Some((endpoint.address, endpoint.tls.is_some()));
     }
 
     /// finish the record as soon as the proxy selects its downstream response.
@@ -68,33 +70,30 @@ impl Drop for Access {
     /// queue one flat JSON object, including when the request future is cancelled.
     fn drop(&mut self) {
         let duration = self.start.elapsed().as_nanos() as u64;
-        let client = self.peer.to_string();
-        let protocol = format!("{:?}", self.version);
-        let (address, url) = self
-            .endpoint
-            .map(|(scheme, addr)| {
-                let address = addr.to_string();
-                let url = format!("{scheme}://{address}");
-                (address, url)
-            })
-            .unzip();
+        let protocol = match self.version {
+            Version::HTTP_09 => "HTTP/0.9",
+            Version::HTTP_10 => "HTTP/1.0",
+            Version::HTTP_11 => "HTTP/1.1",
+            Version::HTTP_2 => "HTTP/2.0",
+            Version::HTTP_3 => "HTTP/3.0",
+            _ => "HTTP/?",
+        };
         let status = self.status.as_ref().map_or("null", StatusCode::as_str);
         log_info!(
             self.logger,
             concat!(
                 r#"{"level":"INFO","target":"weiche::access","message":"http request","#,
-                r#""StartUTC":"{}","ClientAddr":"{}","RequestMethod":{},"RequestPath":{},"#,
-                r#""RequestProtocol":"{}","ServiceName":{},"ServiceAddr":{},"ServiceURL":{},"#,
+                r#""StartUTC":"{}","ClientAddr":{},"RequestMethod":{},"RequestPath":{},"#,
+                r#""RequestProtocol":"{}","ServiceName":{},"ServiceAddr":{},"#,
                 r#""DownstreamStatus":{},"Duration":{}}"#
             ),
             self.started,
-            client.as_str(),
+            Address::Client(self.peer),
             self.method.as_str().argument(),
             self.uri.path().argument(),
-            protocol.as_str(),
+            protocol,
             self.service_name.as_deref().argument(),
-            address.as_deref().argument(),
-            url.as_deref().argument(),
+            Address::Service(self.endpoint),
             status,
             duration
         );

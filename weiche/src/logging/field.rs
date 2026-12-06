@@ -1,7 +1,7 @@
 //! defer timestamp rendering and string quoting until the logging thread consumes a record.
 use chrono::{DateTime, SecondsFormat, Utc};
 use insomnilog::{CustomEncode, Decoder};
-use std::{fmt, ptr};
+use std::{cell::RefCell, fmt, ptr};
 
 /// provide the native value or deferred encoding for a named field.
 pub trait Argument {
@@ -63,14 +63,46 @@ unsafe impl CustomEncode for Quoted<'_> {
 
     fn decoder() -> Decoder {
         |bytes, out| {
-            let text = bytes
-                .get(1..)
-                .map(str::from_utf8)
-                .transpose()
-                .map_err(|_| fmt::Error)?;
-            out.write_str(&serde_json::to_string(&text).map_err(|_| fmt::Error)?)
+            let Some(bytes) = bytes.get(1..) else {
+                return out.write_str("null");
+            };
+            let text = str::from_utf8(bytes).map_err(|_| fmt::Error)?;
+            write_quoted(out, text)
         }
     }
+}
+
+/// write unescaped spans and JSON escapes straight into the logger's buffer.
+fn write_quoted(out: &mut dyn fmt::Write, text: &str) -> fmt::Result {
+    out.write_char('"')?;
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte > 0x1f && byte != b'"' && byte != b'\\' {
+            continue;
+        }
+        // only ASCII bytes need escaping, so both slice offsets are UTF-8 boundaries.
+        out.write_str(&text[start..index])?;
+        match byte {
+            b'"' => out.write_str(r#"\""#)?,
+            b'\\' => out.write_str(r"\\")?,
+            b'\x08' => out.write_str(r"\b")?,
+            b'\t' => out.write_str(r"\t")?,
+            b'\n' => out.write_str(r"\n")?,
+            b'\x0c' => out.write_str(r"\f")?,
+            b'\r' => out.write_str(r"\r")?,
+            _ => write!(out, "\\u{byte:04x}")?,
+        }
+        start = index + 1;
+    }
+    out.write_str(&text[start..])?;
+    out.write_char('"')
+}
+
+thread_local! {
+    /// cache the UTC calendar fields for the current second on the logging thread.
+    static TIMESTAMP_PREFIX: RefCell<(Option<i64>, String)> = const {
+        RefCell::new((None, String::new()))
+    };
 }
 
 /// capture wall time on the producer and format it on the consumer.
@@ -96,8 +128,19 @@ unsafe impl CustomEncode for Timestamp {
     fn decoder() -> Decoder {
         |bytes, out| {
             let micros = i64::from_ne_bytes(bytes.try_into().map_err(|_| fmt::Error)?);
-            let time = DateTime::from_timestamp_micros(micros).ok_or(fmt::Error)?;
-            out.write_str(&time.to_rfc3339_opts(SecondsFormat::Micros, true))
+            let second = micros.div_euclid(1_000_000);
+            let fraction = micros.rem_euclid(1_000_000);
+            TIMESTAMP_PREFIX.with(|cache| {
+                let (cached_second, prefix) = &mut *cache.borrow_mut();
+                if *cached_second != Some(second) {
+                    let time = DateTime::from_timestamp(second, 0).ok_or(fmt::Error)?;
+                    *prefix = time.to_rfc3339_opts(SecondsFormat::Secs, true);
+                    // keep the UTC marker after the request's fractional seconds.
+                    prefix.pop();
+                    *cached_second = Some(second);
+                }
+                write!(out, "{prefix}.{fraction:06}Z")
+            })
         }
     }
 }
