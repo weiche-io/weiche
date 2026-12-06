@@ -21,8 +21,18 @@ pub async fn run() -> anyhow::Result<()> {
     let settings = Settings::load()?;
     let metrics = Arc::new(ControlMetrics::default());
     let registry = metrics.clone();
-    let _metrics =
-        metrics::start(metrics::listen_addr()?, None, move || registry.render())?;
+    let serve_metrics =
+        metrics::serve_tokio(metrics::listen_addr()?, move || registry.render());
+    tokio::select! {
+        // bind metrics before attempting to acquire the writer lease.
+        biased;
+        result = serve_metrics => result,
+        result = reconcile(&settings, &metrics) => result,
+    }
+}
+
+/// supervise the lease and Kubernetes watches until the controller stops.
+async fn reconcile(settings: &Settings, metrics: &ControlMetrics) -> anyhow::Result<()> {
     let options = &settings.installation;
     let mut lease_config = kube::Config::infer().await?;
     let client = Client::try_from(lease_config.clone())?;
@@ -54,7 +64,7 @@ pub async fn run() -> anyhow::Result<()> {
                     metrics.set_leader(leader);
                     log!(info, "controller lease changed", leader = leader);
                 }
-                result = lead(&client, &stores, &settings, &metrics, rx.clone()), if leader => return result,
+                result = lead(&client, &stores, settings, metrics, rx.clone()), if leader => return result,
             }
         }
     };

@@ -3,30 +3,40 @@ use super::super::{affinity, log, proxy::PlainIo};
 use anyhow::Context;
 use bytes::Bytes;
 use compio::{
-    driver::{DriverType, ProactorBuilder},
     net::TcpListener,
     runtime::{Runtime, spawn},
     time::{sleep, timeout},
 };
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{
+    body::Incoming,
+    rt::{Read, Write},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     convert::Infallible,
     env::{self, VarError},
-    future::ready,
+    future::{pending, ready},
+    io,
     mem::DropGuard,
     net::SocketAddr,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::{net::TcpListener as TokioListener, sync::oneshot};
 
 /// Prometheus text exposition content type.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+/// bound the lifetime of each scrape connection, including stalled requests.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// back off on persistent accept errors such as descriptor exhaustion.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// parse the optional WEICHE_METRICS_ADDR listen socket address.
 pub fn listen_addr() -> anyhow::Result<Option<SocketAddr>> {
@@ -39,7 +49,7 @@ pub fn listen_addr() -> anyhow::Result<Option<SocketAddr>> {
 }
 
 /// bind a dual-stack TCP listener for the Prometheus /metrics endpoint.
-fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     let domain = if addr.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
@@ -48,13 +58,13 @@ fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     }
     socket.bind(&addr.into())?;
     socket.listen(64)?;
-    TcpListener::from_std(socket.into())
+    Ok(socket.into())
 }
 
-/// start the optional Compio listener and join its thread when the role exits.
-pub fn start(
+/// start the optional proxy listener on a pinned Compio io_uring thread.
+pub fn start_compio(
     addr: Option<SocketAddr>,
-    cpu: Option<usize>,
+    cpu: usize,
     render: impl Fn() -> String + Send + 'static,
 ) -> anyhow::Result<Option<impl Drop>> {
     let Some(addr) = addr else { return Ok(None) };
@@ -64,15 +74,10 @@ pub fn start(
         .name("weiche-metrics".into())
         .spawn(move || {
             let setup = || -> anyhow::Result<_> {
-                if let Some(cpu) = cpu {
-                    affinity::pin(cpu)?;
-                }
-                // controller pods can run under a seccomp profile that blocks io_uring.
-                let mut proactor = ProactorBuilder::new();
-                proactor.driver_type(DriverType::Poll);
-                let io = Runtime::builder().with_proactor(proactor).build()?;
+                affinity::pin(cpu)?;
+                let io = Runtime::new().context("create metrics io_uring runtime")?;
                 let listener = io
-                    .enter(|| bind(addr))
+                    .enter(|| TcpListener::from_std(bind(addr)?))
                     .with_context(|| format!("bind metrics listener on {addr}"))?;
                 Ok((io, listener))
             };
@@ -84,7 +89,7 @@ pub fn start(
                         tokio::select! {
                             biased;
                             _ = shutdown => {},
-                            _ = serve(listener, render) => {},
+                            _ = serve_compio(listener, render) => {},
                         }
                     });
                 }
@@ -98,15 +103,72 @@ pub fn start(
         let _ = stop.send(());
         let _ = worker.join();
     });
-    // report a failed bind before the role begins serving requests or reconciling.
+    // report a failed bind before the proxy begins serving requests.
     started.recv().context("start metrics listener")??;
     Ok(Some(guard))
 }
 
 /// accept scrapes on Compio and reuse the proxy's plain HTTP transport.
-async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
+async fn serve_compio(listener: TcpListener, render: impl Fn() -> String + 'static) {
     let render = Rc::new(render);
-    let service = service_fn(move |req: Request<Incoming>| {
+    loop {
+        let stream =
+            match listener.accept().await.and_then(|(stream, _)| PlainIo::new(stream)) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log!(warn, "metrics accept failed", error = error.to_string());
+                    sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            };
+        let render = render.clone();
+        spawn(async move {
+            let _ = timeout(CONNECTION_TIMEOUT, serve_connection(stream, &*render)).await;
+        })
+        .detach();
+    }
+}
+
+/// run the optional controller listener on its existing Tokio runtime.
+pub async fn serve_tokio(
+    addr: Option<SocketAddr>,
+    render: impl Fn() -> String + Send + Sync + 'static,
+) -> anyhow::Result<()> {
+    let Some(addr) = addr else { return pending().await };
+    let listener = bind(addr)
+        .and_then(|listener| {
+            listener.set_nonblocking(true)?;
+            TokioListener::from_std(listener)
+        })
+        .with_context(|| format!("bind metrics listener on {addr}"))?;
+    log!(info, "serving prometheus metrics", address = addr.to_string());
+    let render = Arc::new(render);
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                log!(warn, "metrics accept failed", error = error.to_string());
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
+        let render = render.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                CONNECTION_TIMEOUT,
+                serve_connection(TokioIo::new(stream), &*render),
+            )
+            .await;
+        });
+    }
+}
+
+/// serve the same HTTP/1.1 endpoint over either runtime's socket adapter.
+async fn serve_connection(
+    stream: impl Read + Write + Unpin,
+    render: &impl Fn() -> String,
+) {
+    let service = service_fn(|req: Request<Incoming>| {
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET | &Method::HEAD, "/metrics") => {
                 let body = if req.method() == Method::HEAD {
@@ -129,24 +191,5 @@ async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
         .expect("valid metrics response");
         ready(Ok::<_, Infallible>(response))
     });
-    loop {
-        let stream =
-            match listener.accept().await.and_then(|(stream, _)| PlainIo::new(stream)) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    log!(warn, "metrics accept failed", error = error.to_string());
-                    sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-        let service = service.clone();
-        spawn(async move {
-            let _ = timeout(
-                Duration::from_secs(5),
-                http1::Builder::new().serve_connection(stream, service),
-            )
-            .await;
-        })
-        .detach();
-    }
+    let _ = http1::Builder::new().serve_connection(stream, service).await;
 }

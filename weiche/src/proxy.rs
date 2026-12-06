@@ -14,10 +14,7 @@ use super::log;
 use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
-use compio::{
-    driver::{DriverType, ProactorBuilder},
-    runtime::Runtime,
-};
+use compio::{driver::ProactorBuilder, runtime::Runtime};
 use config::RuntimeConfig;
 pub use io::PlainIo;
 use net::ListenerGroup;
@@ -66,7 +63,6 @@ impl Placement {
 pub fn runtime() -> std::io::Result<Runtime> {
     let mut proactor = ProactorBuilder::new();
     proactor
-        .driver_type(DriverType::IoUring)
         .capacity(4096)
         .single_issuer(true)
         .defer_taskrun(true)
@@ -79,9 +75,7 @@ pub fn runtime() -> std::io::Result<Runtime> {
                 "tuned io_uring flags unsupported, falling back to defaults",
                 error = error.to_string()
             );
-            let mut proactor = ProactorBuilder::new();
-            proactor.driver_type(DriverType::IoUring);
-            Runtime::builder().with_proactor(proactor).build()
+            Runtime::new()
         }
         Err(error) => Err(error),
     }
@@ -187,9 +181,9 @@ pub async fn run(
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
     let metrics_admission = admission.clone();
-    let _metrics = metrics::start(
+    let _metrics = metrics::start_compio(
         policy.metrics_addr,
-        Some(placement.background_cpu()),
+        placement.background_cpu(),
         move || {
             metrics_registry.render(
                 metrics_admission.live(),
