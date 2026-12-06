@@ -76,6 +76,16 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 
   [`controller.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
 
+  [`controller.seccompProfile`],
+  [`{type: RuntimeDefault}`],
+  [Seccomp profile for controller pods. Serving metrics requires permission to
+    use `io_uring`.],
+
+  [`controller.metrics.enabled`, `controller.metrics.port`],
+  [`false`, `9090`],
+  [Expose Prometheus `/metrics`. If `io_uring` is unavailable, the controller
+    logs a warning and continues without the listener.],
+
   [`controller.nodeSelector`, `tolerations`, `affinity`,
     `topologySpreadConstraints`, `priorityClassName`],
   [Empty],

@@ -20,6 +20,9 @@ gatewayNamespaces: []
 
 controller:
   replicas: 1
+  # A profile that permits io_uring is required to serve metrics.
+  seccompProfile:
+    type: RuntimeDefault
   resources:
     requests:
       cpu: 50m

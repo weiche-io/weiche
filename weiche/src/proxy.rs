@@ -181,9 +181,9 @@ pub async fn run(
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
     let metrics_admission = admission.clone();
-    let _metrics = metrics::start_compio(
+    let _metrics = metrics::start(
         policy.metrics_addr,
-        placement.background_cpu(),
+        Some(placement.background_cpu()),
         move || {
             metrics_registry.render(
                 metrics_admission.live(),

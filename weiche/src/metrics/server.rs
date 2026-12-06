@@ -9,27 +9,21 @@ use compio::{
 };
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::{
-    body::Incoming,
-    rt::{Read, Write},
-    server::conn::http1,
-    service::service_fn,
-};
-use hyper_util::rt::TokioIo;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     convert::Infallible,
     env::{self, VarError},
-    future::{pending, ready},
+    future::ready,
     io,
     mem::DropGuard,
     net::SocketAddr,
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::mpsc,
     thread,
     time::Duration,
 };
-use tokio::{net::TcpListener as TokioListener, sync::oneshot};
+use tokio::sync::oneshot;
 
 /// Prometheus text exposition content type.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -49,7 +43,7 @@ pub fn listen_addr() -> anyhow::Result<Option<SocketAddr>> {
 }
 
 /// bind a dual-stack TCP listener for the Prometheus /metrics endpoint.
-fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     let domain = if addr.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
@@ -58,13 +52,13 @@ fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     }
     socket.bind(&addr.into())?;
     socket.listen(64)?;
-    Ok(socket.into())
+    TcpListener::from_std(socket.into())
 }
 
-/// start the optional proxy listener on a pinned Compio io_uring thread.
-pub fn start_compio(
+/// start the optional listener on an io_uring thread joined at role shutdown.
+pub fn start(
     addr: Option<SocketAddr>,
-    cpu: usize,
+    cpu: Option<usize>,
     render: impl Fn() -> String + Send + 'static,
 ) -> anyhow::Result<Option<impl Drop>> {
     let Some(addr) = addr else { return Ok(None) };
@@ -74,24 +68,48 @@ pub fn start_compio(
         .name("weiche-metrics".into())
         .spawn(move || {
             let setup = || -> anyhow::Result<_> {
-                affinity::pin(cpu)?;
-                let io = Runtime::new().context("create metrics io_uring runtime")?;
+                if let Some(cpu) = cpu {
+                    affinity::pin(cpu)?;
+                }
+                // an unavailable io_uring driver disables the optional exporter.
+                let io = match Runtime::new() {
+                    Ok(io) => io,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                        ) =>
+                    {
+                        log!(
+                            warn,
+                            "metrics disabled because io_uring is unavailable",
+                            error = error.to_string()
+                        );
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        return Err(error).context("create metrics io_uring runtime");
+                    }
+                };
                 let listener = io
-                    .enter(|| TcpListener::from_std(bind(addr)?))
+                    .enter(|| bind(addr))
                     .with_context(|| format!("bind metrics listener on {addr}"))?;
-                Ok((io, listener))
+                Ok(Some((io, listener)))
             };
             match setup() {
-                Ok((io, listener)) => {
-                    let _ = bound.send(Ok(()));
+                Ok(Some((io, listener))) => {
+                    let _ = bound.send(Ok(true));
                     log!(info, "serving prometheus metrics", address = addr.to_string());
                     io.block_on(async {
                         tokio::select! {
                             biased;
                             _ = shutdown => {},
-                            _ = serve_compio(listener, render) => {},
+                            _ = serve(listener, render) => {},
                         }
                     });
+                }
+                Ok(None) => {
+                    let _ = bound.send(Ok(false));
                 }
                 Err(error) => {
                     let _ = bound.send(Err(error));
@@ -103,72 +121,15 @@ pub fn start_compio(
         let _ = stop.send(());
         let _ = worker.join();
     });
-    // report a failed bind before the proxy begins serving requests.
-    started.recv().context("start metrics listener")??;
-    Ok(Some(guard))
+    // report bind failures before the role starts serving traffic or reconciling.
+    let listening = started.recv().context("start metrics listener")??;
+    Ok(listening.then_some(guard))
 }
 
 /// accept scrapes on Compio and reuse the proxy's plain HTTP transport.
-async fn serve_compio(listener: TcpListener, render: impl Fn() -> String + 'static) {
+async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
     let render = Rc::new(render);
-    loop {
-        let stream =
-            match listener.accept().await.and_then(|(stream, _)| PlainIo::new(stream)) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    log!(warn, "metrics accept failed", error = error.to_string());
-                    sleep(ACCEPT_RETRY).await;
-                    continue;
-                }
-            };
-        let render = render.clone();
-        spawn(async move {
-            let _ = timeout(CONNECTION_TIMEOUT, serve_connection(stream, &*render)).await;
-        })
-        .detach();
-    }
-}
-
-/// run the optional controller listener on its existing Tokio runtime.
-pub async fn serve_tokio(
-    addr: Option<SocketAddr>,
-    render: impl Fn() -> String + Send + Sync + 'static,
-) -> anyhow::Result<()> {
-    let Some(addr) = addr else { return pending().await };
-    let listener = bind(addr)
-        .and_then(|listener| {
-            listener.set_nonblocking(true)?;
-            TokioListener::from_std(listener)
-        })
-        .with_context(|| format!("bind metrics listener on {addr}"))?;
-    log!(info, "serving prometheus metrics", address = addr.to_string());
-    let render = Arc::new(render);
-    loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(error) => {
-                log!(warn, "metrics accept failed", error = error.to_string());
-                tokio::time::sleep(ACCEPT_RETRY).await;
-                continue;
-            }
-        };
-        let render = render.clone();
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                CONNECTION_TIMEOUT,
-                serve_connection(TokioIo::new(stream), &*render),
-            )
-            .await;
-        });
-    }
-}
-
-/// serve the same HTTP/1.1 endpoint over either runtime's socket adapter.
-async fn serve_connection(
-    stream: impl Read + Write + Unpin,
-    render: &impl Fn() -> String,
-) {
-    let service = service_fn(|req: Request<Incoming>| {
+    let service = service_fn(move |req: Request<Incoming>| {
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET | &Method::HEAD, "/metrics") => {
                 let body = if req.method() == Method::HEAD {
@@ -191,5 +152,24 @@ async fn serve_connection(
         .expect("valid metrics response");
         ready(Ok::<_, Infallible>(response))
     });
-    let _ = http1::Builder::new().serve_connection(stream, service).await;
+    loop {
+        let stream =
+            match listener.accept().await.and_then(|(stream, _)| PlainIo::new(stream)) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log!(warn, "metrics accept failed", error = error.to_string());
+                    sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            };
+        let service = service.clone();
+        spawn(async move {
+            let _ = timeout(
+                CONNECTION_TIMEOUT,
+                http1::Builder::new().serve_connection(stream, service),
+            )
+            .await;
+        })
+        .detach();
+    }
 }
