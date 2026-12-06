@@ -13,8 +13,12 @@ use super::log;
 use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
-use compio::{driver::ProactorBuilder, runtime::Runtime};
+use compio::{
+    driver::{DriverType, ProactorBuilder},
+    runtime::Runtime,
+};
 use config::RuntimeConfig;
+pub use io::PlainIo;
 use net::ListenerGroup;
 use std::{mem::DropGuard, sync::Arc, thread};
 use tokio::sync::{
@@ -27,6 +31,7 @@ pub use watch::ready;
 pub fn runtime() -> std::io::Result<Runtime> {
     let mut proactor = ProactorBuilder::new();
     proactor
+        .driver_type(DriverType::IoUring)
         .capacity(4096)
         .single_issuer(true)
         .defer_taskrun(true)
@@ -39,7 +44,9 @@ pub fn runtime() -> std::io::Result<Runtime> {
                 "tuned io_uring flags unsupported, falling back to defaults",
                 error = error.to_string()
             );
-            Runtime::new()
+            let mut proactor = ProactorBuilder::new();
+            proactor.driver_type(DriverType::IoUring);
+            Runtime::builder().with_proactor(proactor).build()
         }
         Err(error) => Err(error),
     }
@@ -139,37 +146,23 @@ pub async fn run(name: String, policy: RuntimeConfig) -> anyhow::Result<()> {
     let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
     let metrics = ProxyMetrics::new(policy.workers.get());
     let http3 = policy.quic.enabled;
-    let metrics_addr = policy.metrics_addr;
-    let watch_stop = shutdown.clone();
     let watch_metrics = metrics.clone();
+    let metrics_registry = metrics.clone();
     let metrics_admission = admission.clone();
+    let _metrics = metrics::start(policy.metrics_addr, move || {
+        metrics_registry.render(
+            metrics_admission.live(),
+            metrics_admission.limit(),
+            metrics_admission.rejected(),
+        )
+    })?;
+    let watch_stop = shutdown.clone();
     threads.spawn("weiche-proxy-watch".into(), move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("create control-plane Tokio runtime")?
-            .block_on(async move {
-                let metrics_stop = watch_stop.clone();
-                let metrics_registry = watch_metrics.clone();
-                let metrics_server = async move {
-                    if let Some(addr) = metrics_addr {
-                        let render = Arc::new(move || {
-                            metrics_registry.render(
-                                metrics_admission.live(),
-                                metrics_admission.limit(),
-                                metrics_admission.rejected(),
-                            )
-                        });
-                        metrics::serve(addr, render, metrics_stop).await
-                    } else {
-                        std::future::pending().await
-                    }
-                };
-                tokio::select! {
-                    result = watch::run(name, http3, writer, state, watch_metrics, watch_stop) => result,
-                    result = metrics_server => result,
-                }
-            })
+            .block_on(watch::run(name, http3, writer, state, watch_metrics, watch_stop))
     })?;
 
     let listeners = Arc::new(listeners);

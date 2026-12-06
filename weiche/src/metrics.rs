@@ -2,7 +2,7 @@
 pub mod server;
 
 use http::{StatusCode, Version};
-pub use server::{listen_addr, serve};
+pub use server::{listen_addr, start};
 use std::{
     fmt::Write as _,
     sync::{

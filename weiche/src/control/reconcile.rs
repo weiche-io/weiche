@@ -19,8 +19,9 @@ use tokio::sync::watch;
 /// start resource watches and reconcile while holding the writer lease.
 pub async fn run() -> anyhow::Result<()> {
     let settings = Settings::load()?;
-    let metrics_addr = metrics::listen_addr()?;
     let metrics = Arc::new(ControlMetrics::default());
+    let registry = metrics.clone();
+    let _metrics = metrics::start(metrics::listen_addr()?, move || registry.render())?;
     let options = &settings.installation;
     let mut lease_config = kube::Config::infer().await?;
     let client = Client::try_from(lease_config.clone())?;
@@ -42,16 +43,6 @@ pub async fn run() -> anyhow::Result<()> {
     let controller = GatewayController::new(client.clone());
     let stores = controller.stores();
     let (tx, rx) = watch::channel(());
-    let (_stop_tx, stop_rx) = watch::channel(false);
-    let metrics_server = async {
-        if let Some(addr) = metrics_addr {
-            let m = metrics.clone();
-            let render = Arc::new(move || m.render());
-            metrics::serve(addr, render, stop_rx).await
-        } else {
-            std::future::pending().await
-        }
-    };
     let election = async {
         let mut leader = false;
         loop {
@@ -68,7 +59,6 @@ pub async fn run() -> anyhow::Result<()> {
     };
     let result = tokio::select! {
         result = election => result,
-        result = metrics_server => result,
         _ = controller.run(tx) => anyhow::bail!("gateway watches stopped"),
         _ = super::super::shutdown() => Ok(()),
     };
