@@ -1,6 +1,9 @@
 #import "/page.typ": page
 #import "/meta.typ": site
-#import "/diagram.typ": deploy-card, diagram, flow-arrow, group-box, namespace-box, node-card, palette, pill-node, route-group, scene, svc-pods, t-sub
+#import "/diagram.typ": (
+  deploy-card, diagram, flow-arrow, group-box, namespace-box, node-card,
+  palette, pill-node, route-group, scene, svc-pods, t-sub,
+)
 #show: page.with(
   title: site.name + " — A Kubernetes gateway, built in Rust",
 )
@@ -17,20 +20,37 @@
       (9.95, [Route Rules]),
       (15.1, [Backends (Service → direct to Pods)]),
     ) {
-      content((x, 11.0), text(size: t-sub, weight: "semibold", fill: palette.muted, lbl))
+      content((x, 11.0), text(
+        size: t-sub,
+        weight: "semibold",
+        fill: palette.muted,
+        lbl,
+      ))
     }
 
     // --- Namespace: edge-gateways (platform-managed Gateways) ---
     namespace-box((2.35, 0.35), (7.35, 10.6), "edge-gateways")
 
     // Gateway: public
-    group-box((2.58, 5.95), (7.12, 9.85), [`Gateway`: public], sub: [HTTPS / H3 :443], tone: "accent")
+    group-box(
+      (2.58, 5.95),
+      (7.12, 9.85),
+      [`Gateway`: public],
+      sub: [HTTPS / H3 :443],
+      tone: "accent",
+    )
     node-card((2.8, 6.28), (4.55, 8.95), [`Service`], sub: [`svc/public`])
     deploy-card((4.95, 6.28), (6.9, 8.95), "deploy/public")
     flow-arrow((4.55, 7.62), (4.95, 7.62), kind: "data")
 
     // Gateway: edge-l4
-    group-box((2.58, 0.6), (7.12, 5.5), [`Gateway`: edge-l4], sub: [TLS · TCP · UDP], tone: "accent")
+    group-box(
+      (2.58, 0.6),
+      (7.12, 5.5),
+      [`Gateway`: edge-l4],
+      sub: [TLS · TCP · UDP],
+      tone: "accent",
+    )
     node-card((2.8, 0.9), (4.55, 4.65), [`Service`], sub: [`svc/edge-l4`])
     deploy-card((4.95, 0.9), (6.9, 4.65), "deploy/edge-l4")
     flow-arrow((4.55, 2.78), (4.95, 2.78), kind: "data")
@@ -59,7 +79,13 @@
     node-card((8.25, 6.35), (11.65, 7.05), [`/orders.Service`])
 
     // deploy/public -> match rules
-    flow-arrow((6.9, 8.55), (7.58, 8.55), (7.58, 9.16), (8.25, 9.16), kind: "data")
+    flow-arrow(
+      (6.9, 8.55),
+      (7.58, 8.55),
+      (7.58, 9.16),
+      (8.25, 9.16),
+      kind: "data",
+    )
     flow-arrow((6.9, 8.14), (8.25, 8.14), kind: "data")
     flow-arrow((6.9, 6.7), (8.25, 6.7), kind: "data")
 
@@ -68,9 +94,27 @@
     svc-pods((12.9, 7.66), (17.45, 8.61), [`api:8080`], [API], count: 2)
     svc-pods((12.9, 6.22), (17.45, 7.17), [`orders:9090`], [gRPC], count: 2)
 
-    flow-arrow((11.65, 9.16), (12.35, 9.16), (12.35, 9.0), (13.58, 9.0), kind: "data")
-    flow-arrow((11.65, 8.14), (12.35, 8.14), (12.35, 7.96), (13.58, 7.96), kind: "data")
-    flow-arrow((11.65, 6.7), (12.35, 6.7), (12.35, 6.52), (13.58, 6.52), kind: "data")
+    flow-arrow(
+      (11.65, 9.16),
+      (12.35, 9.16),
+      (12.35, 9.0),
+      (13.58, 9.0),
+      kind: "data",
+    )
+    flow-arrow(
+      (11.65, 8.14),
+      (12.35, 8.14),
+      (12.35, 7.96),
+      (13.58, 7.96),
+      kind: "data",
+    )
+    flow-arrow(
+      (11.65, 6.7),
+      (12.35, 6.7),
+      (12.35, 6.52),
+      (13.58, 6.52),
+      kind: "data",
+    )
 
     // --- Namespace: data (L4 Routes -> direct to Pods inside Service boundary) ---
     namespace-box((7.8, 0.35), (17.7, 5.5), "data")
@@ -90,7 +134,13 @@
 
     for (y-rule, y-pod) in ((4.17, 4.0), (2.67, 2.5), (1.17, 1.0)) {
       flow-arrow((6.9, y-rule), (8.25, y-rule), kind: "data")
-      flow-arrow((11.65, y-rule), (12.35, y-rule), (12.35, y-pod), (13.58, y-pod), kind: "data")
+      flow-arrow(
+        (11.65, y-rule),
+        (12.35, y-rule),
+        (12.35, y-pod),
+        (13.58, y-pod),
+        kind: "data",
+      )
     }
   }),
 )

@@ -34,7 +34,7 @@
   })
 })
 
-#let footer(root, source-path: none) = html.footer({
+#let footer(root, path: "", source-path: none) = html.footer({
   html.a(href: root, site.name)
   html.nav(aria-label: "Project links", {
     let source = if source-path == none {
@@ -42,8 +42,14 @@
     } else {
       site.repository + "/blob/" + site.source-ref + "/weiche.io/" + source-path
     }
+    let security-current = if path == "security/" {
+      (aria-current: "page")
+    } else {
+      (:)
+    }
     html.a(href: source)[Source]
     html.a(href: site.repository + "/issues")[Issues]
+    html.a(href: root + "security/", ..security-current)[Security]
   })
 })
 
@@ -100,7 +106,7 @@
       html.a(href: "#main")[Skip to content]
       banner(root, path)
       html.main(id: "main", body)
-      footer(root, source-path: source-path)
+      footer(root, path: path, source-path: source-path)
     })
   })
 }
