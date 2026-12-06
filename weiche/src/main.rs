@@ -27,7 +27,7 @@ fn main() -> anyhow::Result<()> {
         }
         [role, resource] if role == "proxy" => {
             let runtime = RuntimeConfig::from_env()?;
-            let placement = Placement::detect()?;
+            let placement = Placement::detect(runtime.workers)?;
             let cpu = placement.worker_cpu(0);
             affinity::pin(cpu)?;
             let _logs = logging::init(Some(placement.background_cpu()))?;

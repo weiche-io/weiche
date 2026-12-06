@@ -21,7 +21,7 @@ use compio::{
 use config::RuntimeConfig;
 pub use io::PlainIo;
 use net::ListenerGroup;
-use std::{mem::DropGuard, sync::Arc, thread};
+use std::{mem::DropGuard, num::NonZeroUsize, sync::Arc, thread};
 use tokio::sync::{
     oneshot,
     watch::{Receiver, Sender, channel},
@@ -32,26 +32,33 @@ pub use watch::ready;
 pub struct Placement {
     /// full mask inherited by the process, also used by the Kubernetes watch.
     allowed: Affinity,
-    /// allowed logical CPUs in ascending order.
-    cpus: Vec<usize>,
+    /// logical CPUs available to the data plane in ascending order.
+    worker_cpus: Vec<usize>,
+    /// logical CPU shared by logging and metrics.
+    background: usize,
 }
 
 impl Placement {
     /// capture the deployment's existing affinity and cpuset restrictions.
-    pub fn detect() -> anyhow::Result<Self> {
+    pub fn detect(workers: NonZeroUsize) -> anyhow::Result<Self> {
         let allowed = Affinity::current().context("read proxy CPU affinity")?;
-        let cpus = allowed.cpus().collect();
-        Ok(Self { allowed, cpus })
+        let mut cpus: Vec<_> = allowed.cpus().collect();
+        let background = cpus[cpus.len() - 1];
+        // reserve a CPU only when every worker can still have its own CPU.
+        if cpus.len() > workers.get() {
+            cpus.pop();
+        }
+        Ok(Self { allowed, worker_cpus: cpus, background })
     }
 
     /// use the last allowed CPU for logs and metrics.
     pub fn background_cpu(&self) -> usize {
-        self.cpus[self.cpus.len() - 1]
+        self.background
     }
 
-    /// use the remaining CPUs, cycling for overrides and sharing with a one-CPU mask.
+    /// assign each worker a CPU, cycling if the override exceeds the allowed mask.
     pub fn worker_cpu(&self, id: usize) -> usize {
-        self.cpus[id % (self.cpus.len() - 1).max(1)]
+        self.worker_cpus[id % self.worker_cpus.len()]
     }
 }
 
