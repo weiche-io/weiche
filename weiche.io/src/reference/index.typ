@@ -187,7 +187,10 @@ The `weiche` binary exposes three subcommands:
 #table(
   columns: 3,
   table.header([Variable], [Default], [Description]),
-  [`RUST_LOG`], [`info`], [Log filter for controller and proxy, including per-target overrides.],
+  [`RUST_LOG`],
+  [`info`],
+  [Log filter for controller and proxy, including per-target overrides.],
+
   [`WEICHE_WORKERS`],
   [Available CPU parallelism minus one, with a minimum of one],
   [Positive integer overriding the number of `compio` worker threads in
@@ -244,13 +247,13 @@ name and null endpoint fields. A local redirect or an unmatched route has null
 target fields.
 
 `RequestPath` contains the original path and excludes the query string.
-`Duration` measures nanoseconds from request headers to response selection.
-A request cancelled before response selection has a null `DownstreamStatus`.
+`Duration` measures nanoseconds from request headers to response selection. A
+request cancelled before response selection has a null `DownstreamStatus`.
 
 Controller and proxy operational logs also use JSON. Access events are enabled
 at the default `info` level. Set `RUST_LOG=info,weiche::access=off` to keep
-operational logs only. Each producer thread has a bounded insomnilog queue. When it fills,
-new records are dropped and the backend reports the total at shutdown.
+operational logs only. Each producer thread has a bounded insomnilog queue. When
+it fills, new records are dropped and the backend reports the total at shutdown.
 
 == Built-in proxy runtime defaults
 

@@ -57,7 +57,9 @@
 #let group-box(p1, p2, title, sub: none, dashed: false, tone: "inset") = {
   import cetz.draw: content, rect
   let fill = if tone == "accent" { palette.accent-soft } else { palette.inset }
-  let stroke-color = if tone == "accent" { palette.accent } else { palette.line }
+  let stroke-color = if tone == "accent" { palette.accent } else {
+    palette.line
+  }
   let stroke = if dashed {
     (paint: stroke-color, thickness: w-thin, dash: "dashed")
   } else {
@@ -93,24 +95,54 @@
   if align-left {
     let x = p1.at(0) + 0.22
     let y = p2.at(1) - 0.22
-    content((x, y), anchor: "north-west", text(size: t-body, weight: "semibold", fill: title-color, title))
+    content((x, y), anchor: "north-west", text(
+      size: t-body,
+      weight: "semibold",
+      fill: title-color,
+      title,
+    ))
     if sub != none {
-      content((x, y - 0.36), anchor: "north-west", text(size: t-sub, fill: palette.muted, sub))
+      content((x, y - 0.36), anchor: "north-west", text(
+        size: t-sub,
+        fill: palette.muted,
+        sub,
+      ))
     }
   } else if sub != none {
-    content((cx, cy + 0.2), text(size: t-body, weight: "semibold", fill: title-color, title))
+    content((cx, cy + 0.2), text(
+      size: t-body,
+      weight: "semibold",
+      fill: title-color,
+      title,
+    ))
     content((cx, cy - 0.22), text(size: t-sub, fill: palette.muted, sub))
   } else {
-    content((cx, cy), text(size: t-body, weight: "semibold", fill: title-color, title))
+    content((cx, cy), text(
+      size: t-body,
+      weight: "semibold",
+      fill: title-color,
+      title,
+    ))
   }
 }
 
 #let pill-node(p1, p2, label) = {
   import cetz.draw: content, rect
-  rect(p1, p2, fill: palette.panel, stroke: palette.line + w-thin, radius: r-pill)
+  rect(
+    p1,
+    p2,
+    fill: palette.panel,
+    stroke: palette.line + w-thin,
+    radius: r-pill,
+  )
   let cx = (p1.at(0) + p2.at(0)) / 2
   let cy = (p1.at(1) + p2.at(1)) / 2
-  content((cx, cy), text(size: t-body, weight: "semibold", fill: palette.ink, label))
+  content((cx, cy), text(
+    size: t-body,
+    weight: "semibold",
+    fill: palette.ink,
+    label,
+  ))
 }
 
 #let pod-stack(p1, p2, title, sub: none) = {
@@ -148,12 +180,21 @@
   content(
     (tx + 0.16, ty - 0.16),
     anchor: "west",
-    text(size: t-sub, weight: "semibold", fill: palette.muted)[`ns:` #text(fill: palette.ink, name)],
+    text(size: t-sub, weight: "semibold", fill: palette.muted)[`ns:` #text(
+        fill: palette.ink,
+        name,
+      )],
   )
 }
 
 // Small geometric hexagon icon for a Kubernetes Pod (stays within the 10-color palette).
-#let pod-hex(cx, cy, r: 0.16, fill: palette.accent-soft, stroke-c: palette.accent) = {
+#let pod-hex(
+  cx,
+  cy,
+  r: 0.16,
+  fill: palette.accent-soft,
+  stroke-c: palette.accent,
+) = {
   import cetz.draw: line
   let pts = range(6).map(i => {
     let a = (i * 60 + 30) * 1deg
@@ -165,11 +206,22 @@
 // Kubernetes-style Pod chip row (e.g. two hexagonal Pod badges inside a workload box).
 #let pod-group(p1, p2, title, count: 2) = {
   import cetz.draw: content, rect
-  rect(p1, p2, fill: palette.panel, stroke: palette.line + w-thin, radius: r-card)
+  rect(
+    p1,
+    p2,
+    fill: palette.panel,
+    stroke: palette.line + w-thin,
+    radius: r-card,
+  )
   let cx = (p1.at(0) + p2.at(0)) / 2
   let top = p2.at(1)
   let bot = p1.at(1)
-  content((cx, top - 0.24), text(size: t-body, weight: "semibold", fill: palette.ink, title))
+  content((cx, top - 0.24), text(
+    size: t-body,
+    weight: "semibold",
+    fill: palette.ink,
+    title,
+  ))
   let py = bot + 0.28
   let spacing = 0.72
   let start = cx - (count - 1) * spacing / 2
@@ -212,8 +264,16 @@
   let x2 = p2.at(0)
   let y1 = p1.at(1)
   let y2 = p2.at(1)
-  content((x1 + 0.2, y2 - 0.19), anchor: "west", text(size: t-sub, weight: "semibold", fill: palette.ink)[`svc/`#svc-label])
-  content((x2 - 0.2, y2 - 0.19), anchor: "east", text(size: t-sub, fill: palette.muted, pod-label))
+  content((x1 + 0.2, y2 - 0.19), anchor: "west", text(
+    size: t-sub,
+    weight: "semibold",
+    fill: palette.ink,
+  )[`svc/`#svc-label])
+  content((x2 - 0.2, y2 - 0.19), anchor: "east", text(
+    size: t-sub,
+    fill: palette.muted,
+    pod-label,
+  ))
 
   let chip-y = y1 + 0.3
   let chip-w = 1.48
@@ -229,19 +289,39 @@
       stroke: palette.accent + 0.8pt,
       radius: 0.1,
     )
-    pod-hex(cx - 0.42, chip-y, r: 0.11, fill: palette.panel, stroke-c: palette.accent)
-    content((cx + 0.14, chip-y), text(size: t-sub, weight: "semibold", fill: palette.ink)[`pod`])
+    pod-hex(
+      cx - 0.42,
+      chip-y,
+      r: 0.11,
+      fill: palette.panel,
+      stroke-c: palette.accent,
+    )
+    content((cx + 0.14, chip-y), text(
+      size: t-sub,
+      weight: "semibold",
+      fill: palette.ink,
+    )[`pod`])
   }
 }
 
 // Kubernetes-style Deployment card showing its replica Pod hexagons inside.
 #let deploy-card(p1, p2, name, image-label: [`weiche proxy`]) = {
   import cetz.draw: content, rect
-  rect(p1, p2, fill: palette.panel, stroke: palette.accent + w-main, radius: r-card)
+  rect(
+    p1,
+    p2,
+    fill: palette.panel,
+    stroke: palette.accent + w-main,
+    radius: r-card,
+  )
   let cx = (p1.at(0) + p2.at(0)) / 2
   let top = p2.at(1)
   let bot = p1.at(1)
-  content((cx, top - 0.3), text(size: t-body, weight: "semibold", fill: palette.accent)[`Deployment`])
+  content((cx, top - 0.3), text(
+    size: t-body,
+    weight: "semibold",
+    fill: palette.accent,
+  )[`Deployment`])
   content((cx, top - 0.65), text(size: t-sub, fill: palette.ink, raw(name)))
   content((cx, top - 0.98), text(size: t-sub, fill: palette.muted, image-label))
   let py = bot + 0.42
@@ -253,7 +333,13 @@
       stroke: palette.accent + 0.75pt,
       radius: 0.09,
     )
-    pod-hex(cx + dx - 0.2, py, r: 0.11, fill: palette.panel, stroke-c: palette.accent)
+    pod-hex(
+      cx + dx - 0.2,
+      py,
+      r: 0.11,
+      fill: palette.panel,
+      stroke-c: palette.accent,
+    )
     content((cx + dx + 0.12, py), text(size: t-sub, fill: palette.ink)[`pod`])
   }
 }
@@ -269,6 +355,11 @@
   }
   line(..pts, stroke: stroke, mark: (end: ">", fill: color, scale: 0.55))
   if label != none and label-pos != none {
-    content(label-pos, text(size: t-sub, weight: "semibold", fill: color, label))
+    content(label-pos, text(
+      size: t-sub,
+      weight: "semibold",
+      fill: color,
+      label,
+    ))
   }
 }

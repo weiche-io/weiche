@@ -9,11 +9,12 @@
 Please do not report security vulnerabilities in plaintext public issues or pull
 requests. Instead, use either of the following channels:
 
-- *Email*: Send your report to #link("mailto:security@weiche.io")[`security@weiche.io`],
-  optionally encrypted with the PGP key below.
+- *Email*: Send your report to #link(
+    "mailto:security@weiche.io",
+  )[`security@weiche.io`], optionally encrypted with the PGP key below.
 - *Encrypted GitHub issue*: Encrypt your report with the PGP key below and paste
-  the armored ciphertext into a #link(site.repository + "/issues/new")[new GitHub issue]
-  with a neutral title such as `Encrypted security report`.
+  the armored ciphertext into a #link(site.repository + "/issues/new")[new
+    GitHub issue] with a neutral title such as `Encrypted security report`.
 
 Include the affected version or commit and steps to reproduce the issue.
 
