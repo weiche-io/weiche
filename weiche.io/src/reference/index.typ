@@ -189,8 +189,8 @@ The `weiche` binary exposes three subcommands:
   table.header([Variable], [Default], [Description]),
   [`RUST_LOG`], [`info`], [Log filter for controller and proxy, including per-target overrides.],
   [`WEICHE_WORKERS`],
-  [Available CPU parallelism],
-  [Positive integer pinning the number of `compio` worker threads in
+  [Available CPU parallelism minus one, with a minimum of one],
+  [Positive integer overriding the number of `compio` worker threads in
     `weiche proxy`.],
 
   [`WEICHE_HTTP3`],

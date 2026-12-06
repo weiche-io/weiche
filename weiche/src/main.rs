@@ -2,8 +2,8 @@
 use anyhow::{Context, bail};
 use mimalloc::MiMalloc;
 use weiche::{
-    control, log, logging,
-    proxy::{self, config::RuntimeConfig},
+    affinity, control, log, logging,
+    proxy::{self, Placement, config::RuntimeConfig},
 };
 
 /// serve worker-local allocations through mimalloc's per-thread heaps.
@@ -16,23 +16,31 @@ fn main() -> anyhow::Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install the TLS provider at startup");
-    let _logs = logging::init()?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [role] if role == "controller" => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(control::run()),
+        [role] if role == "controller" => {
+            let _logs = logging::init(None)?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(control::run())
+        }
         [role, resource] if role == "proxy" => {
             let runtime = RuntimeConfig::from_env()?;
+            let placement = Placement::detect()?;
+            let cpu = placement.worker_cpu(0);
+            affinity::pin(cpu)?;
+            let _logs = logging::init(Some(placement.background_cpu()))?;
             let io = proxy::runtime().context("create proxy runtime")?;
             log!(
                 info,
                 "starting data plane",
                 workers = runtime.workers.get(),
+                cpu = cpu,
+                background_cpu = placement.background_cpu(),
                 driver = format!("{:?}", io.driver_type())
             );
-            io.block_on(proxy::run(resource.clone(), runtime))
+            io.block_on(proxy::run(resource.clone(), runtime, placement))
         }
         [role] if role == "ready" => proxy::ready(),
         _ => bail!("usage: weiche controller | proxy <gateway-resource-name> | ready"),

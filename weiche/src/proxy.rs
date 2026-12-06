@@ -8,6 +8,7 @@ mod up;
 mod watch;
 mod worker;
 
+use super::affinity::{self, Affinity};
 use super::ir::GatewaySnapshot;
 use super::log;
 use super::metrics::{self, ProxyMetrics};
@@ -26,6 +27,33 @@ use tokio::sync::{
     watch::{Receiver, Sender, channel},
 };
 pub use watch::ready;
+
+/// place proxy workers on the allowed CPU set captured before pinning worker zero.
+pub struct Placement {
+    /// full mask inherited by the process, also used by the Kubernetes watch.
+    allowed: Affinity,
+    /// allowed logical CPUs in ascending order.
+    cpus: Vec<usize>,
+}
+
+impl Placement {
+    /// capture the deployment's existing affinity and cpuset restrictions.
+    pub fn detect() -> anyhow::Result<Self> {
+        let allowed = Affinity::current().context("read proxy CPU affinity")?;
+        let cpus = allowed.cpus().collect();
+        Ok(Self { allowed, cpus })
+    }
+
+    /// use the last allowed CPU for logs and metrics.
+    pub fn background_cpu(&self) -> usize {
+        self.cpus[self.cpus.len() - 1]
+    }
+
+    /// use the remaining CPUs, cycling for overrides and sharing with a one-CPU mask.
+    pub fn worker_cpu(&self, id: usize) -> usize {
+        self.cpus[id % (self.cpus.len() - 1).max(1)]
+    }
+}
 
 /// build a thread-local compio io_uring runtime tuned for one worker thread.
 pub fn runtime() -> std::io::Result<Runtime> {
@@ -91,7 +119,6 @@ impl Threads {
                     stop.send_replace(true);
                     let _ = done.send(());
                 });
-                super::logging::prepare_thread();
                 run()
             })
             .with_context(|| format!("spawn {name}"))?;
@@ -137,7 +164,11 @@ impl Drop for Threads {
 }
 
 /// start the watch on Tokio, run worker zero locally and join the other compio workers.
-pub async fn run(name: String, policy: RuntimeConfig) -> anyhow::Result<()> {
+pub async fn run(
+    name: String,
+    policy: RuntimeConfig,
+    placement: Placement,
+) -> anyhow::Result<()> {
     let policy = Arc::new(policy);
     let (writer, reader) = config::channel(GatewaySnapshot::default());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
@@ -149,15 +180,25 @@ pub async fn run(name: String, policy: RuntimeConfig) -> anyhow::Result<()> {
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
     let metrics_admission = admission.clone();
-    let _metrics = metrics::start(policy.metrics_addr, move || {
-        metrics_registry.render(
-            metrics_admission.live(),
-            metrics_admission.limit(),
-            metrics_admission.rejected(),
-        )
-    })?;
+    let _metrics = metrics::start(
+        policy.metrics_addr,
+        Some(placement.background_cpu()),
+        move || {
+            metrics_registry.render(
+                metrics_admission.live(),
+                metrics_admission.limit(),
+                metrics_admission.rejected(),
+            )
+        },
+    )?;
     let watch_stop = shutdown.clone();
+    let watch_affinity = placement.allowed.clone();
     threads.spawn("weiche-proxy-watch".into(), move || {
+        // threads inherit worker zero's CPU, so restore the watch's original mask.
+        watch_affinity
+            .apply()
+            .context("restore Kubernetes watch CPU affinity")?;
+        super::logging::prepare_thread();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -174,12 +215,16 @@ pub async fn run(name: String, policy: RuntimeConfig) -> anyhow::Result<()> {
         let listeners = listeners.clone();
         let worker_metrics = metrics.worker(id);
         let stop = shutdown.clone();
+        let cpu = placement.worker_cpu(id);
         let started = threads.spawn(format!("weiche-worker-{id}"), move || {
+            affinity::pin(cpu)?;
+            super::logging::prepare_thread();
             let io = runtime().context("create worker compio runtime")?;
             log!(
                 info,
                 "starting compio worker",
                 worker = id,
+                cpu = cpu,
                 driver = format!("{:?}", io.driver_type())
             );
             io.block_on(worker::run(

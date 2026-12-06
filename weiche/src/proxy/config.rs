@@ -125,10 +125,12 @@ impl RuntimeConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let workers =
             setting("WEICHE_WORKERS", "WEICHE_WORKERS must be a positive integer")?;
-        // leave CPU placement to the scheduler. each worker owns one compio runtime.
+        // leave a CPU's worth of parallelism for logging and metrics, even when quota
+        // limits available parallelism more than the affinity mask does.
         let mut config = Self::new(match workers {
             Some(count) => count,
-            None => std::thread::available_parallelism()?,
+            None => NonZeroUsize::new(std::thread::available_parallelism()?.get() - 1)
+                .unwrap_or(NonZeroUsize::MIN),
         });
         config.quic.enabled = match env::var("WEICHE_HTTP3").as_deref() {
             Ok("true" | "1") => true,

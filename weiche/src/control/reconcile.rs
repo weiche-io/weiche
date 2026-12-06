@@ -21,7 +21,8 @@ pub async fn run() -> anyhow::Result<()> {
     let settings = Settings::load()?;
     let metrics = Arc::new(ControlMetrics::default());
     let registry = metrics.clone();
-    let _metrics = metrics::start(metrics::listen_addr()?, move || registry.render())?;
+    let _metrics =
+        metrics::start(metrics::listen_addr()?, None, move || registry.render())?;
     let options = &settings.installation;
     let mut lease_config = kube::Config::infer().await?;
     let client = Client::try_from(lease_config.clone())?;

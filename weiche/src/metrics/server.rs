@@ -1,5 +1,5 @@
 //! serve Prometheus scrapes over a dual-stack HTTP/1.1 listener.
-use super::super::{log, proxy::PlainIo};
+use super::super::{affinity, log, proxy::PlainIo};
 use anyhow::Context;
 use bytes::Bytes;
 use compio::{
@@ -54,6 +54,7 @@ fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
 /// start the optional Compio listener and join its thread when the role exits.
 pub fn start(
     addr: Option<SocketAddr>,
+    cpu: Option<usize>,
     render: impl Fn() -> String + Send + 'static,
 ) -> anyhow::Result<Option<impl Drop>> {
     let Some(addr) = addr else { return Ok(None) };
@@ -63,6 +64,9 @@ pub fn start(
         .name("weiche-metrics".into())
         .spawn(move || {
             let setup = || -> anyhow::Result<_> {
+                if let Some(cpu) = cpu {
+                    affinity::pin(cpu)?;
+                }
                 // controller pods can run under a seccomp profile that blocks io_uring.
                 let mut proactor = ProactorBuilder::new();
                 proactor.driver_type(DriverType::Poll);

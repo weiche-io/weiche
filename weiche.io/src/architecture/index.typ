@@ -119,9 +119,12 @@ place without restarting pods or dropping idle listeners.
 
 #dataplane-diagram
 
-A proxy pod spawns `WEICHE_WORKERS` independent worker threads (defaulting to
-available CPU cores). Each worker runs a thread-local `compio` `io_uring`
-runtime and keeps its own:
+The default number of data-plane workers is the available CPU parallelism
+minus one, with a minimum of one. `WEICHE_WORKERS` overrides that count.
+The logging thread and optional Prometheus listener share the last logical CPU
+in the proxy's allowed mask. Data-plane workers are pinned to the remaining
+CPUs in round-robin order, sharing that CPU if the mask contains only one.
+Each worker runs a thread-local `compio` `io_uring` runtime and keeps its own:
 
 - Dual-stack `SO_REUSEPORT` TCP and UDP listener sockets.
 - Immutable view of the active routing table and TLS configurations.
