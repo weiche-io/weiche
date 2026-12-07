@@ -7,12 +7,13 @@ mod replay;
 mod retry;
 mod router;
 pub mod server;
+mod timing;
 pub mod wire;
 
 use super::{
     super::{
         ir::{Binding, ClusterSpec, PublishedSnapshot, Revision},
-        metrics::WorkerMetrics,
+        metrics::{RequestGuard, WorkerMetrics},
     },
     admission::{Cluster, EndpointKey},
     config::RuntimeConfig,
@@ -168,6 +169,11 @@ impl ProxyService {
         self.pool.close();
     }
 
+    /// start measuring a request whose response is owned by a downstream codec.
+    pub fn measure(&self, version: Version) -> RequestGuard {
+        self.metrics.start_request(version)
+    }
+
     /// select the route, backend and CORS policy against the original request.
     fn select(
         &self,
@@ -202,22 +208,6 @@ impl ProxyService {
 
     /// route the original request and apply response filters to the selected response.
     pub async fn call(
-        &self,
-        listener: &Binding,
-        tls_listener: Option<&str>,
-        peer: SocketAddr,
-        request: Request<RequestBody>,
-        access: Option<&mut Access>,
-    ) -> Exchange {
-        let mut metric = self.metrics.start_request(request.version());
-        let exchange =
-            self.call_inner(listener, tls_listener, peer, request, access).await;
-        metric.finish(exchange.response.status());
-        exchange
-    }
-
-    /// evaluate routing, filters and forwarding for one downstream HTTP request.
-    async fn call_inner(
         &self,
         listener: &Binding,
         tls_listener: Option<&str>,

@@ -66,10 +66,10 @@ fn status_index(status: Option<StatusCode>) -> usize {
 pub struct WorkerMetrics {
     /// requests started minus finished on this worker.
     in_flight: AtomicI64,
-    /// completed requests indexed by [protocol][status_class].
+    /// response outcomes indexed by [protocol][status_class].
     requests: [[AtomicU64; 6]; 3],
-    /// non-cumulative latency bucket counts indexed by [protocol][bucket].
-    buckets: [[AtomicU64; 12]; 3],
+    /// non-cumulative completed response buckets, including the overflow bucket.
+    buckets: [[AtomicU64; BUCKETS_NS.len() + 1]; 3],
     /// total request duration in nanoseconds indexed by [protocol].
     duration_ns: [AtomicU64; 3],
     /// upstream HTTP retry attempts issued by this worker.
@@ -106,7 +106,7 @@ impl WorkerMetrics {
     }
 }
 
-/// RAII guard ensuring cancelled HTTP requests still update in-flight and status counts.
+/// track a request until the codec completes its response or the stream ends early.
 pub struct RequestGuard {
     shard: Arc<WorkerMetrics>,
     protocol: usize,
@@ -115,22 +115,28 @@ pub struct RequestGuard {
 }
 
 impl RequestGuard {
-    /// record the selected downstream response status.
-    pub fn finish(&mut self, status: StatusCode) {
+    /// complete the timed downstream response with its encoded status.
+    pub fn finish(mut self, status: StatusCode) {
         self.status = Some(status);
     }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        let elapsed = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         self.shard.requests[self.protocol][status_index(self.status)]
             .fetch_add(1, Ordering::Relaxed);
-        self.shard.duration_ns[self.protocol].fetch_add(elapsed, Ordering::Relaxed);
-        if let Some(bucket) = BUCKETS_NS.iter().position(|&bound| elapsed <= bound) {
-            self.shard.buckets[self.protocol][bucket].fetch_add(1, Ordering::Relaxed);
+        // like Envoy's request timer, only a completed response supplies a latency sample.
+        if self.status.is_none() {
+            return;
         }
+        let elapsed = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.shard.duration_ns[self.protocol].fetch_add(elapsed, Ordering::Relaxed);
+        let bucket = BUCKETS_NS
+            .iter()
+            .position(|&bound| elapsed <= bound)
+            .unwrap_or(BUCKETS_NS.len());
+        self.shard.buckets[self.protocol][bucket].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -194,7 +200,7 @@ impl ProxyMetrics {
         let mut out = String::with_capacity(4096);
         let mut in_flight: i64 = 0;
         let mut requests = [[0u64; 6]; 3];
-        let mut buckets = [[0u64; 12]; 3];
+        let mut buckets = [[0u64; BUCKETS_NS.len() + 1]; 3];
         let mut duration_ns = [0u64; 3];
         let mut retries = 0u64;
         for shard in &self.workers {
@@ -205,14 +211,14 @@ impl ProxyMetrics {
                 for s in 0..6 {
                     requests[p][s] += shard.requests[p][s].load(Ordering::Relaxed);
                 }
-                for b in 0..12 {
-                    buckets[p][b] += shard.buckets[p][b].load(Ordering::Relaxed);
+                for (total, local) in buckets[p].iter_mut().zip(&shard.buckets[p]) {
+                    *total += local.load(Ordering::Relaxed);
                 }
             }
         }
         let _ = writeln!(
             out,
-            "# HELP weiche_http_requests_total Total downstream HTTP requests."
+            "# HELP weiche_http_requests_total Downstream HTTP request outcomes, including cancelled streams."
         );
         let _ = writeln!(out, "# TYPE weiche_http_requests_total counter");
         for (p, proto) in PROTOCOLS.iter().enumerate() {
@@ -226,11 +232,10 @@ impl ProxyMetrics {
         }
         let _ = writeln!(
             out,
-            "# HELP weiche_http_request_duration_seconds Downstream HTTP request latency."
+            "# HELP weiche_http_request_duration_seconds Time from request handling to downstream response encoding for completed requests."
         );
         let _ = writeln!(out, "# TYPE weiche_http_request_duration_seconds histogram");
         for (p, proto) in PROTOCOLS.iter().enumerate() {
-            let total: u64 = requests[p].iter().sum();
             let mut cumulative = 0u64;
             for (b, le) in BUCKETS_LE.iter().enumerate() {
                 cumulative += buckets[p][b];
@@ -239,6 +244,8 @@ impl ProxyMetrics {
                     "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"{le}\"}} {cumulative}"
                 );
             }
+            // derive count and +Inf from the same bucket reads as the finite buckets.
+            let total = cumulative + buckets[p][BUCKETS_NS.len()];
             let _ = writeln!(
                 out,
                 "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"+Inf\"}} {total}"

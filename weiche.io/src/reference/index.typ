@@ -179,6 +179,31 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
     different from the listener port.],
 )
 
+= Prometheus and Grafana
+
+Enable `controller.metrics.enabled` or `proxy.metrics.enabled` in Helm. The
+metrics listener requires `io_uring`; the controller continues reconciling and
+logs a warning if the runtime blocks it.
+
+Add the #link(
+  "https://github.com/weiche-io/weiche/blob/master/charts/weiche/prometheus/weiche.yaml",
+)[Weiche scrape job from the chart] to Prometheus using `scrape_config_files`.
+The Prometheus service account needs permission to list and watch pods in the
+discovered namespaces. The job uses the chart's scrape annotation and named
+metrics port.
+
+Import the #link(
+  "https://github.com/weiche-io/weiche/blob/master/charts/weiche/grafana/weiche.json",
+)[Weiche dashboard] in Grafana, then select the Prometheus data source. The
+proxy namespace and Gateway filters scope traffic and readiness panels. The
+controller namespace filter scopes leadership, reconciliation, and Gateway
+counts.
+
+Request latency measures completed downstream responses from request handling
+through response encoding. The request outcome counter includes cancelled
+streams, and the in-flight gauge covers each request through completion or
+cancellation.
+
 = CLI and environment variables <cli>
 
 The `weiche` binary exposes three subcommands:

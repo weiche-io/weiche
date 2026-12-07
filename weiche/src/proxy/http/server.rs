@@ -10,13 +10,14 @@ use super::super::{
     up::Tunnel,
     worker::{HttpListener, Task, Worker},
 };
-use super::{ProxyService, RequestBody, access::Access};
+use super::{ProxyService, RequestBody, access::Access, timing::MeasuredBody};
 use compio::{
     net::TcpStream,
     runtime::{self, time::timeout},
 };
 use cyper_core::{CompioExecutor, CompioTimer};
 use futures::{FutureExt, stream};
+use http::Method;
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::server::conn::auto::Builder;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
@@ -156,6 +157,9 @@ impl Worker {
             drain,
         });
         let service = service_fn(|request| {
+            let version = request.version();
+            let metric = self.server.service.measure(version);
+            let head = request.method() == Method::HEAD;
             let mut access = Access::start(peer, &request);
             let service = self.server.service.clone();
             let listener = listener.clone();
@@ -176,7 +180,12 @@ impl Worker {
                 if let Some(tunnel) = exchange.tunnel {
                     runtime::spawn(owner.relay(tunnel)).detach();
                 }
-                Ok::<_, std::convert::Infallible>(exchange.response)
+                Ok::<_, std::convert::Infallible>(MeasuredBody::wrap(
+                    exchange.response,
+                    metric,
+                    version,
+                    head,
+                ))
             }
         });
         /// drive each hyper connection type through the same graceful shutdown path.
