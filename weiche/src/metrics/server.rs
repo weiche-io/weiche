@@ -1,25 +1,33 @@
 //! serve Prometheus scrapes over a dual-stack HTTP/1.1 listener.
 use super::super::{affinity, log, proxy::PlainIo};
-use anyhow::Context;
+use anyhow::Context as _;
 use bytes::Bytes;
 use compio::{
     net::TcpListener,
     runtime::{Runtime, spawn},
-    time::{sleep, timeout},
+    time::{Sleep, sleep},
 };
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{
+    body::{Body as _, Incoming},
+    rt::{Read, ReadBuf, ReadBufCursor, Write},
+    server::conn::http1,
+    service::service_fn,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
+    cell::RefCell,
     convert::Infallible,
     env::{self, VarError},
-    future::ready,
-    io,
+    future::{Future, poll_fn, ready},
+    io::{self, IoSlice},
     mem::DropGuard,
     net::SocketAddr,
+    pin::{Pin, pin},
     rc::Rc,
     sync::mpsc,
+    task::{Context, Poll, ready},
     thread,
     time::Duration,
 };
@@ -27,8 +35,8 @@ use tokio::sync::oneshot;
 
 /// Prometheus text exposition content type.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
-/// bound the lifetime of each scrape connection, including stalled requests.
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// bound stalled request headers while allowing idle connections to be reused.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// back off on persistent accept errors such as descriptor exhaustion.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
@@ -129,7 +137,125 @@ pub fn start(
 /// accept scrapes on Compio and reuse the proxy's plain HTTP transport.
 async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
     let render = Rc::new(render);
-    let service = service_fn(move |req: Request<Incoming>| {
+    loop {
+        let stream =
+            match listener.accept().await.and_then(|(stream, _)| PlainIo::new(stream)) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log!(warn, "metrics accept failed", error = error.to_string());
+                    sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            };
+        spawn(serve_connection(stream, render.clone())).detach();
+    }
+}
+
+/// track reads on the metrics socket until hyper parses a request header.
+struct ScrapeIo<'a> {
+    stream: PlainIo,
+    reads: &'a RefCell<ReadState>,
+}
+
+struct ReadState {
+    header: HeaderRead,
+    /// last bytes received, including any pipelined bytes read with a header.
+    tail: [u8; 3],
+}
+
+/// distinguish an idle keep-alive read from an in-flight header or response.
+enum HeaderRead {
+    Idle,
+    Reading(Sleep),
+    Responding { bodyless: bool },
+}
+
+impl Read for ScrapeIo<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        // safety: plain reads only initialize bytes in the cursor's unfilled region.
+        let mut read = ReadBuf::uninit(unsafe { buf.as_mut() });
+        ready!(Pin::new(&mut self.stream).poll_read(cx, read.unfilled()))?;
+        let received = read.filled();
+        let mut reads = self.reads.borrow_mut();
+        let tail_len = reads.tail.len();
+        let end = &received[received.len().saturating_sub(tail_len)..];
+        reads.tail.rotate_left(end.len());
+        reads.tail[tail_len - end.len()..].copy_from_slice(end);
+        // idle keep-alive reads wait for input before starting another deadline.
+        if !received.is_empty() && matches!(reads.header, HeaderRead::Idle) {
+            reads.header = HeaderRead::Reading(sleep(HEADER_READ_TIMEOUT));
+        }
+        let len = received.len();
+        // safety: the inner read initialized exactly the prefix reported by `filled`.
+        unsafe { buf.advance(len) };
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Write for ScrapeIo<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+        let mut reads = self.reads.borrow_mut();
+        if let HeaderRead::Responding { bodyless } = reads.header {
+            // after a bodyless request, bytes beyond the last header terminator
+            // can already be buffered in hyper as part of the next request.
+            let partial_header =
+                bodyless && reads.tail != *b"\n\r\n" && !reads.tail.ends_with(b"\n\n");
+            reads.header = if partial_header {
+                HeaderRead::Reading(sleep(HEADER_READ_TIMEOUT))
+            } else {
+                HeaderRead::Idle
+            };
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// serve one HTTP/1.1 connection and cancel reads that stall mid-header.
+async fn serve_connection(stream: PlainIo, render: Rc<impl Fn() -> String>) {
+    // require the first request to arrive promptly on a newly accepted socket.
+    let reads = RefCell::new(ReadState {
+        header: HeaderRead::Reading(sleep(HEADER_READ_TIMEOUT)),
+        tail: [0; 3],
+    });
+    let io = ScrapeIo { stream, reads: &reads };
+    let service = service_fn(|req: Request<Incoming>| {
+        reads.borrow_mut().header =
+            HeaderRead::Responding { bodyless: req.body().is_end_stream() };
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET | &Method::HEAD, "/metrics") => {
                 let body = if req.method() == Method::HEAD {
@@ -152,24 +278,21 @@ async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
         .expect("valid metrics response");
         ready(Ok::<_, Infallible>(response))
     });
-    loop {
-        let stream =
-            match listener.accept().await.and_then(|(stream, _)| PlainIo::new(stream)) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    log!(warn, "metrics accept failed", error = error.to_string());
-                    sleep(ACCEPT_RETRY).await;
-                    continue;
-                }
-            };
-        let service = service.clone();
-        spawn(async move {
-            let _ = timeout(
-                CONNECTION_TIMEOUT,
-                http1::Builder::new().serve_connection(stream, service),
-            )
-            .await;
-        })
-        .detach();
-    }
+    // hyper's header timeout also runs while a keep-alive socket is idle.
+    let mut connection = pin!(
+        http1::Builder::new()
+            .header_read_timeout(None)
+            .serve_connection(io, service)
+    );
+    poll_fn(|cx| {
+        if connection.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        if let HeaderRead::Reading(timer) = &mut reads.borrow_mut().header {
+            ready!(Pin::new(timer).poll(cx));
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    })
+    .await;
 }
