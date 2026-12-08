@@ -106,6 +106,7 @@ async fn request(
         }
     };
     let head = req.method() == Method::HEAD;
+    let metric = service.measure(req.version());
     let (mut send, recv) = stream.split();
     let (upload, malformed) = Upload::new(recv, length);
     let req = req.map(|()| RequestBody::Http3(upload));
@@ -113,14 +114,17 @@ async fn request(
         let reply = service
             .call(binding, Some(tls_listener), peer, req, access.as_mut())
             .await;
+        let status = reply.response.status();
         if let Some(access) = access {
-            access.responded(reply.response.status());
+            access.responded(status);
         }
         let write = respond(&mut send, reply.response, head);
         match reply.deadline {
             Some(end) => timeout_at(end, write).await?,
             None => write.await,
-        }
+        }?;
+        metric.finish(status);
+        Ok(())
     };
     let result = tokio::select! {
         biased;

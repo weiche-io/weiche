@@ -78,6 +78,7 @@ impl ProxyService {
             {
                 // release this response stream and its pool capacity before sleeping.
                 drop(result);
+                self.metrics.retry();
                 pending = Some(next);
                 remaining -= 1;
                 selection

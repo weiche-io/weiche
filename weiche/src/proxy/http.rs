@@ -7,10 +7,14 @@ mod replay;
 mod retry;
 mod router;
 pub mod server;
+mod timing;
 pub mod wire;
 
 use super::{
-    super::ir::{Binding, ClusterSpec, PublishedSnapshot, Revision},
+    super::{
+        ir::{Binding, ClusterSpec, PublishedSnapshot, Revision},
+        metrics::{RequestGuard, WorkerMetrics},
+    },
     admission::{Cluster, EndpointKey},
     config::RuntimeConfig,
     up::{ConnectionPool, Exchange, Upgrade},
@@ -111,6 +115,8 @@ pub struct ProxyService {
     view: RefCell<WorkerView>,
     /// pool reconciled when the active snapshot changes.
     pool: Rc<ConnectionPool>,
+    /// worker-local cache-line-aligned metric shard.
+    metrics: Arc<WorkerMetrics>,
     /// alternative services for the HTTPS sockets with a bound QUIC endpoint.
     advertised: RefCell<BTreeMap<SocketAddr, (Rc<Binding>, HeaderValue)>>,
 }
@@ -120,6 +126,7 @@ impl ProxyService {
     pub fn new(
         snapshot: Arc<PublishedSnapshot>,
         runtime: &RuntimeConfig,
+        metrics: Arc<WorkerMetrics>,
     ) -> anyhow::Result<Self> {
         let (view, endpoints) = WorkerView::prepare(&snapshot, None)?;
         let pool = ConnectionPool::new(runtime);
@@ -128,6 +135,7 @@ impl ProxyService {
             view: RefCell::new(view),
             advertised: RefCell::default(),
             pool,
+            metrics,
         })
     }
 
@@ -159,6 +167,11 @@ impl ProxyService {
     /// close the worker pool during shutdown.
     pub fn close(&self) {
         self.pool.close();
+    }
+
+    /// start measuring a request whose response is owned by a downstream codec.
+    pub fn measure(&self, version: Version) -> RequestGuard {
+        self.metrics.start_request(version)
     }
 
     /// select the route, backend and CORS policy against the original request.

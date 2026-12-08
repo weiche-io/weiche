@@ -3,6 +3,7 @@ use super::super::ir::{GatewaySnapshot, PublishedSnapshot, Revision};
 use anyhow::Context;
 use std::{
     env::{self, VarError},
+    net::SocketAddr,
     num::{NonZeroU16, NonZeroUsize},
     str::FromStr,
     sync::Arc,
@@ -73,6 +74,8 @@ pub struct RuntimeConfig {
     pub http_max_buffer: usize,
     /// maximum concurrent HTTP/2 streams.
     pub http2_max_concurrent_streams: u32,
+    /// optional dual-stack bind address for Prometheus /metrics scrapes.
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 impl RuntimeConfig {
@@ -114,6 +117,7 @@ impl RuntimeConfig {
             http_max_headers: 100,
             http_max_buffer: 32 * 1024,
             http2_max_concurrent_streams: 128,
+            metrics_addr: None,
         }
     }
 
@@ -121,10 +125,12 @@ impl RuntimeConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let workers =
             setting("WEICHE_WORKERS", "WEICHE_WORKERS must be a positive integer")?;
-        // leave CPU placement to the scheduler. each worker owns one compio runtime.
+        // leave a CPU's worth of parallelism for logging and metrics, even when quota
+        // limits available parallelism more than the affinity mask does.
         let mut config = Self::new(match workers {
             Some(count) => count,
-            None => std::thread::available_parallelism()?,
+            None => NonZeroUsize::new(std::thread::available_parallelism()?.get() - 1)
+                .unwrap_or(NonZeroUsize::MIN),
         });
         config.quic.enabled = match env::var("WEICHE_HTTP3").as_deref() {
             Ok("true" | "1") => true,
@@ -133,6 +139,7 @@ impl RuntimeConfig {
         };
         config.quic.advertised_port =
             setting("WEICHE_HTTP3_PORT", "invalid WEICHE_HTTP3_PORT")?;
+        config.metrics_addr = super::super::metrics::listen_addr()?;
         Ok(config)
     }
 }

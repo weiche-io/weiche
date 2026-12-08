@@ -20,6 +20,9 @@ gatewayNamespaces: []
 
 controller:
   replicas: 1
+  # The metrics listener needs a profile that permits io_uring.
+  seccompProfile:
+    type: Unconfined
   resources:
     requests:
       cpu: 50m
@@ -36,6 +39,9 @@ controller:
   terminationGracePeriodSeconds: 10
   log:
     level: info
+  metrics:
+    enabled: true
+    port: 9090
   extraEnv: []
 
 proxy:
@@ -73,3 +79,6 @@ proxy:
   http3:
     enabled: false
     advertisedPort: null
+  metrics:
+    enabled: false
+    port: 9090

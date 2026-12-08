@@ -1,0 +1,323 @@
+{
+  "uid": "weiche",
+  "title": "Weiche",
+  "tags": ["weiche", "gateway-api"],
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1
+      },
+      {
+        "name": "namespace",
+        "label": "Proxy namespace",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "definition": "label_values(up{job=\"weiche\",weiche_role=\"proxy\"}, namespace)",
+        "query": {"query": "label_values(up{job=\"weiche\",weiche_role=\"proxy\"}, namespace)", "refId": "namespace"},
+        "refresh": 1,
+        "sort": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"}
+      },
+      {
+        "name": "gateway",
+        "label": "Gateway",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "definition": "label_values(up{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\"}, gateway)",
+        "query": {"query": "label_values(up{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\"}, gateway)", "refId": "gateway"},
+        "refresh": 1,
+        "sort": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"}
+      },
+      {
+        "name": "controller_namespace",
+        "label": "Controller namespace",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "definition": "label_values(up{job=\"weiche\",weiche_role=\"controller\"}, namespace)",
+        "query": {"query": "label_values(up{job=\"weiche\",weiche_role=\"controller\"}, namespace)", "refId": "controller_namespace"},
+        "refresh": 1,
+        "sort": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Request rate",
+      "type": "stat",
+      "description": "Downstream HTTP request rate, including cancelled requests.",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "reqps", "min": 0}, "overrides": []},
+      "options": {"graphMode": "none", "colorMode": "none"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))", "legendFormat": "Requests", "range": false, "instant": true}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "5xx error rate",
+      "type": "stat",
+      "description": "Share of completed HTTP responses returning a 5xx status code.",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}, "overrides": []},
+      "options": {"graphMode": "none", "colorMode": "none"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval])) / (sum(rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=~\"[1-5]xx\"}[$__rate_interval])) > 0)", "legendFormat": "5xx rate", "range": false, "instant": true}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Ready proxy pods",
+      "type": "stat",
+      "description": "Number of proxy pods currently reporting ready.",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}
+        },
+        "overrides": []
+      },
+      "options": {"graphMode": "none"},
+      "targets": [
+        {"refId": "A", "expr": "sum(weiche_ready{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"})", "legendFormat": "Ready", "range": false, "instant": true}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Active controllers",
+      "type": "stat",
+      "description": "Controller replicas currently holding the leader lease.",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}
+        },
+        "overrides": []
+      },
+      "options": {"graphMode": "none"},
+      "targets": [
+        {"refId": "A", "expr": "sum(weiche_control_leader{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"})", "legendFormat": "Leaders", "range": false, "instant": true}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Proxy traffic",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": {"x": 0, "y": 4, "w": 24, "h": 1},
+      "panels": []
+    },
+    {
+      "id": 6,
+      "title": "Requests by protocol",
+      "type": "timeseries",
+      "description": "Downstream request rate by HTTP protocol (HTTP/1.x, HTTP/2, HTTP/3).",
+      "gridPos": {"x": 0, "y": 5, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "reqps", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "sum by (protocol) (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))", "legendFormat": "{{protocol}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Requests by status",
+      "type": "timeseries",
+      "description": "Downstream request rate by HTTP status class and cancelled requests.",
+      "gridPos": {"x": 12, "y": 5, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "reqps", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "sum by (status) (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))", "legendFormat": "{{status}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Request latency",
+      "type": "timeseries",
+      "description": "Response latency percentiles (p50, p95, p99) for completed downstream requests.",
+      "gridPos": {"x": 0, "y": 13, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.5, sum by (le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))", "legendFormat": "p50", "range": true, "instant": false},
+        {"refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))", "legendFormat": "p95", "range": true, "instant": false},
+        {"refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))", "legendFormat": "p99", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 9,
+      "title": "p99 latency by protocol",
+      "type": "timeseries",
+      "description": "99th percentile response latency by HTTP protocol for completed requests.",
+      "gridPos": {"x": 12, "y": 13, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.99, sum by (le, protocol) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))", "legendFormat": "{{protocol}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Proxy capacity and config",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": {"x": 0, "y": 21, "w": 24, "h": 1},
+      "panels": []
+    },
+    {
+      "id": 11,
+      "title": "Connection saturation",
+      "type": "timeseries",
+      "description": "Active downstream connections as a percentage of the per-pod limit.",
+      "gridPos": {"x": 0, "y": 22, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "weiche_downstream_connections_active{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"} / weiche_downstream_connections_limit{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}", "legendFormat": "{{namespace}} / {{pod}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 12,
+      "title": "In-flight requests",
+      "type": "timeseries",
+      "description": "Concurrent downstream HTTP requests currently in progress per proxy pod.",
+      "gridPos": {"x": 12, "y": 22, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "weiche_http_requests_in_flight{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}", "legendFormat": "{{namespace}} / {{pod}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Retries and rejected connections",
+      "type": "timeseries",
+      "description": "Rate of upstream retries and downstream connections rejected at the admission limit.",
+      "gridPos": {"x": 0, "y": 30, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(weiche_upstream_retries_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))", "legendFormat": "Upstream retries", "range": true, "instant": false},
+        {"refId": "B", "expr": "sum(rate(weiche_downstream_connections_rejected_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))", "legendFormat": "Rejected connections", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Snapshot reloads",
+      "type": "timeseries",
+      "description": "Configuration snapshot reload rate by outcome (ok or error).",
+      "gridPos": {"x": 12, "y": 30, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "sum by (result) (rate(weiche_snapshot_reloads_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))", "legendFormat": "{{result}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Snapshot revision",
+      "type": "timeseries",
+      "description": "Latest configuration snapshot revision applied per proxy pod (pod-local, resets on restart).",
+      "gridPos": {"x": 0, "y": 38, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "weiche_snapshot_revision{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}", "legendFormat": "{{namespace}} / {{pod}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Proxy readiness",
+      "type": "timeseries",
+      "description": "Listener readiness per proxy pod (1 = ready, 0 = not ready).",
+      "gridPos": {"x": 12, "y": 38, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "max": 1}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "weiche_ready{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}", "legendFormat": "{{namespace}} / {{pod}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Controller and scrape health",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": {"x": 0, "y": 46, "w": 24, "h": 1},
+      "panels": []
+    },
+    {
+      "id": 18,
+      "title": "Reconciliations",
+      "type": "timeseries",
+      "description": "Controller reconciliation rate by release and result.",
+      "gridPos": {"x": 0, "y": 47, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "sum by (namespace, release, result) (rate(weiche_control_reconciles_total{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"}[$__rate_interval]))", "legendFormat": "{{namespace}} / {{release}} / {{result}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Gateways",
+      "type": "timeseries",
+      "description": "Total, accepted, and programmed Gateways reported by the leader.",
+      "gridPos": {"x": 12, "y": 47, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "weiche_control_gateways{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"} and on (namespace, pod) (weiche_control_leader{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"} == 1)", "legendFormat": "{{namespace}} / {{release}} / {{state}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Controller leadership",
+      "type": "timeseries",
+      "description": "Leader election status per controller pod (1 = leader, 0 = standby).",
+      "gridPos": {"x": 0, "y": 55, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "max": 1}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "weiche_control_leader{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"}", "legendFormat": "{{namespace}} / {{pod}}", "range": true, "instant": false}
+      ]
+    },
+    {
+      "id": 21,
+      "title": "Scrape targets",
+      "type": "timeseries",
+      "description": "Prometheus scrape health per target (1 = up, 0 = unreachable or failed).",
+      "gridPos": {"x": 12, "y": 55, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "max": 1}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "up{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}", "legendFormat": "{{weiche_role}} / {{namespace}} / {{pod}}", "range": true, "instant": false},
+        {"refId": "B", "expr": "up{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"}", "legendFormat": "{{weiche_role}} / {{namespace}} / {{pod}}", "range": true, "instant": false}
+      ]
+    }
+  ]
+}

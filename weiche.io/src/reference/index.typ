@@ -76,6 +76,16 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 
   [`controller.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
 
+  [`controller.seccompProfile`],
+  [`{type: Unconfined}`],
+  [Seccomp profile for controller pods. Serving metrics requires a profile that
+    allows `io_uring`.],
+
+  [`controller.metrics.enabled`, `controller.metrics.port`],
+  [`true`, `9090`],
+  [Expose Prometheus `/metrics` on the controller pod. If `io_uring` is blocked,
+    the controller logs a warning and continues without the metrics listener.],
+
   [`controller.nodeSelector`, `tolerations`, `affinity`,
     `topologySpreadConstraints`, `priorityClassName`],
   [Empty],
@@ -167,7 +177,32 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [`null`],
   [Optional external UDP port (`1`–`65535`) advertised in `Alt-Svc` when
     different from the listener port.],
+
+  [`proxy.metrics.enabled`, `proxy.metrics.port`],
+  [`false`, `9090`],
+  [Expose Prometheus `/metrics` on each proxy pod.],
 )
+
+= Prometheus and Grafana <metrics>
+
+The chart enables controller metrics on port `9090` by default. Set
+`proxy.metrics.enabled` to expose `/metrics` on proxy pods. Each listener uses
+its own `metrics.port` value and requires `io_uring`. The default controller
+seccomp profile is `Unconfined`. If a custom profile blocks `io_uring`, the
+controller logs a warning and continues reconciling without the metrics
+listener.
+
+Add the #link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job]
+to Prometheus via `scrape_config_files`. The job discovers running controller
+and proxy pods using the chart's scrape annotation and named `metrics` port, so
+the Prometheus service account needs `list` and `watch` permissions on pods in
+the target namespaces.
+
+Import the #link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]
+into Grafana and select your Prometheus data source. Use the *Proxy namespace*
+and *Gateway* variables to filter data-plane traffic and readiness panels, and
+*Controller namespace* to filter leadership, reconciliation, and Gateway status
+panels.
 
 = CLI and environment variables <cli>
 
@@ -187,10 +222,13 @@ The `weiche` binary exposes three subcommands:
 #table(
   columns: 3,
   table.header([Variable], [Default], [Description]),
-  [`RUST_LOG`], [`info`], [Log filter for controller and proxy, including per-target overrides.],
+  [`RUST_LOG`],
+  [`info`],
+  [Log filter for controller and proxy, including per-target overrides.],
+
   [`WEICHE_WORKERS`],
-  [Available CPU parallelism],
-  [Positive integer pinning the number of `compio` worker threads in
+  [Available CPU parallelism minus one, with a minimum of one],
+  [Positive integer overriding the number of `compio` worker threads in
     `weiche proxy`.],
 
   [`WEICHE_HTTP3`],
@@ -244,13 +282,13 @@ name and null endpoint fields. A local redirect or an unmatched route has null
 target fields.
 
 `RequestPath` contains the original path and excludes the query string.
-`Duration` measures nanoseconds from request headers to response selection.
-A request cancelled before response selection has a null `DownstreamStatus`.
+`Duration` measures nanoseconds from request headers to response selection. A
+request cancelled before response selection has a null `DownstreamStatus`.
 
 Controller and proxy operational logs also use JSON. Access events are enabled
 at the default `info` level. Set `RUST_LOG=info,weiche::access=off` to keep
-operational logs only. Each producer thread has a bounded insomnilog queue. When it fills,
-new records are dropped and the backend reports the total at shutdown.
+operational logs only. Each producer thread has a bounded insomnilog queue. When
+it fills, new records are dropped and the backend reports the total at shutdown.
 
 == Built-in proxy runtime defaults
 

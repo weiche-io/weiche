@@ -3,9 +3,11 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("weiche supports only Linux");
 
+pub mod affinity;
 pub mod control;
 pub mod ir;
 pub mod logging;
+pub mod metrics;
 pub mod proxy;
 
 /// wait for Kubernetes termination or a foreground interrupt.

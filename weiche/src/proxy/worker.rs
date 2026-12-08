@@ -1,9 +1,12 @@
 //! reconcile a snapshot against the listeners owned by one compio runtime.
 use super::super::log;
 use super::{
-    super::ir::{
-        Binding, GatewaySnapshot, Listener, PublishedSnapshot, Revision, ServerTls,
-        StreamListener, StreamRoute, TlsSocket, Transport,
+    super::{
+        ir::{
+            Binding, GatewaySnapshot, Listener, PublishedSnapshot, Revision, ServerTls,
+            StreamListener, StreamRoute, TlsSocket, Transport,
+        },
+        metrics::WorkerMetrics,
     },
     admission::Admission,
     config::{Reader, RuntimeConfig},
@@ -310,11 +313,12 @@ pub async fn run(
     runtime: Arc<RuntimeConfig>,
     admission: Arc<Admission>,
     group: Arc<ListenerGroup>,
+    metrics: Arc<WorkerMetrics>,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let retry_interval = runtime.listener_retry_interval;
     let snapshot = config.borrow_and_update().clone();
-    let service = ProxyService::new(snapshot, &runtime)?;
+    let service = ProxyService::new(snapshot, &runtime, metrics)?;
     let server = Server::new(service, &runtime);
     let worker = Rc::new(Worker { id, runtime, admission, group, server });
     let mut listeners = Listeners::default();

@@ -1,6 +1,10 @@
 {{- $fullname := include "weiche.fullname" . -}}
 {{- $podLabels := merge (dict "app" "weiche" "app.kubernetes.io/instance" .Release.Name) (.Values.controller.podLabels | default dict) -}}
+{{- $metrics := .Values.controller.metrics | default dict -}}
 {{- $podAnnotations := merge (dict "weiche.io/settings" (include (print $.Template.BasePath "/settings.yaml") . | sha256sum)) (.Values.controller.podAnnotations | default dict) -}}
+{{- if $metrics.enabled -}}
+{{- $podAnnotations = merge $podAnnotations (dict "prometheus.io/scrape" "true" "prometheus.io/port" (printf "%d" (int $metrics.port)) "prometheus.io/path" "/metrics") -}}
+{{- end -}}
 {{- $nodeSelector := merge (dict "kubernetes.io/os" "linux") (.Values.controller.nodeSelector | default dict) -}}
 {{- $hasRustLog := false -}}
 {{- range .Values.controller.extraEnv -}}
@@ -49,6 +53,12 @@ spec:
           image: {{ include "weiche.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: [controller]
+          {{- if $metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ int $metrics.port }}
+              protocol: TCP
+          {{- end }}
           volumeMounts:
             - name: settings
               mountPath: /etc/weiche
@@ -58,6 +68,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            {{- if $metrics.enabled }}
+            - name: WEICHE_METRICS_ADDR
+              value: {{ printf "[::]:%d" (int $metrics.port) | quote }}
+            {{- end }}
             {{- if and .Values.controller.log.level (not $hasRustLog) }}
             - name: RUST_LOG
               value: {{ .Values.controller.log.level | quote }}
@@ -71,6 +85,5 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
-            seccompProfile:
-              type: RuntimeDefault
+            seccompProfile: {{ .Values.controller.seccompProfile | default (dict "type" "Unconfined") | toJson }}
           resources: {{- toYaml .Values.controller.resources | nindent 12 }}

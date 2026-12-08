@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func apply(t *testing.T, file string, values map[string]string) {
@@ -38,6 +39,7 @@ func jsonpath(t *testing.T, resource, path string) string {
 }
 
 func TestKubernetes(t *testing.T) {
+	start := time.Now()
 	dir := t.TempDir()
 	t.Setenv("KUBECONFIG", filepath.Join(dir, "kubeconfig"))
 	cluster := fmt.Sprintf("weiche-k8s-%d", os.Getpid())
@@ -56,6 +58,7 @@ func TestKubernetes(t *testing.T) {
 	default:
 		t.Fatalf("unknown family %q", family)
 	}
+	collectMetrics(t, start, family)
 	first := netip.MustParsePrefix(cidr).Addr()
 	apply(t, "pool.yaml.in", map[string]string{"pool": cidr})
 	node := strings.TrimSpace(string(command(t, "docker", "inspect", "-f", "{{(index .NetworkSettings.Networks \"kind\")."+field+"}}", cluster+"-control-plane")))

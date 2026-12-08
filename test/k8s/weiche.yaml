@@ -2,6 +2,8 @@ gatewayNamespaces: [default]
 controller:
   replicas: 1
 proxy:
+  metrics:
+    enabled: true
   service:
     type: LoadBalancer
     ipFamilyPolicy: SingleStack

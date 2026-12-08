@@ -3,6 +3,7 @@ use insomnilog::{ConsoleSink, LogLevel, Logger, PatternFormatter, ShutdownGuard}
 use std::{
     io,
     sync::{Arc, OnceLock},
+    thread,
 };
 /// apply the existing target and span filters to native insomnilog events.
 pub use tracing::{Level, event_enabled};
@@ -82,8 +83,20 @@ pub fn prepare_thread() {
 }
 
 /// start the backend and retain its shutdown guard until the process role returns.
-pub fn init() -> anyhow::Result<ShutdownGuard> {
-    let guard = insomnilog::start(Default::default())?;
+pub fn init(cpu: Option<usize>) -> anyhow::Result<ShutdownGuard> {
+    let guard = if let Some(cpu) = cpu {
+        // the backend inherits the launcher thread's affinity mask.
+        thread::Builder::new()
+            .name("weiche-log-init".into())
+            .spawn(move || -> anyhow::Result<_> {
+                super::affinity::pin(cpu)?;
+                Ok(insomnilog::start(Default::default())?)
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("log backend startup panicked"))??
+    } else {
+        insomnilog::start(Default::default())?
+    };
     let sink =
         Arc::new(ConsoleSink::new(PatternFormatter::new("{message}")?, LogLevel::Trace));
     let logger = insomnilog::create_logger("weiche", vec![sink], LogLevel::Trace)?;
