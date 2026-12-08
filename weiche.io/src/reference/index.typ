@@ -186,11 +186,11 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 = Prometheus and Grafana <metrics>
 
 The chart enables controller metrics on port `9090` by default. Set
-`proxy.metrics.enabled` to expose `/metrics` on proxy pods. Each listener
-uses its own `metrics.port` value and requires `io_uring`. The default
-controller seccomp profile is `Unconfined`. If a custom profile blocks
-`io_uring`, the controller logs a warning and continues reconciling without
-the metrics listener.
+`proxy.metrics.enabled` to expose `/metrics` on proxy pods. Each listener uses
+its own `metrics.port` value and requires `io_uring`. The default controller
+seccomp profile is `Unconfined`. If a custom profile blocks `io_uring`, the
+controller logs a warning and continues reconciling without the metrics
+listener.
 
 Add the #link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job]
 to Prometheus via `scrape_config_files`. The job discovers running controller
