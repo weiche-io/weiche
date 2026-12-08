@@ -77,12 +77,12 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [`controller.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
 
   [`controller.seccompProfile`],
-  [`{type: RuntimeDefault}`],
+  [`{type: Unconfined}`],
   [Seccomp profile for controller pods. Serving metrics requires a profile that
     allows `io_uring`.],
 
   [`controller.metrics.enabled`, `controller.metrics.port`],
-  [`false`, `9090`],
+  [`true`, `9090`],
   [Expose Prometheus `/metrics` on the controller pod. If `io_uring` is blocked,
     the controller logs a warning and continues without the metrics listener.],
 
@@ -185,11 +185,12 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 
 = Prometheus and Grafana <metrics>
 
-Enable `controller.metrics.enabled` and `proxy.metrics.enabled` in Helm to
-expose `/metrics` on port `9090` (or a custom port). Both listeners use
-`io_uring`; for controller metrics to start, `controller.seccompProfile` must
-allow `io_uring` (for example `Unconfined`). If `io_uring` is blocked, the
-controller logs a warning and continues reconciling without the listener.
+The chart enables controller metrics on port `9090` by default. Set
+`proxy.metrics.enabled` to expose `/metrics` on proxy pods. Each listener
+uses its own `metrics.port` value and requires `io_uring`. The default
+controller seccomp profile is `Unconfined`. If a custom profile blocks
+`io_uring`, the controller logs a warning and continues reconciling without
+the metrics listener.
 
 Add the #link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job]
 to Prometheus via `scrape_config_files`. The job discovers running controller

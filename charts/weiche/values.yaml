@@ -20,9 +20,9 @@ gatewayNamespaces: []
 
 controller:
   replicas: 1
-  # A profile that permits io_uring is required to serve metrics.
+  # The metrics listener needs a profile that permits io_uring.
   seccompProfile:
-    type: RuntimeDefault
+    type: Unconfined
   resources:
     requests:
       cpu: 50m
@@ -40,7 +40,7 @@ controller:
   log:
     level: info
   metrics:
-    enabled: false
+    enabled: true
     port: 9090
   extraEnv: []
 

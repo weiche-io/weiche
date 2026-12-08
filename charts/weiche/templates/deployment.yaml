@@ -85,5 +85,5 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
-            seccompProfile: {{ .Values.controller.seccompProfile | default (dict "type" "RuntimeDefault") | toJson }}
+            seccompProfile: {{ .Values.controller.seccompProfile | default (dict "type" "Unconfined") | toJson }}
           resources: {{- toYaml .Values.controller.resources | nindent 12 }}
