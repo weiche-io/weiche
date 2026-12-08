@@ -1,7 +1,13 @@
 gatewayNamespaces: [default]
 controller:
   replicas: 1
+  seccompProfile:
+    type: Unconfined
+  metrics:
+    enabled: true
 proxy:
+  metrics:
+    enabled: true
   service:
     type: LoadBalancer
     ipFamilyPolicy: SingleStack
