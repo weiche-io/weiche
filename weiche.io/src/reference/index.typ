@@ -83,9 +83,8 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 
   [`controller.metrics.enabled`, `controller.metrics.port`],
   [`false`, `9090`],
-  [Expose Prometheus `/metrics` on the controller pod. If `io_uring` is
-    blocked, the controller logs a warning and continues without the metrics
-    listener.],
+  [Expose Prometheus `/metrics` on the controller pod. If `io_uring` is blocked,
+    the controller logs a warning and continues without the metrics listener.],
 
   [`controller.nodeSelector`, `tolerations`, `affinity`,
     `topologySpreadConstraints`, `priorityClassName`],
@@ -194,15 +193,15 @@ controller logs a warning and continues reconciling without the listener.
 
 Add the #link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job]
 to Prometheus via `scrape_config_files`. The job discovers running controller
-and proxy pods using the chart's scrape annotation and named `metrics` port,
-so the Prometheus service account needs `list` and `watch` permissions on
-pods in the target namespaces.
+and proxy pods using the chart's scrape annotation and named `metrics` port, so
+the Prometheus service account needs `list` and `watch` permissions on pods in
+the target namespaces.
 
 Import the #link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]
-into Grafana and select your Prometheus data source. Use the *Proxy
-namespace* and *Gateway* variables to filter data-plane traffic and readiness
-panels, and *Controller namespace* to filter leadership, reconciliation, and
-Gateway status panels.
+into Grafana and select your Prometheus data source. Use the *Proxy namespace*
+and *Gateway* variables to filter data-plane traffic and readiness panels, and
+*Controller namespace* to filter leadership, reconciliation, and Gateway status
+panels.
 
 = CLI and environment variables <cli>
 
