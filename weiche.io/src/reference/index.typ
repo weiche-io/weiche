@@ -192,14 +192,17 @@ seccomp profile is `Unconfined`. If a custom profile blocks `io_uring`, the
 controller logs a warning and continues reconciling without the metrics
 listener.
 
-Add the #link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job]
-to Prometheus via `scrape_config_files`. The job discovers running controller
-and proxy pods using the chart's scrape annotation and named `metrics` port, so
-the Prometheus service account needs `list` and `watch` permissions on pods in
-the target namespaces.
+The chart creates a `PodMonitor` when the Prometheus Operator CRD is available.
+Set `monitoring.podMonitor.labels` to match your Prometheus `podMonitorSelector`.
+For standalone Prometheus, use the
+#link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job] via
+`scrape_config_files` and set `monitoring.podMonitor.enabled` to `false`.
+Prometheus needs `list` and `watch` permissions on pods in the target namespaces.
 
-Import the #link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]
-into Grafana and select your Prometheus data source. Use the *Proxy namespace*
+The chart creates a ConfigMap labeled `grafana_dashboard: "1"` from the bundled
+#link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]. A Grafana
+dashboard sidecar watching the release namespace loads it automatically. Set
+`monitoring.dashboard.enabled` to `false` to opt out. Use the *Proxy namespace*
 and *Gateway* variables to filter data-plane traffic and readiness panels, and
 *Controller namespace* to filter leadership, reconciliation, and Gateway status
 panels.

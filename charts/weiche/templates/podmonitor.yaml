@@ -1,0 +1,40 @@
+{{- $metricsEnabled := or .Values.controller.metrics.enabled .Values.proxy.metrics.enabled -}}
+{{- if and .Values.monitoring.podMonitor.enabled $metricsEnabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PodMonitor") -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "weiche.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  {{- with .Values.monitoring.podMonitor.labels }}
+  labels: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    matchNames: {{- uniq (prepend (default (list) .Values.gatewayNamespaces) .Release.Namespace) | toYaml | nindent 6 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  podMetricsEndpoints:
+    - port: metrics
+      relabelings:
+        - action: keep
+          sourceLabels:
+            - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+            - __meta_kubernetes_pod_container_name
+            - __meta_kubernetes_pod_label_app
+            - __meta_kubernetes_pod_label_app_kubernetes_io_managed_by
+          regex: 'true;weiche;weiche;.*|true;proxy;.*;weiche'
+        - targetLabel: job
+          replacement: weiche
+        - sourceLabels: [__meta_kubernetes_pod_container_name]
+          regex: weiche
+          targetLabel: weiche_role
+          replacement: controller
+        - sourceLabels: [__meta_kubernetes_pod_container_name]
+          regex: proxy
+          targetLabel: weiche_role
+        - sourceLabels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
+          targetLabel: release
+        - sourceLabels: [__meta_kubernetes_pod_label_gateway_networking_k8s_io_gateway_name]
+          targetLabel: gateway
+{{- end }}

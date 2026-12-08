@@ -18,6 +18,13 @@ gatewayClass:
 # An empty list selects the release namespace. Pull secrets must exist in each namespace.
 gatewayNamespaces: []
 
+monitoring:
+  dashboard:
+    enabled: true
+  podMonitor:
+    enabled: true
+    labels: {}
+
 controller:
   replicas: 1
   # The metrics listener needs a profile that permits io_uring.
