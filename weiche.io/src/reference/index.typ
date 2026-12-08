@@ -78,13 +78,14 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 
   [`controller.seccompProfile`],
   [`{type: RuntimeDefault}`],
-  [Seccomp profile for controller pods. Serving metrics requires permission to
-    use `io_uring`.],
+  [Seccomp profile for controller pods. Serving metrics requires a profile that
+    allows `io_uring`.],
 
   [`controller.metrics.enabled`, `controller.metrics.port`],
   [`false`, `9090`],
-  [Expose Prometheus `/metrics`. If `io_uring` is unavailable, the controller
-    logs a warning and continues without the listener.],
+  [Expose Prometheus `/metrics` on the controller pod. If `io_uring` is
+    blocked, the controller logs a warning and continues without the metrics
+    listener.],
 
   [`controller.nodeSelector`, `tolerations`, `affinity`,
     `topologySpreadConstraints`, `priorityClassName`],
@@ -177,32 +178,31 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [`null`],
   [Optional external UDP port (`1`–`65535`) advertised in `Alt-Svc` when
     different from the listener port.],
+
+  [`proxy.metrics.enabled`, `proxy.metrics.port`],
+  [`false`, `9090`],
+  [Expose Prometheus `/metrics` on each proxy pod.],
 )
 
-= Prometheus and Grafana
+= Prometheus and Grafana <metrics>
 
-Enable `controller.metrics.enabled` or `proxy.metrics.enabled` in Helm. The
-metrics listener requires `io_uring`; the controller continues reconciling and
-logs a warning if the runtime blocks it.
+Enable `controller.metrics.enabled` and `proxy.metrics.enabled` in Helm to
+expose `/metrics` on port `9090` (or a custom port). Both listeners use
+`io_uring`; for controller metrics to start, `controller.seccompProfile` must
+allow `io_uring` (for example `Unconfined`). If `io_uring` is blocked, the
+controller logs a warning and continues reconciling without the listener.
 
-Add the #link(
-  "https://github.com/weiche-io/weiche/blob/master/charts/weiche/prometheus/weiche.yaml",
-)[Weiche scrape job from the chart] to Prometheus using `scrape_config_files`.
-The Prometheus service account needs permission to list and watch pods in the
-discovered namespaces. The job uses the chart's scrape annotation and named
-metrics port.
+Add the #link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job]
+to Prometheus via `scrape_config_files`. The job discovers running controller
+and proxy pods using the chart's scrape annotation and named `metrics` port,
+so the Prometheus service account needs `list` and `watch` permissions on
+pods in the target namespaces.
 
-Import the #link(
-  "https://github.com/weiche-io/weiche/blob/master/charts/weiche/grafana/weiche.json",
-)[Weiche dashboard] in Grafana, then select the Prometheus data source. The
-proxy namespace and Gateway filters scope traffic and readiness panels. The
-controller namespace filter scopes leadership, reconciliation, and Gateway
-counts.
-
-Request latency measures completed downstream responses from request handling
-through response encoding. The request outcome counter includes cancelled
-streams, and the in-flight gauge covers each request through completion or
-cancellation.
+Import the #link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]
+into Grafana and select your Prometheus data source. Use the *Proxy
+namespace* and *Gateway* variables to filter data-plane traffic and readiness
+panels, and *Controller namespace* to filter leadership, reconciliation, and
+Gateway status panels.
 
 = CLI and environment variables <cli>
 
