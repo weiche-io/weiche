@@ -10,6 +10,7 @@ imagePullSecrets: []
 
 gatewayClass:
   create: true
+  # The class managed by this release, even when create is false.
   # Empty defaults to the release fullname (for example "weiche").
   name: ""
   controllerName: weiche.io/gateway-controller
@@ -22,6 +23,7 @@ monitoring:
   dashboard:
     enabled: true
   podMonitor:
+    # Disable when the same Prometheus already loads prometheus/weiche.yaml.
     enabled: true
     labels: {}
 

@@ -194,16 +194,21 @@ where
 
 impl GatewayStores {
     /// check whether the gateway has a live class managed by this installation.
-    pub fn manages(&self, gateway: &Gateway, controller_name: &str) -> bool {
+    pub fn manages(
+        &self,
+        gateway: &Gateway,
+        class_name: &str,
+        controller_name: &str,
+    ) -> bool {
         gateway.metadata.deletion_timestamp.is_none()
-            && self
-                .gateway_classes
-                .get(&ObjectRef::new(&gateway.spec.gateway_class_name))
-                .is_some_and(|class| {
+            && gateway.spec.gateway_class_name == class_name
+            && self.gateway_classes.get(&ObjectRef::new(class_name)).is_some_and(
+                |class| {
                     class.spec.controller_name == controller_name
                         && class.spec.parameters_ref.is_none()
                         && class.metadata.deletion_timestamp.is_none()
-                })
+                },
+            )
     }
 
     /// authorize a core resource reference using grants in the target namespace.

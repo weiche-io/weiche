@@ -109,6 +109,8 @@ pub async fn run(
     let ns = client.default_namespace();
     let pod = env::var("POD_UID").context("missing pod UID")?;
     let uid = env::var("WEICHE_GATEWAY_UID").context("missing gateway UID")?;
+    let class_name =
+        env::var("WEICHE_GATEWAY_CLASS").context("missing gateway class name")?;
     let controller_name = env::var("WEICHE_GATEWAY_CONTROLLER")
         .context("missing gateway controller name")?;
     let bind = env::var("WEICHE_BIND_ADDRESS")?
@@ -155,7 +157,7 @@ pub async fn run(
             if let Some(gateway) = stores.gateways.get(&gateway_ref)
                 // the pod belongs to one Gateway instance, even across same-name recreation.
                 && gateway.uid().as_deref() == Some(&uid)
-                && stores.manages(&gateway, &controller_name)
+                && stores.manages(&gateway, &class_name, &controller_name)
                 && requested_addresses(&gateway, &service).is_ok()
             {
                 let mut plan = Plan::new(gateway, true);

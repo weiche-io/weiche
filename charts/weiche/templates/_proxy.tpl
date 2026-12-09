@@ -11,7 +11,7 @@
 {{- end -}}
 {{- $extra := dict -}}
 {{- range $p.extraEnv -}}
-{{- if has .name (list "POD_UID" "WEICHE_GATEWAY" "WEICHE_GATEWAY_UID" "WEICHE_GATEWAY_CONTROLLER" "WEICHE_GATEWAY_SERVICE" "WEICHE_BIND_ADDRESS" "WEICHE_PROVISIONER_BINDING" "WEICHE_HTTP3" "WEICHE_HTTP3_PORT" "WEICHE_METRICS_ADDR") -}}
+{{- if has .name (list "POD_UID" "WEICHE_GATEWAY" "WEICHE_GATEWAY_UID" "WEICHE_GATEWAY_CLASS" "WEICHE_GATEWAY_CONTROLLER" "WEICHE_GATEWAY_SERVICE" "WEICHE_BIND_ADDRESS" "WEICHE_PROVISIONER_BINDING" "WEICHE_HTTP3" "WEICHE_HTTP3_PORT" "WEICHE_METRICS_ADDR") -}}
 {{- fail (printf "proxy.extraEnv cannot override %s" .name) -}}
 {{- end -}}
 {{- $_ := set $extra .name true -}}
@@ -68,10 +68,12 @@ spec:
           valueFrom: {fieldRef: {fieldPath: spec.serviceAccountName}}
         - name: WEICHE_GATEWAY_UID
           valueFrom: {fieldRef: {fieldPath: "metadata.labels['weiche.io/gateway-uid']"}}
+        - name: WEICHE_GATEWAY_CLASS
+          value: {{ include "weiche.gatewayClassName" . | quote }}
         - name: WEICHE_GATEWAY_CONTROLLER
           value: {{ .Values.gatewayClass.controllerName | quote }}
         - name: WEICHE_GATEWAY_SERVICE
-          value: {{ $p.service | toJson | quote }}
+          value: {{ pick $p.service "type" "ipFamilies" "ipFamilyPolicy" | toJson | quote }}
         - name: WEICHE_BIND_ADDRESS
           value: {{ $p.bindAddress | quote }}
         - name: WEICHE_PROVISIONER_BINDING

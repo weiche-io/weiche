@@ -114,6 +114,8 @@ defaults! {
     Installation {
         /// release instance name used to isolate multi-release workloads.
         release: String = "weiche".into(),
+        /// the only gateway class managed by this installation.
+        gateway_class_name: String = "weiche".into(),
         /// gateway class controller name matched by this controller.
         controller_name: String = CONTROLLER_NAME.into(),
         /// coordination Lease name used for leader election.
@@ -156,6 +158,7 @@ impl Settings {
         // a broken platform setting would affect every gateway managed by this controller.
         ensure!(
             !installation.release.is_empty()
+                && !installation.gateway_class_name.is_empty()
                 && !installation.controller_name.is_empty()
                 && !installation.lease_name.is_empty()
                 && !installation.provisioner_binding.is_empty()
