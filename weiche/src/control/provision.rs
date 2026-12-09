@@ -133,7 +133,7 @@ pub async fn reconcile(
         .config_maps
         .get(&ObjectRef::new(&name).within(&ns))
         .filter(|report| controlled_by(report.as_ref(), &uid));
-    let requested_ips = requested_addresses(g, &options.service)
+    let requested_ips = requested_addresses(g, &options.service.addresses)
         .inspect_err(|error| {
             plan.issue_reason = Some("AddressNotUsable");
             plan.issue = Some(error.to_string());
@@ -158,7 +158,7 @@ pub async fn reconcile(
         target.role_binding(),
     );
     plan.proxy_account = true;
-    apply!(target.deployment(settings));
+    apply!(target.deployment(settings)?);
     let Some(ips) = requested_ips else { return Ok(()) };
     let ports = plan.ports(options.http3);
     if !ports.is_empty() {
@@ -181,7 +181,7 @@ pub async fn reconcile(
         }
     }
     let Some(service) = existing_service else { return Ok(()) };
-    plan.addresses = if options.service.r#type == ServiceType::LoadBalancer {
+    plan.addresses = if options.service.addresses.typ == ServiceType::LoadBalancer {
         service
             .status
             .as_ref()

@@ -1,7 +1,7 @@
 {{- define "weiche.proxyTemplate" -}}
 {{- $p := .Values.proxy -}}
 {{- $port := $p.http3.advertisedPort -}}
-{{- if and (ne $port nil) (or (lt (int $port) 1) (gt (int $port) 65535)) -}}
+{{- if and (ne $port nil) (or (not (regexMatch "^[0-9]+$" (toString $port))) (lt (int $port) 1) (gt (int $port) 65535)) -}}
 {{- fail "proxy.http3.advertisedPort must be between 1 and 65535" -}}
 {{- end -}}
 {{- $metrics := $p.metrics | default dict -}}
@@ -9,12 +9,13 @@
 {{- if $metrics.enabled -}}
 {{- $annotations = merge (dict) $annotations (dict "prometheus.io/scrape" "true" "prometheus.io/port" (printf "%d" (int $metrics.port)) "prometheus.io/path" "/metrics") -}}
 {{- end -}}
-{{- $extra := dict -}}
+{{- $env := $p.extraEnv | default (list) -}}
+{{- $hasRustLog := false -}}
 {{- range $p.extraEnv -}}
-{{- if has .name (list "POD_UID" "WEICHE_GATEWAY" "WEICHE_GATEWAY_UID" "WEICHE_GATEWAY_CLASS" "WEICHE_GATEWAY_CONTROLLER" "WEICHE_GATEWAY_SERVICE" "WEICHE_BIND_ADDRESS" "WEICHE_PROVISIONER_BINDING" "WEICHE_HTTP3" "WEICHE_HTTP3_PORT" "WEICHE_METRICS_ADDR") -}}
-{{- fail (printf "proxy.extraEnv cannot override %s" .name) -}}
+{{- if eq .name "RUST_LOG" -}}{{- $hasRustLog = true -}}{{- end -}}
 {{- end -}}
-{{- $_ := set $extra .name true -}}
+{{- if and $p.log.level (not $hasRustLog) -}}
+{{- $env = prepend $env (dict "name" "RUST_LOG" "value" $p.log.level) -}}
 {{- end -}}
 metadata:
   labels: {{ $p.podLabels | toJson }}
@@ -52,55 +53,31 @@ spec:
   volumes:
     - name: run
       emptyDir: {medium: Memory}
+    - name: settings
+      downwardAPI:
+        items:
+          - path: proxy.json
+            fieldRef: {fieldPath: "metadata.annotations['weiche.io/proxy-config']"}
+          - path: pod-uid
+            fieldRef: {fieldPath: metadata.uid}
   containers:
     - name: proxy
       image: {{ include "weiche.image" . | quote }}
       imagePullPolicy: {{ .Values.image.pullPolicy }}
-      args: ["proxy", "$(WEICHE_GATEWAY)"]
+      args: [proxy]
       {{- if $metrics.enabled }}
       ports:
         - name: metrics
           containerPort: {{ int $metrics.port }}
           protocol: TCP
       {{- end }}
-      env:
-        - name: WEICHE_GATEWAY
-          valueFrom: {fieldRef: {fieldPath: spec.serviceAccountName}}
-        - name: WEICHE_GATEWAY_UID
-          valueFrom: {fieldRef: {fieldPath: "metadata.labels['weiche.io/gateway-uid']"}}
-        - name: WEICHE_GATEWAY_CLASS
-          value: {{ include "weiche.gatewayClassName" . | quote }}
-        - name: WEICHE_GATEWAY_CONTROLLER
-          value: {{ .Values.gatewayClass.controllerName | quote }}
-        - name: WEICHE_GATEWAY_SERVICE
-          value: {{ pick $p.service "type" "ipFamilies" "ipFamilyPolicy" | toJson | quote }}
-        - name: WEICHE_BIND_ADDRESS
-          value: {{ $p.bindAddress | quote }}
-        - name: WEICHE_PROVISIONER_BINDING
-          value: {{ include "weiche.provisionerRole" . | quote }}
-        - name: POD_UID
-          valueFrom: {fieldRef: {fieldPath: metadata.uid}}
-        {{- if $metrics.enabled }}
-        - name: WEICHE_METRICS_ADDR
-          value: {{ printf "[::]:%d" (int $metrics.port) | quote }}
-        {{- end }}
-        {{- if $p.http3.enabled }}
-        - name: WEICHE_HTTP3
-          value: "true"
-        {{- with $port }}
-        - name: WEICHE_HTTP3_PORT
-          value: {{ . | quote }}
-        {{- end }}
-        {{- end }}
-        {{- if and $p.log.level (not (hasKey $extra "RUST_LOG")) }}
-        - name: RUST_LOG
-          value: {{ $p.log.level | quote }}
-        {{- end }}
-        {{- with $p.extraEnv }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+      {{- with $env }}
+      env: {{- toYaml . | nindent 8 }}
+      {{- end }}
       resources: {{ $p.resources | toJson }}
-      volumeMounts: [{name: run, mountPath: /run/weiche}]
+      volumeMounts:
+        - {name: run, mountPath: /run/weiche}
+        - {name: settings, mountPath: /etc/weiche, readOnly: true}
       readinessProbe:
         exec: {command: ["/usr/local/bin/weiche", "ready"]}
         periodSeconds: 1

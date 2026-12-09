@@ -1,7 +1,10 @@
 //! build the Kubernetes resources owned by a gateway.
 use super::{
     super::ir::Transport,
-    config::{IpFamily, IpFamilyPolicy, ServiceSettings, ServiceType, Settings},
+    config::{
+        IpFamily, IpFamilyPolicy, ProxySettings, ServiceAddresses, ServiceSettings,
+        ServiceType, Settings,
+    },
     service::{GATEWAY_NAME, OWNER},
 };
 use anyhow::{Context, ensure};
@@ -129,7 +132,7 @@ impl Target<'_> {
     }
 
     /// bind the platform pod template to this gateway's identity.
-    pub fn deployment(&self, settings: &Settings) -> Deployment {
+    pub fn deployment(&self, settings: &Settings) -> anyhow::Result<Deployment> {
         let mut template = settings.pod_template.clone();
         let meta = template.metadata.get_or_insert_default();
         let gateway = self.template(
@@ -138,7 +141,24 @@ impl Target<'_> {
         );
         meta.labels = gateway.labels;
         meta.labels.get_or_insert_default().extend(self.selector());
-        meta.annotations = gateway.annotations;
+        let options = &settings.installation;
+        let proxy = ProxySettings {
+            gateway_name: self.owner.name.clone(),
+            gateway_uid: self.owner.uid.clone(),
+            gateway_class_name: options.gateway_class_name.clone(),
+            controller_name: options.controller_name.clone(),
+            provisioner_binding: options.provisioner_binding.clone(),
+            bind_address: settings.bind_address,
+            service: options.service.addresses.clone(),
+            http3: options.http3,
+            http3_port: settings.http3_port.filter(|_| options.http3),
+            metrics_port: settings.metrics_port,
+        };
+        // write the startup settings after merging gateway infrastructure annotations.
+        let mut annotations = gateway.annotations.unwrap_or_default();
+        annotations
+            .insert("weiche.io/proxy-config".into(), serde_json::to_string(&proxy)?);
+        meta.annotations = Some(annotations);
         template.spec.get_or_insert_default().service_account_name =
             Some(self.owner.name.clone());
         let mut deployment: Deployment = self.owned();
@@ -151,7 +171,7 @@ impl Target<'_> {
             template,
             ..Default::default()
         };
-        deployment
+        Ok(deployment)
     }
 
     /// expose listener ports through a Service named after the gateway.
@@ -174,10 +194,13 @@ impl Target<'_> {
                 }
             })
             .collect();
+        let addresses = &settings.addresses;
         let mut spec = ServiceSpec {
-            type_: Some(settings.r#type.as_str().into()),
-            ip_family_policy: Some(settings.ip_family_policy.as_str().into()),
-            ip_families: nonempty(settings.ip_families.iter().map(|f| f.as_str().into())),
+            type_: Some(addresses.typ.as_str().into()),
+            ip_family_policy: Some(addresses.ip_family_policy.as_str().into()),
+            ip_families: nonempty(
+                addresses.ip_families.iter().map(|f| f.as_str().into()),
+            ),
             external_traffic_policy: settings
                 .external_traffic_policy
                 .map(|p| p.as_str().into()),
@@ -186,7 +209,7 @@ impl Target<'_> {
             ..Default::default()
         };
         if let Some(first) = requested_ips.first() {
-            if settings.r#type == ServiceType::LoadBalancer {
+            if addresses.typ == ServiceType::LoadBalancer {
                 spec.load_balancer_ip = Some(first.to_string());
             } else {
                 spec.cluster_ip = Some(first.to_string());
@@ -210,7 +233,7 @@ fn ip_family(ip: IpAddr) -> IpFamily {
 /// validate and parse optional static IP addresses requested in `Gateway.spec.addresses`.
 pub fn requested_addresses(
     gateway: &Gateway,
-    service: &ServiceSettings,
+    service: &ServiceAddresses,
 ) -> anyhow::Result<Vec<IpAddr>> {
     let mut ips = Vec::new();
     for addr in gateway.spec.addresses.iter().flatten() {
@@ -230,7 +253,7 @@ pub fn requested_addresses(
         ips.push(ip);
     }
     let configured = &service.ip_families;
-    if service.r#type == ServiceType::LoadBalancer {
+    if service.typ == ServiceType::LoadBalancer {
         // loadBalancerIP carries one address, so report any extra request on the Gateway.
         ensure!(
             ips.len() <= 1,

@@ -12,7 +12,7 @@ mod tls;
 
 use super::log;
 pub use compile::{CONTROLLER_NAME, Compiled, compile};
-pub use config::ServiceSettings;
+pub use config::ProxySettings;
 pub use manifest::requested_addresses;
 pub use reconcile::run;
 pub use resolve::ResolveError;
