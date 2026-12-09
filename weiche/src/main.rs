@@ -43,6 +43,6 @@ fn main() -> anyhow::Result<()> {
             io.block_on(proxy::run(resource.clone(), runtime, placement))
         }
         [role] if role == "ready" => proxy::ready(),
-        _ => bail!("usage: weiche controller | proxy <gateway-resource-name> | ready"),
+        _ => bail!("usage: weiche controller | proxy <gateway-name> | ready"),
     }
 }

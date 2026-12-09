@@ -1,18 +1,14 @@
 //! build the Kubernetes resources owned by a gateway.
 use super::{
-    super::ir::{
-        Transport,
-        wire::{CHUNK_KEY, MANIFEST_KEY, SNAPSHOT_KEY},
-    },
+    super::ir::Transport,
     config::{IpFamily, IpFamilyPolicy, ServiceSettings, ServiceType, Settings},
     service::{GATEWAY_NAME, OWNER},
 };
 use anyhow::{Context, ensure};
 use k8s_openapi::{
-    ByteString,
     api::{
         apps::v1::{Deployment, DeploymentSpec},
-        core::v1::{Secret, Service, ServicePort, ServiceSpec},
+        core::v1::{Service, ServicePort, ServiceSpec},
         rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject},
     },
     apimachinery::pkg::{
@@ -83,35 +79,8 @@ impl Target<'_> {
         resource
     }
 
-    /// publish an inline gateway snapshot under the proxy's watched key.
-    pub fn snapshot(&self, payload: Vec<u8>) -> Secret {
-        Secret {
-            type_: Some("weiche.io/snapshot".into()),
-            data: Some(BTreeMap::from([(SNAPSHOT_KEY.into(), ByteString(payload))])),
-            ..self.owned()
-        }
-    }
-
-    /// publish a chunked snapshot index under the proxy's watched Secret.
-    pub fn snapshot_manifest(&self, manifest: Vec<u8>) -> Secret {
-        Secret {
-            type_: Some("weiche.io/snapshot".into()),
-            data: Some(BTreeMap::from([(MANIFEST_KEY.into(), ByteString(manifest))])),
-            ..self.owned()
-        }
-    }
-
-    /// publish one content-addressed snapshot chunk owned by this gateway.
-    pub fn snapshot_chunk(&self, name: &str, chunk: Vec<u8>) -> Secret {
-        let mut secret: Secret = self.owned();
-        secret.metadata.name = Some(name.into());
-        secret.type_ = Some("weiche.io/snapshot-chunk".into());
-        secret.data = Some(BTreeMap::from([(CHUNK_KEY.into(), ByteString(chunk))]));
-        secret
-    }
-
-    /// restrict proxy access to its snapshot, active chunks, report and provisioner binding.
-    pub fn role(&self, binding: &str, chunks: &[String]) -> Role {
+    /// allow the proxy to report readiness and check namespace authorization.
+    pub fn role(&self, binding: &str) -> Role {
         let rule = |group: &str, resource: &str, names: Vec<String>, verbs: &[&str]| {
             PolicyRule {
                 api_groups: Some(vec![group.into()]),
@@ -121,8 +90,7 @@ impl Target<'_> {
                 ..Default::default()
             }
         };
-        let mut rules = vec![
-            rule("", "secrets", vec![self.owner.name.clone()], &["get", "list", "watch"]),
+        let rules = vec![
             rule("", "configmaps", vec![self.owner.name.clone()], &["patch"]),
             rule(
                 "rbac.authorization.k8s.io",
@@ -131,9 +99,6 @@ impl Target<'_> {
                 &["get"],
             ),
         ];
-        if !chunks.is_empty() {
-            rules.push(rule("", "secrets", chunks.to_vec(), &["get"]));
-        }
         Role {
             metadata: self.metadata(Tags::new()),
             rules: Some(rules),
@@ -163,7 +128,7 @@ impl Target<'_> {
         BTreeMap::from([(OWNER.into(), self.owner.uid.clone())])
     }
 
-    /// bind the platform pod template to this gateway's identity and snapshot.
+    /// bind the platform pod template to this gateway's identity.
     pub fn deployment(&self, settings: &Settings) -> Deployment {
         let mut template = settings.pod_template.clone();
         let meta = template.metadata.get_or_insert_default();

@@ -1,6 +1,6 @@
 //! reconcile Gateway-owned resources in platform-approved namespaces.
 use super::{
-    super::ir::{GatewaySnapshot, wire},
+    super::ir::{GatewaySnapshot, digest},
     GatewayStores,
     config::{ServiceType, Settings},
     manifest::{Target, requested_addresses},
@@ -9,8 +9,8 @@ use super::{
 use anyhow::{Context, ensure};
 use k8s_openapi::api::{
     apps::v1::Deployment,
-    core::v1::{ConfigMap, Secret, Service, ServiceAccount},
-    rbac::v1::{Role, RoleBinding},
+    core::v1::{ConfigMap, Service, ServiceAccount},
+    rbac::v1::{ClusterRoleBinding, Role, RoleBinding, Subject},
 };
 use kube::{
     Api, Client, Resource, ResourceExt,
@@ -59,7 +59,7 @@ impl Applied {
         fields["apiVersion"] = json!(kind.api_version);
         fields["kind"] = json!(kind.kind);
         let key = (target.namespace.to_owned(), name.clone(), kind.kind.clone());
-        let digest = wire::version(&serde_json::to_vec(&fields)?);
+        let digest = digest::version(&serde_json::to_vec(&fields)?);
         if self.0.get(&key).is_some_and(|(old, _)| old == &digest) {
             return Ok(());
         }
@@ -109,7 +109,7 @@ impl Applied {
     }
 }
 
-/// publish the snapshot, maintain its per-Gateway RBAC, then observe ready replicas' acknowledgements.
+/// maintain the Gateway workload and observe ready replicas' listener acknowledgements.
 pub async fn reconcile(
     client: &Client,
     stores: &GatewayStores,
@@ -139,23 +139,6 @@ pub async fn reconcile(
             plan.issue = Some(error.to_string());
         })
         .ok();
-    let payload = if plan.accepted() && plan.issue.is_none() && !snapshot.is_empty() {
-        snapshot
-            .encode()
-            .inspect_err(|err| plan.issue = Some(err.to_string()))
-            .ok()
-    } else {
-        None
-    };
-    let active = payload.is_some();
-    let (payload, listener_revision) = match payload {
-        Some(payload) => (payload, snapshot.listener_version()?),
-        // withdraw routes and private keys when a provisioned gateway cannot serve.
-        None => {
-            let empty = GatewaySnapshot::default();
-            (empty.encode()?, empty.listener_version()?)
-        }
-    };
     let mut owner = g.controller_owner_ref(&()).context("missing gateway owner")?;
     owner.block_owner_deletion = None;
     let target = Target {
@@ -168,47 +151,14 @@ pub async fn reconcile(
     macro_rules! apply {
         ($($resource:expr),+ $(,)?) => { $(applied.ensure(client, &target, $resource).await?;)+ };
     }
-    let existing_chunks: BTreeSet<String> = stores
-        .secrets
-        .state()
-        .into_iter()
-        .filter(|s| {
-            s.namespace().as_deref() == Some(ns.as_str())
-                && s.type_.as_deref() == Some("weiche.io/snapshot-chunk")
-                && controlled_by(s.as_ref(), &uid)
-        })
-        .map(|s| s.name_any())
-        .collect();
-    // use dotted chunk names to avoid colliding with Gateway names valid for a Service.
-    let chunked = wire::split_chunks(&format!("weiche-snapshot.{uid}"), &payload);
-    let mut active_chunks = BTreeSet::new();
-    let snapshot_secret = match chunked {
-        Some((manifest, chunks)) => {
-            for (chunk_name, data) in chunks {
-                active_chunks.insert(chunk_name.clone());
-                applied
-                    .ensure(client, &target, target.snapshot_chunk(&chunk_name, data))
-                    .await?;
-            }
-            target.snapshot_manifest(manifest.encode()?)
-        }
-        None => target.snapshot(payload),
-    };
-    // keep existing chunks readable until the main Secret flips to the new manifest or inline payload.
-    let role_chunks: Vec<String> =
-        existing_chunks.union(&active_chunks).cloned().collect();
     apply!(
         target.owned::<ConfigMap>(),
         target.owned::<ServiceAccount>(),
-        target.role(&options.provisioner_binding, &role_chunks),
+        target.role(&options.provisioner_binding),
         target.role_binding(),
-        snapshot_secret,
-        target.deployment(settings),
     );
-    for stale in existing_chunks.difference(&active_chunks) {
-        applied.forget(&ns, stale);
-        remove(client, ApiResource::erase::<Secret>(&()), &ns, stale, &uid).await?;
-    }
+    plan.proxy_account = true;
+    apply!(target.deployment(settings));
     let Some(ips) = requested_ips else { return Ok(()) };
     let ports = plan.ports(options.http3);
     if !ports.is_empty() {
@@ -255,6 +205,7 @@ pub async fn reconcile(
             .collect()
     };
     let Some(report) = existing_report else { return Ok(()) };
+    let listener_revision = snapshot.listener_version()?;
     let acknowledgements = report.data.as_ref();
     let service_uid = service.uid().context("missing service uid")?;
     let mut members = BTreeSet::new();
@@ -301,7 +252,43 @@ pub async fn reconcile(
             )
             .await?;
     }
-    plan.programmed = active && !plan.addresses.is_empty() && acknowledged;
+    plan.programmed = plan.accepted()
+        && !snapshot.is_empty()
+        && !plan.addresses.is_empty()
+        && acknowledged;
+    Ok(())
+}
+
+/// authorize only the Gateway service accounts provisioned by this installation.
+pub async fn proxy_readers(
+    client: &Client,
+    name: &str,
+    plans: &[Plan],
+) -> anyhow::Result<()> {
+    let mut subjects: Vec<_> = plans
+        .iter()
+        .filter(|plan| plan.proxy_account)
+        .map(|plan| Subject {
+            kind: "ServiceAccount".into(),
+            name: plan.gateway.name_any(),
+            namespace: plan.gateway.namespace(),
+            ..Default::default()
+        })
+        .collect();
+    subjects.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+    let api = Api::<ClusterRoleBinding>::all(client.clone());
+    let binding = api.get(name).await?;
+    if binding.subjects.as_deref().unwrap_or_default() != subjects {
+        api.patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "metadata": {"resourceVersion": binding.resource_version()},
+                "subjects": subjects,
+            })),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -381,29 +368,11 @@ pub async fn retired(
         for kind in [
             ApiResource::erase::<Deployment>(&()),
             ApiResource::erase::<Service>(&()),
-            ApiResource::erase::<Secret>(&()),
             ApiResource::erase::<RoleBinding>(&()),
             ApiResource::erase::<Role>(&()),
             ApiResource::erase::<ServiceAccount>(&()),
         ] {
             remove(client, kind, &ns, &name, &owner.uid).await?;
-        }
-        for secret in stores.secrets.state() {
-            if secret.namespace().as_deref() == Some(ns.as_str())
-                && secret.type_.as_deref() == Some("weiche.io/snapshot-chunk")
-                && controlled_by(secret.as_ref(), &owner.uid)
-            {
-                let chunk = secret.name_any();
-                applied.forget(&ns, &chunk);
-                remove(
-                    client,
-                    ApiResource::erase::<Secret>(&()),
-                    &ns,
-                    &chunk,
-                    &owner.uid,
-                )
-                .await?;
-            }
         }
         // keep the report until deletion succeeds so reconciliation can retry failures.
         remove(client, ApiResource::erase::<ConfigMap>(&()), &ns, &name, &owner.uid)

@@ -1,11 +1,11 @@
 //! configuration-independent gateway model.
 mod backend;
 mod cors;
+pub mod digest;
 mod route;
 mod snapshot;
 mod tls;
 mod transport;
-pub mod wire;
 
 pub use backend::{
     ClusterSpec, GrpcMethod, Http, PathMatch, Protocol, RefError, ValueMatch,

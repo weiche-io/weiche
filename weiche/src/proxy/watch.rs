@@ -1,11 +1,9 @@
-//! consume this gateway's snapshot and acknowledge it after all local workers bind.
+//! compile this gateway's configuration and acknowledge it after all local workers bind.
 use super::super::log;
 use super::{
     super::{
-        ir::{
-            GatewaySnapshot, Transport,
-            wire::{self, CHUNK_KEY, MANIFEST_KEY, SNAPSHOT_KEY, SnapshotManifest},
-        },
+        control::{GatewayWatch, Plan, ServiceSettings, requested_addresses},
+        ir::{GatewaySnapshot, Transport},
         metrics::ProxyMetrics,
     },
     config,
@@ -13,35 +11,22 @@ use super::{
     stopped,
 };
 use anyhow::{Context, ensure};
-use futures::StreamExt;
-use k8s_openapi::api::{
-    core::v1::{ConfigMap, Secret},
-    rbac::v1::RoleBinding,
-};
+use k8s_openapi::api::{core::v1::ConfigMap, rbac::v1::RoleBinding};
 use kube::{
     Api, Client, ResourceExt,
     api::{Patch, PatchParams},
-    runtime::{
-        WatchStreamExt,
-        reflector::{self, ObjectRef},
-        watcher,
-        watcher::Event,
-    },
+    runtime::reflector::ObjectRef,
 };
 use serde_json::json;
 use std::{
-    collections::{BTreeSet, HashMap},
-    fs, io,
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
+    collections::BTreeSet, env, fs, io, net::SocketAddr, sync::Arc, time::Duration,
 };
 use tokio::sync::watch;
 
-/// readiness marker containing the last applied snapshot digest.
+/// readiness marker containing the last applied local revision.
 const READY: &str = "/run/weiche/ready";
 
-/// kubelet exec probe, including the applied configuration digest for diagnostics.
+/// kubelet exec probe, including the applied local revision for diagnostics.
 pub fn ready() -> anyhow::Result<()> {
     println!("{}", fs::read_to_string(READY).context("listeners pending")?);
     Ok(())
@@ -57,8 +42,6 @@ fn pending() -> io::Result<()> {
 
 /// snapshot identity and exact set of sockets that every worker must bind.
 struct Desired {
-    /// full snapshot digest written to the local readiness marker for diagnostics.
-    version: String,
     /// gateway-owned listener digest acknowledged back to the controller.
     listeners: String,
     /// local publication sequence reported by workers.
@@ -67,52 +50,13 @@ struct Desired {
     sockets: BTreeSet<(Transport, SocketAddr)>,
 }
 
-/// load an inline or chunked snapshot and return its payload and digest.
-async fn load_payload(
-    secret: &Secret,
-    secrets: &Api<Secret>,
-    cache: &mut HashMap<String, Vec<u8>>,
-) -> anyhow::Result<(Vec<u8>, String)> {
-    let data = secret.data.as_ref().context("missing snapshot data")?;
-    if let Some(bytes) = data.get(SNAPSHOT_KEY) {
-        cache.clear();
-        return Ok((bytes.0.clone(), wire::version(&bytes.0)));
-    }
-    let manifest_bytes = &data.get(MANIFEST_KEY).context("missing snapshot payload")?.0;
-    let manifest = SnapshotManifest::decode(manifest_bytes)?;
-    let mut payload = Vec::new();
-    for chunk_name in &manifest.chunks {
-        if !cache.contains_key(chunk_name) {
-            let chunk_secret = secrets
-                .get(chunk_name)
-                .await
-                .with_context(|| format!("fetch snapshot chunk {chunk_name}"))?;
-            let chunk_bytes = chunk_secret
-                .data
-                .and_then(|mut d| d.remove(CHUNK_KEY))
-                .with_context(|| format!("missing chunk payload in {chunk_name}"))?
-                .0;
-            cache.insert(chunk_name.clone(), chunk_bytes);
-        }
-        payload.extend_from_slice(&cache[chunk_name]);
-    }
-    let version = wire::version(&payload);
-    // verify the reassembled bytes match the manifest digest before decoding.
-    ensure!(version == manifest.version, "reassembled snapshot digest mismatch");
-    let active: BTreeSet<&str> = manifest.chunks.iter().map(String::as_str).collect();
-    cache.retain(|k, _| active.contains(k.as_str()));
-    Ok((payload, version))
-}
-
 impl Desired {
-    /// decode the snapshot and publish its listener configuration to the workers.
+    /// publish the locally compiled configuration to the workers.
     fn apply(
-        bytes: &[u8],
-        version: String,
+        snapshot: GatewaySnapshot,
         tx: &mut config::Writer,
         http3: bool,
     ) -> anyhow::Result<Self> {
-        let snapshot = GatewaySnapshot::decode(bytes)?;
         let listeners = snapshot.listener_version()?;
         let mut sockets: BTreeSet<_> = snapshot.streams.keys().copied().collect();
         sockets.extend(snapshot.tls.keys().map(|&addr| (Transport::Tcp, addr)));
@@ -122,12 +66,7 @@ impl Desired {
                 sockets.insert((Transport::Udp, addr));
             }
         }
-        Ok(Self {
-            version,
-            listeners,
-            revision: tx.publish(snapshot),
-            sockets,
-        })
+        Ok(Self { listeners, revision: tx.publish(snapshot), sockets })
     }
 
     /// check every expected socket against its worker acknowledgements.
@@ -156,7 +95,7 @@ async fn authorized(
     }
 }
 
-/// watch only the named Secret; transient API errors leave the last valid snapshot serving.
+/// watch this gateway's inputs and compile them independently on each proxy pod.
 pub async fn run(
     name: String,
     http3: bool,
@@ -168,8 +107,17 @@ pub async fn run(
     pending()?;
     let client = Client::try_default().await?;
     let ns = client.default_namespace();
-    let pod = std::env::var("POD_UID").context("missing pod UID")?;
-    let binding_name = std::env::var("WEICHE_PROVISIONER_BINDING")
+    let pod = env::var("POD_UID").context("missing pod UID")?;
+    let uid = env::var("WEICHE_GATEWAY_UID").context("missing gateway UID")?;
+    let controller_name = env::var("WEICHE_GATEWAY_CONTROLLER")
+        .context("missing gateway controller name")?;
+    let bind = env::var("WEICHE_BIND_ADDRESS")?
+        .parse()
+        .context("invalid gateway bind address")?;
+    let service: ServiceSettings =
+        serde_json::from_str(&env::var("WEICHE_GATEWAY_SERVICE")?)
+            .context("invalid gateway service settings")?;
+    let binding_name = env::var("WEICHE_PROVISIONER_BINDING")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_PROVISIONER_BINDING.to_owned());
@@ -180,15 +128,11 @@ pub async fn run(
         "gateway namespace authorization withdrawn"
     );
     let reports = Api::<ConfigMap>::namespaced(client.clone(), ns);
-    let secrets = Api::<Secret>::namespaced(client.clone(), ns);
-    let (store, writer) = reflector::store();
-    let filter = watcher::Config::default().fields(&format!("metadata.name={name}"));
-    let stream =
-        reflector::reflector(writer, watcher(secrets.clone(), filter)).default_backoff();
-    tokio::pin!(stream);
-    let secret_ref = ObjectRef::new(&name).within(ns);
-    let mut chunk_cache: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut pending_reload = false;
+    let resources = GatewayWatch::new(client.clone(), Some((ns, &name)));
+    let stores = resources.stores();
+    let (changed, mut changes) = watch::channel(());
+    tokio::spawn(resources.run(changed));
+    let gateway_ref = ObjectRef::new(&name).within(ns);
     let mut desired: Option<Desired> = None;
     let mut serving = None;
     let mut local = None;
@@ -198,12 +142,57 @@ pub async fn run(
     let shutdown = super::super::shutdown();
     let stop = stopped(stop);
     tokio::pin!(stop, shutdown);
+    tokio::select! {
+        _ = &mut shutdown => return Ok(()),
+        _ = &mut stop => return Ok(()),
+        ready = stores.wait_until_ready() => ready?,
+    }
+    let mut reload = true;
     loop {
+        if reload {
+            changes.mark_unchanged();
+            let mut snapshot = GatewaySnapshot::default();
+            if let Some(gateway) = stores.gateways.get(&gateway_ref)
+                // the pod belongs to one Gateway instance, even across same-name recreation.
+                && gateway.uid().as_deref() == Some(&uid)
+                && stores.manages(&gateway, &controller_name)
+                && requested_addresses(&gateway, &service).is_ok()
+            {
+                let mut plan = Plan::new(gateway, true);
+                if plan.eligible() {
+                    snapshot = plan.compile(&stores, bind);
+                }
+            }
+            if snapshot.is_empty() {
+                desired = None;
+                tx.publish(snapshot);
+            } else {
+                match Desired::apply(snapshot, &mut tx, http3) {
+                    Ok(next) => {
+                        if desired
+                            .as_ref()
+                            .is_none_or(|old| old.revision != next.revision)
+                        {
+                            metrics.snapshot_reloaded(Some(next.revision));
+                        }
+                        desired = Some(next);
+                    }
+                    Err(error) => {
+                        metrics.snapshot_reloaded(None);
+                        log!(
+                            error,
+                            "could not publish gateway configuration",
+                            error = error.to_string()
+                        );
+                    }
+                }
+            }
+        }
         {
             let group = workers.borrow();
             match &desired {
                 Some(next) if next.applied(&group) => {
-                    serving = Some((next.version.clone(), next.listeners.clone()));
+                    serving = Some((next.revision, next.listeners.clone()));
                 }
                 // keep the last acknowledgement while workers converge on a nonempty snapshot.
                 Some(next)
@@ -213,10 +202,10 @@ pub async fn run(
                 _ => serving = None,
             }
         }
-        let next_local = serving.as_ref().map(|(version, _)| version.clone());
+        let next_local = serving.as_ref().map(|(revision, _)| *revision);
         if local != next_local {
-            if let Some(version) = &next_local {
-                fs::write("/run/weiche/ready.tmp", version)?;
+            if let Some(revision) = next_local {
+                fs::write("/run/weiche/ready.tmp", revision.to_string())?;
                 fs::rename("/run/weiche/ready.tmp", READY)?;
             } else {
                 pending()?;
@@ -238,12 +227,13 @@ pub async fn run(
                 }
             }
         }
-        let mut reload = false;
+        reload = false;
         tokio::select! {
             _ = &mut shutdown => break,
             _ = &mut stop => break,
             change = workers.changed() => { change.context("worker reports stopped")?; }
-            _ = tokio::time::sleep(Duration::from_secs(1)), if pending_reload => {
+            change = changes.changed() => {
+                change.context("gateway watches stopped")?;
                 reload = true;
             }
             _ = refresh.tick() => {
@@ -251,61 +241,6 @@ pub async fn run(
                     Ok(false) => { log!(info, "gateway namespace authorization withdrawn"); break; }
                     Ok(true) => refresh_due = true,
                     Err(error) => log!(warn, "could not refresh namespace authorization", error = error.to_string()),
-                }
-            }
-            event = stream.next() => match event.context("snapshot watch stopped")? {
-                Ok(Event::Apply(_) | Event::Delete(_) | Event::InitDone) => {
-                    reload = true;
-                }
-                Ok(Event::Init | Event::InitApply(_)) => {}
-                Err(e) => log!(warn, "snapshot watch interrupted", error = e.to_string()),
-            }
-        }
-        if reload {
-            match store.get(&secret_ref) {
-                None => {
-                    chunk_cache.clear();
-                    pending_reload = false;
-                    desired = None;
-                    tx.publish(GatewaySnapshot::default());
-                }
-                Some(secret) => {
-                    match load_payload(&secret, &secrets, &mut chunk_cache).await {
-                        Ok((bytes, version)) => {
-                            pending_reload = false;
-                            if desired
-                                .as_ref()
-                                .is_none_or(|current| current.version != version)
-                            {
-                                match Desired::apply(&bytes, version, &mut tx, http3) {
-                                    Ok(next) => {
-                                        metrics.snapshot_reloaded(Some(next.revision));
-                                        desired = Some(next);
-                                    }
-                                    Err(e) => {
-                                        metrics.snapshot_reloaded(None);
-                                        log!(
-                                            error,
-                                            "invalid proxy snapshot",
-                                            error = e.to_string(),
-                                            secret = secret.name_any()
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            // keep the last valid snapshot serving across transient chunk fetch races.
-                            pending_reload = true;
-                            metrics.snapshot_reloaded(None);
-                            log!(
-                                warn,
-                                "could not load proxy snapshot",
-                                error = e.to_string(),
-                                secret = secret.name_any()
-                            );
-                        }
-                    }
                 }
             }
         }

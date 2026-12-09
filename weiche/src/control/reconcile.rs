@@ -4,7 +4,7 @@ use super::super::{
     metrics::{self, ControlMetrics},
 };
 use super::{
-    GatewayController, GatewayStores,
+    GatewayStores, GatewayWatch,
     config::Settings,
     provision::{self, Applied},
     service::Plan,
@@ -41,8 +41,8 @@ pub async fn run() -> anyhow::Result<()> {
             .with_grace(8)
             .build()
             .await?;
-    let controller = GatewayController::new(client.clone());
-    let stores = controller.stores();
+    let resources = GatewayWatch::new(client.clone(), None);
+    let stores = resources.stores();
     let (tx, rx) = watch::channel(());
     let election = async {
         let mut leader = false;
@@ -60,7 +60,7 @@ pub async fn run() -> anyhow::Result<()> {
     };
     let result = tokio::select! {
         result = election => result,
-        _ = controller.run(tx) => anyhow::bail!("gateway watches stopped"),
+        _ = resources.run(tx) => anyhow::bail!("gateway watches stopped"),
         _ = super::super::shutdown() => Ok(()),
     };
     let _ = tokio::time::timeout(Duration::from_secs(2), lease.release()).await;
@@ -84,18 +84,13 @@ async fn lead(
         let mut plans = Vec::new();
         let mut retry = false;
         for gateway in stores.gateways.state() {
-            if gateway.metadata.deletion_timestamp.is_some()
-                || !stores.gateway_classes.state().iter().any(|c| {
-                    c.name_any() == gateway.spec.gateway_class_name
-                        && c.spec.controller_name == options.controller_name
-                        && c.spec.parameters_ref.is_none()
-                        && c.metadata.deletion_timestamp.is_none()
-                })
-            {
+            if !stores.manages(&gateway, &options.controller_name) {
                 continue;
             }
-            let mut plan = Plan::new(gateway, settings);
-            if plan.denied || plan.invalid_parameters || plan.unsupported_address {
+            let allowed =
+                settings.namespaces.contains(&gateway.namespace().unwrap_or_default());
+            let mut plan = Plan::new(gateway, allowed);
+            if !plan.eligible() {
                 plans.push(plan);
                 continue;
             }
@@ -124,6 +119,12 @@ async fn lead(
             plans.push(plan);
             // give lease renewal and watch delivery time during a large cached resync.
             tokio::task::yield_now().await;
+        }
+        if let Err(error) =
+            provision::proxy_readers(client, &options.proxy_reader_binding, &plans).await
+        {
+            log!(warn, "could not authorize proxy readers", error = error.to_string());
+            retry = true;
         }
         if let Err(error) =
             update_status(client, stores, &options.controller_name, &plans).await

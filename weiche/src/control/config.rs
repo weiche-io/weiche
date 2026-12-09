@@ -120,6 +120,8 @@ defaults! {
         lease_name: String = "weiche-controller".into(),
         /// provisioner RoleBinding and ClusterRole name checked by proxies.
         provisioner_binding: String = "weiche-gateway-provisioner".into(),
+        /// installation ClusterRoleBinding whose subjects may watch gateway configuration.
+        proxy_reader_binding: String = "weiche-proxy-readers".into(),
         /// networking defaults for every Gateway Service.
         service: ServiceSettings = ServiceSettings::default(),
         /// opt-in downstream HTTP/3 configuration for this installation.
@@ -157,6 +159,7 @@ impl Settings {
                 && !installation.controller_name.is_empty()
                 && !installation.lease_name.is_empty()
                 && !installation.provisioner_binding.is_empty()
+                && !installation.proxy_reader_binding.is_empty()
                 && !settings.namespaces.is_empty()
                 && settings.replicas >= 0,
             "invalid proxy installation settings"

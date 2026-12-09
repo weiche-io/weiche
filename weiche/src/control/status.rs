@@ -263,7 +263,7 @@ fn route_status(
 }
 
 /// default programming condition message for gateways and their listeners.
-const READINESS: &str = "proxy snapshot and listener readiness";
+const READINESS: &str = "proxy listener readiness";
 
 /// publish independent listener status and the address actually assigned by Kubernetes.
 fn gateway_status(plan: &Plan, status: &mut Value) {

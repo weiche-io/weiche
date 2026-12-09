@@ -3,6 +3,7 @@
     "controllerName" .Values.gatewayClass.controllerName
     "leaseName" (include "weiche.leaseName" .)
     "provisionerBinding" (include "weiche.provisionerRole" .)
+    "proxyReaderBinding" (include "weiche.proxyReaderBinding" .)
     "podTemplate" (include "weiche.proxyTemplate" . | fromYaml)
     "replicas" .Values.proxy.replicas
     "bindAddress" .Values.proxy.bindAddress
