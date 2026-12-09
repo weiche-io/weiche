@@ -163,21 +163,27 @@ pub fn compile(
     let host = l.hostname.as_deref().unwrap_or_default().to_ascii_lowercase();
     let binding = Binding { stores, listener: l, namespace: &namespace };
     let name = gateway.name_any();
+    /// select references to this Gateway before evaluating listener matches.
+    macro_rules! gateway_parents {
+        ($route:ident) => {{
+            let source = $route.metadata.namespace.as_deref().unwrap_or_default();
+            let name = name.as_str();
+            let namespace = namespace.as_str();
+            $route.spec.parent_refs.iter().flatten().filter(move |p| {
+                p.group.as_deref().is_none_or(|g| g == "gateway.networking.k8s.io")
+                    && p.kind.as_deref().is_none_or(|k| k == "Gateway")
+                    && p.name == name
+                    && p.namespace.as_deref().unwrap_or(source) == namespace
+            })
+        }};
+    }
     /// bridge the common parent fields of the five generated route schemas.
     macro_rules! collect {
         ($store:ident, |$r:ident, $out:ident, $report:ident| $bind:expr, $unattached:expr) => {
-            for $r in oldest_first(stores.$store.state()) {
-                let source = $r.metadata.namespace.as_deref().unwrap_or_default();
-                for p in $r.spec.parent_refs.iter().flatten() {
-                    if p.group
-                        .as_deref()
-                        .is_some_and(|g| g != "gateway.networking.k8s.io")
-                        || p.kind.as_deref().is_some_and(|k| k != "Gateway")
-                        || p.name != name
-                        || p.namespace.as_deref().unwrap_or(source) != namespace
-                    {
-                        continue;
-                    }
+            let mut routes = stores.$store.state();
+            routes.retain(|route| gateway_parents!(route).next().is_some());
+            for $r in oldest_first(routes) {
+                for p in gateway_parents!($r) {
                     let matches = p.section_name.as_deref().is_none_or(|n| n == l.name)
                         && p.port.is_none_or(|port| port == l.port);
                     let report = binding.attach(
