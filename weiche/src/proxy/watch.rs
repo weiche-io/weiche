@@ -67,16 +67,16 @@ struct Desired {
     sockets: BTreeSet<(Transport, SocketAddr)>,
 }
 
-/// read an inline snapshot or reassemble a chunked snapshot using the local chunk cache.
+/// load an inline or chunked snapshot and return its payload and digest.
 async fn load_payload(
     secret: &Secret,
     secrets: &Api<Secret>,
     cache: &mut HashMap<String, Vec<u8>>,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<(Vec<u8>, String)> {
     let data = secret.data.as_ref().context("missing snapshot data")?;
     if let Some(bytes) = data.get(SNAPSHOT_KEY) {
         cache.clear();
-        return Ok(bytes.0.clone());
+        return Ok((bytes.0.clone(), wire::version(&bytes.0)));
     }
     let manifest_bytes = &data.get(MANIFEST_KEY).context("missing snapshot payload")?.0;
     let manifest = SnapshotManifest::decode(manifest_bytes)?;
@@ -96,19 +96,22 @@ async fn load_payload(
         }
         payload.extend_from_slice(&cache[chunk_name]);
     }
+    let version = wire::version(&payload);
     // verify the reassembled bytes match the manifest digest before decoding.
-    ensure!(
-        wire::version(&payload) == manifest.version,
-        "reassembled snapshot digest mismatch"
-    );
+    ensure!(version == manifest.version, "reassembled snapshot digest mismatch");
     let active: BTreeSet<&str> = manifest.chunks.iter().map(String::as_str).collect();
     cache.retain(|k, _| active.contains(k.as_str()));
-    Ok(payload)
+    Ok((payload, version))
 }
 
 impl Desired {
     /// decode the snapshot and publish its listener configuration to the workers.
-    fn apply(bytes: &[u8], tx: &mut config::Writer, http3: bool) -> anyhow::Result<Self> {
+    fn apply(
+        bytes: &[u8],
+        version: String,
+        tx: &mut config::Writer,
+        http3: bool,
+    ) -> anyhow::Result<Self> {
         let snapshot = GatewaySnapshot::decode(bytes)?;
         let listeners = snapshot.listener_version()?;
         let mut sockets: BTreeSet<_> = snapshot.streams.keys().copied().collect();
@@ -120,7 +123,7 @@ impl Desired {
             }
         }
         Ok(Self {
-            version: wire::version(bytes),
+            version,
             listeners,
             revision: tx.publish(snapshot),
             sockets,
@@ -268,12 +271,13 @@ pub async fn run(
                 }
                 Some(secret) => {
                     match load_payload(&secret, &secrets, &mut chunk_cache).await {
-                        Ok(bytes) => {
+                        Ok((bytes, version)) => {
                             pending_reload = false;
-                            if desired.as_ref().is_none_or(|current| {
-                                current.version != wire::version(&bytes)
-                            }) {
-                                match Desired::apply(&bytes, &mut tx, http3) {
+                            if desired
+                                .as_ref()
+                                .is_none_or(|current| current.version != version)
+                            {
+                                match Desired::apply(&bytes, version, &mut tx, http3) {
                                     Ok(next) => {
                                         metrics.snapshot_reloaded(Some(next.revision));
                                         desired = Some(next);
