@@ -124,11 +124,10 @@ pub async fn reconcile(
     let g = &plan.gateway;
     let ns = g.namespace().context("missing gateway namespace")?;
     let uid = g.uid().context("missing gateway uid")?;
-    // a distinct prefix also allows migration from the legacy GatewayClass-owned Services.
     let name = format!("weiche-gw-{uid}");
     let existing_service = stores
         .services
-        .get(&ObjectRef::new(&name).within(&ns))
+        .get(&ObjectRef::new(&g.name_any()).within(&ns))
         .filter(|service| controlled_by(service.as_ref(), &uid));
     let existing_report = stores
         .config_maps
@@ -380,16 +379,14 @@ pub async fn retired(
         }
         applied.forget(&ns, &name);
         applied.forget(&ns, &owner.name);
-        remove(
-            client,
-            ApiResource::erase::<Deployment>(&()),
-            &ns,
-            &owner.name,
-            &owner.uid,
-        )
-        .await?;
+        for kind in
+            [ApiResource::erase::<Deployment>(&()), ApiResource::erase::<Service>(&())]
+        {
+            remove(client, kind, &ns, &owner.name, &owner.uid).await?;
+        }
         for kind in [
             ApiResource::erase::<Secret>(&()),
+            // services provisioned before using the gateway name still use the uid.
             ApiResource::erase::<Service>(&()),
             ApiResource::erase::<RoleBinding>(&()),
             ApiResource::erase::<Role>(&()),

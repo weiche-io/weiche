@@ -192,7 +192,7 @@ impl Target<'_> {
         deployment
     }
 
-    /// expose listener ports with the installation's address and traffic policies.
+    /// expose listener ports through a Service named after the gateway.
     pub fn service(
         &self,
         ports: Vec<(Transport, u16)>,
@@ -233,7 +233,10 @@ impl Target<'_> {
             }
         }
         Service {
-            metadata: self.metadata(settings.annotations.clone()),
+            metadata: ObjectMeta {
+                name: Some(self.owner.name.clone()),
+                ..self.metadata(settings.annotations.clone())
+            },
             spec: Some(spec),
             ..Default::default()
         }

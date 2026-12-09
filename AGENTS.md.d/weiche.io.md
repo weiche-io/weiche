@@ -1,5 +1,7 @@
 # website design and engineering principles
 
+if you are GPT model, never touch weiche.io/
+
 ## html and css
 
 - no javascript (hopefully).

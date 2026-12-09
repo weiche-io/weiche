@@ -183,6 +183,9 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [Expose Prometheus `/metrics` on each proxy pod.],
 )
 
+Weiche creates each Gateway's ingress Service with the Gateway's name and
+namespace. Choose a Gateway name that is valid for a Kubernetes Service.
+
 = Prometheus and Grafana <metrics>
 
 The chart enables controller metrics on port `9090` by default. Set
@@ -193,11 +196,12 @@ controller logs a warning and continues reconciling without the metrics
 listener.
 
 The chart creates a `PodMonitor` when the Prometheus Operator CRD is available.
-Set `monitoring.podMonitor.labels` to match your Prometheus `podMonitorSelector`.
-For standalone Prometheus, use the
-#link(blob + "charts/weiche/prometheus/weiche.yaml")[Weiche scrape job] via
-`scrape_config_files` and set `monitoring.podMonitor.enabled` to `false`.
-Prometheus needs `list` and `watch` permissions on pods in the target namespaces.
+Set `monitoring.podMonitor.labels` to match your Prometheus
+`podMonitorSelector`. For standalone Prometheus, use the #link(
+  blob + "charts/weiche/prometheus/weiche.yaml",
+)[Weiche scrape job] via `scrape_config_files` and set
+`monitoring.podMonitor.enabled` to `false`. Prometheus needs `list` and `watch`
+permissions on pods in the target namespaces.
 
 The chart creates a ConfigMap labeled `grafana_dashboard: "1"` from the bundled
 #link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]. A Grafana
