@@ -36,8 +36,6 @@ fn nonempty<T>(values: impl ExactSizeIterator<Item = T>) -> Option<Vec<T>> {
 pub struct Target<'a> {
     /// gateway namespace hosting the provisioned resources.
     pub namespace: &'a str,
-    /// deterministic resource name (`weiche-gw-<uid>`).
-    pub name: &'a str,
     /// release instance label isolating multi-release ownership.
     pub instance: &'a str,
     /// controller ownerReference pointing back to the Gateway.
@@ -71,7 +69,7 @@ impl Target<'_> {
     /// identify an owned resource and attach its controller reference.
     fn metadata(&self, annotations: Tags) -> ObjectMeta {
         ObjectMeta {
-            name: Some(self.name.into()),
+            name: Some(self.owner.name.clone()),
             namespace: Some(self.namespace.into()),
             owner_references: Some(vec![self.owner.clone()]),
             ..self.template(Tags::new(), annotations)
@@ -124,8 +122,8 @@ impl Target<'_> {
             }
         };
         let mut rules = vec![
-            rule("", "secrets", vec![self.name.into()], &["get", "list", "watch"]),
-            rule("", "configmaps", vec![self.name.into()], &["patch"]),
+            rule("", "secrets", vec![self.owner.name.clone()], &["get", "list", "watch"]),
+            rule("", "configmaps", vec![self.owner.name.clone()], &["patch"]),
             rule(
                 "rbac.authorization.k8s.io",
                 "rolebindings",
@@ -149,11 +147,11 @@ impl Target<'_> {
             role_ref: RoleRef {
                 api_group: Some("rbac.authorization.k8s.io".into()),
                 kind: "Role".into(),
-                name: self.name.into(),
+                name: self.owner.name.clone(),
             },
             subjects: Some(vec![Subject {
                 kind: "ServiceAccount".into(),
-                name: self.name.into(),
+                name: self.owner.name.clone(),
                 namespace: Some(self.namespace.into()),
                 ..Default::default()
             }]),
@@ -177,9 +175,8 @@ impl Target<'_> {
         meta.labels.get_or_insert_default().extend(self.selector());
         meta.annotations = gateway.annotations;
         template.spec.get_or_insert_default().service_account_name =
-            Some(self.name.into());
+            Some(self.owner.name.clone());
         let mut deployment: Deployment = self.owned();
-        deployment.metadata.name = Some(self.owner.name.clone());
         deployment.spec = DeploymentSpec {
             replicas: Some(settings.replicas),
             selector: LabelSelector {
@@ -233,10 +230,7 @@ impl Target<'_> {
             }
         }
         Service {
-            metadata: ObjectMeta {
-                name: Some(self.owner.name.clone()),
-                ..self.metadata(settings.annotations.clone())
-            },
+            metadata: self.metadata(settings.annotations.clone()),
             spec: Some(spec),
             ..Default::default()
         }

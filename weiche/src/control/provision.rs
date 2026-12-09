@@ -124,10 +124,10 @@ pub async fn reconcile(
     let g = &plan.gateway;
     let ns = g.namespace().context("missing gateway namespace")?;
     let uid = g.uid().context("missing gateway uid")?;
-    let name = format!("weiche-gw-{uid}");
+    let name = g.name_any();
     let existing_service = stores
         .services
-        .get(&ObjectRef::new(&g.name_any()).within(&ns))
+        .get(&ObjectRef::new(&name).within(&ns))
         .filter(|service| controlled_by(service.as_ref(), &uid));
     let existing_report = stores
         .config_maps
@@ -160,7 +160,6 @@ pub async fn reconcile(
     owner.block_owner_deletion = None;
     let target = Target {
         namespace: &ns,
-        name: &name,
         instance: &options.release,
         owner: &owner,
         infra: g.spec.infrastructure.as_ref(),
@@ -180,7 +179,8 @@ pub async fn reconcile(
         })
         .map(|s| s.name_any())
         .collect();
-    let chunked = wire::split_chunks(&name, &payload);
+    // use dotted chunk names to avoid colliding with Gateway names valid for a Service.
+    let chunked = wire::split_chunks(&format!("weiche-snapshot.{uid}"), &payload);
     let mut active_chunks = BTreeSet::new();
     let snapshot_secret = match chunked {
         Some((manifest, chunks)) => {
@@ -360,7 +360,7 @@ pub async fn retired(
         let name = cm.name_any();
         let ns = cm.namespace().unwrap_or_default();
         if !settings.namespaces.contains(&ns)
-            || name != format!("weiche-gw-{}", owner.uid)
+            || name != owner.name
             || plans.iter().any(|p| {
                 !p.denied
                     && !p.invalid_parameters
@@ -378,20 +378,13 @@ pub async fn retired(
             continue;
         }
         applied.forget(&ns, &name);
-        applied.forget(&ns, &owner.name);
-        for kind in
-            [ApiResource::erase::<Deployment>(&()), ApiResource::erase::<Service>(&())]
-        {
-            remove(client, kind, &ns, &owner.name, &owner.uid).await?;
-        }
         for kind in [
-            ApiResource::erase::<Secret>(&()),
-            // services provisioned before using the gateway name still use the uid.
+            ApiResource::erase::<Deployment>(&()),
             ApiResource::erase::<Service>(&()),
+            ApiResource::erase::<Secret>(&()),
             ApiResource::erase::<RoleBinding>(&()),
             ApiResource::erase::<Role>(&()),
             ApiResource::erase::<ServiceAccount>(&()),
-            ApiResource::erase::<ConfigMap>(&()),
         ] {
             remove(client, kind, &ns, &name, &owner.uid).await?;
         }
@@ -412,6 +405,9 @@ pub async fn retired(
                 .await?;
             }
         }
+        // keep the report until deletion succeeds so reconciliation can retry failures.
+        remove(client, ApiResource::erase::<ConfigMap>(&()), &ns, &name, &owner.uid)
+            .await?;
     }
     Ok(())
 }

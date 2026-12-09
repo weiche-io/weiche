@@ -219,7 +219,7 @@ The `weiche` binary exposes three subcommands:
   platform installation settings from `/etc/weiche/proxy.json` and requires
   `POD_UID` for leader election identity.
 - `weiche proxy <gateway-resource-name>` — starts the `io_uring` data plane for
-  a single Gateway (for example `weiche proxy weiche-gw-<uid>`).
+  a single Gateway.
 - `weiche ready` — kubelet exec readiness probe; prints the applied snapshot
   digest from `/run/weiche/ready` and exits non-zero while listeners are
   pending.
