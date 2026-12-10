@@ -6,6 +6,6 @@ SHELL     := bash
 .DEFAULT_GOAL := web
 
 include mk/log.mk
-include mk/site.mk
+include weiche.io/Makefile
 include mk/conformance.mk
 include test/k8s/k8s.mk

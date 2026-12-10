@@ -35,7 +35,7 @@ fn nonempty<T>(values: impl ExactSizeIterator<Item = T>) -> Option<Vec<T>> {
 pub struct Target<'a> {
     /// gateway namespace hosting the provisioned resources.
     pub namespace: &'a str,
-    /// release instance label isolating multi-release ownership.
+    /// release instance label identifying the controller installation.
     pub instance: &'a str,
     /// controller ownerReference pointing back to the Gateway.
     pub owner: &'a OwnerReference,
@@ -131,8 +131,12 @@ impl Target<'_> {
         BTreeMap::from([(OWNER.into(), self.owner.uid.clone())])
     }
 
-    /// bind the platform pod template to this gateway's identity.
-    pub fn deployment(&self, settings: &Settings) -> anyhow::Result<Deployment> {
+    /// bind the platform pod template and desired replica count to this gateway's identity.
+    pub fn deployment(
+        &self,
+        settings: &Settings,
+        replicas: i32,
+    ) -> anyhow::Result<Deployment> {
         let mut template = settings.pod_template.clone();
         let meta = template.metadata.get_or_insert_default();
         let gateway = self.template(
@@ -145,8 +149,6 @@ impl Target<'_> {
         let proxy = ProxySettings {
             gateway_name: self.owner.name.clone(),
             gateway_uid: self.owner.uid.clone(),
-            gateway_class_name: options.gateway_class_name.clone(),
-            controller_name: options.controller_name.clone(),
             provisioner_binding: options.provisioner_binding.clone(),
             bind_address: settings.bind_address,
             service: options.service.addresses.clone(),
@@ -163,7 +165,7 @@ impl Target<'_> {
             Some(self.owner.name.clone());
         let mut deployment: Deployment = self.owned();
         deployment.spec = DeploymentSpec {
-            replicas: Some(settings.replicas),
+            replicas: Some(replicas),
             selector: LabelSelector {
                 match_labels: Some(self.selector()),
                 ..Default::default()

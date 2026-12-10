@@ -65,7 +65,8 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ $controllerRole | quote }}
+  # The fixed binding name limits the Weiche controller to one Helm release per cluster.
+  name: weiche-gateway-controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole

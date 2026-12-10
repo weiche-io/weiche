@@ -76,6 +76,7 @@ func TestKubernetes(t *testing.T) {
 	command(t, "helm", "install", "weiche", "../../charts/weiche", "-f", "../weiche.yaml", "-f", "weiche.yaml",
 		"--set-string", "image.repository="+repository, "--set-string", "image.tag="+tag,
 		"--set", "proxy.service.ipFamilies[0]="+family, "--wait", "--timeout=3m")
+	command(t, "kubectl", "apply", "-f", "../gatewayclass.yaml")
 	command(t, "kubectl", "wait", "--for=condition=Accepted", "gatewayclass/weiche", "--timeout=2m")
 	command(t, "kubectl", "apply", "-f", "echo.yaml")
 	command(t, "kubectl", "rollout", "status", "deployment/echo", "--timeout=2m")

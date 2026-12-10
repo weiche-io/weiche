@@ -2,8 +2,6 @@
 {{- $metrics := .Values.proxy.metrics | default dict -}}
 {{- $settings := dict
     "release" .Release.Name
-    "gatewayClassName" (include "weiche.gatewayClassName" .)
-    "controllerName" .Values.gatewayClass.controllerName
     "leaseName" (include "weiche.leaseName" .)
     "provisionerBinding" (include "weiche.provisionerRole" .)
     "proxyReaderBinding" (include "weiche.proxyReaderBinding" .)

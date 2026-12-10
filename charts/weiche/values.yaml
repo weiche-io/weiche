@@ -8,13 +8,6 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
-gatewayClass:
-  create: true
-  # The class managed by this release, even when create is false.
-  # Empty defaults to the release fullname (for example "weiche").
-  name: ""
-  controllerName: weiche.io/gateway-controller
-
 # Existing, platform-controlled namespaces where proxies and their TLS material may run.
 # An empty list selects the release namespace. Pull secrets must exist in each namespace.
 gatewayNamespaces: []

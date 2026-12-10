@@ -143,7 +143,7 @@ pub async fn run(
             if let Some(gateway) = stores.gateways.get(&gateway_ref)
                 // the pod belongs to one Gateway instance, even across same-name recreation.
                 && gateway.uid().as_deref() == Some(&settings.gateway_uid)
-                && stores.manages(&gateway, &settings.gateway_class_name, &settings.controller_name)
+                && stores.manages(&gateway)
                 && requested_addresses(&gateway, &settings.service).is_ok()
             {
                 let mut plan = Plan::new(gateway, true);

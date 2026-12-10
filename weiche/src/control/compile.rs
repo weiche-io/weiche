@@ -16,9 +16,6 @@ use weiche_gtwapi::v1::gateways::{
     Gateway, GatewayListeners, GatewayListenersAllowedRoutesNamespacesFrom as From,
 };
 
-/// gateway class controller owned by this process.
-pub const CONTROLLER_NAME: &str = "weiche.io/gateway-controller";
-
 /// reconciliation status for one route parent.
 #[derive(Clone, Debug)]
 pub struct RouteReport {
