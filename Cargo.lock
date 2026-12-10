@@ -282,9 +282,9 @@ dependencies = [
 
 [[package]]
 name = "compio"
-version = "0.20.0-beta.1"
+version = "0.20.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a9b196ac667cdcf0939f3c64a2ce569e8ff09418f824bab01f82c661d5011b5"
+checksum = "4144c3dbaa6e8a0c631276437f3d6734770b5bca11e44adde9c08b2746fd4e92"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -299,9 +299,9 @@ dependencies = [
 
 [[package]]
 name = "compio-buf"
-version = "0.9.0-beta.1"
+version = "0.9.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3835bb995572c2f79ce1d2c7db5612c86ee859b7bf71c37ba06e61bdb9b8cab"
+checksum = "3b29552af7a7865d9a44f42ffd617ac5cb992296c47f8eb4754eee5d78d5d7f3"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -309,9 +309,9 @@ dependencies = [
 
 [[package]]
 name = "compio-driver"
-version = "0.13.0-beta.1"
+version = "0.13.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b41bdf20bfaef6a65dda38b71a30c563dc99239a9ea0baddf2c2713ad6bcc66"
+checksum = "c45f00eb8c9a810732ce85ff331d7bb52d8a2f3ebecd4ad65718d34f3d9a7498"
 dependencies = [
  "bitflags",
  "cfg_aliases",
@@ -338,9 +338,9 @@ dependencies = [
 
 [[package]]
 name = "compio-executor"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c079d8c9911a74d988b587f0a5cb12bb36ee2a048c985c26c49b49d5088ca5b9"
+checksum = "2a4df2f70d65c50292fa571b72d84e34ee9213ef1e3e2f7d94f8522068cc8fdc"
 dependencies = [
  "compio-log",
  "compio-send-wrapper",
@@ -351,9 +351,9 @@ dependencies = [
 
 [[package]]
 name = "compio-io"
-version = "0.11.0-beta.1"
+version = "0.11.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7a6f46c99a40d572d622b2c055c074d86cc3a31b8b915aa308d5f0f694cd59"
+checksum = "7507396ce195583c81d269abd269f31eb06a58d0295d0e3199f8090021d019b2"
 dependencies = [
  "bytemuck",
  "compio-buf",
@@ -377,9 +377,9 @@ dependencies = [
 
 [[package]]
 name = "compio-net"
-version = "0.13.0-beta.1"
+version = "0.13.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d425d068f452a4880440e0e8e0bf905f8b275f49cee9e6b81bc1b8a1b8aac41e"
+checksum = "5834349aaab15347f6b5f75a3d7978e94329038b791d426039068edc489e1bd3"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -398,9 +398,9 @@ dependencies = [
 
 [[package]]
 name = "compio-quic"
-version = "0.9.0-beta.1"
+version = "0.9.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bace6de7335a2e3bf60d85778b56596db4b19ec68c5de9bbb777d1e0124a490"
+checksum = "79aaf8ec76cedeed5dd9e7a7205fe07eb0ba84dbfb39ebd14f4d8b72b92659c1"
 dependencies = [
  "cfg_aliases",
  "compio-buf",
@@ -416,6 +416,7 @@ dependencies = [
  "quinn-proto",
  "rustc-hash",
  "rustls",
+ "socket2",
  "synchrony",
  "thiserror",
  "windows-sys 0.61.2",
@@ -423,9 +424,9 @@ dependencies = [
 
 [[package]]
 name = "compio-runtime"
-version = "0.13.0-beta.1"
+version = "0.13.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d16e42c7f860d210ca9d1ec5b67522ec04b8ce0b3e5c626b353af69cfc49f80"
+checksum = "d1b975b6735503ee623b22ec723921834ad08151f24adaf86ddd7e97decd4035"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -455,9 +456,9 @@ dependencies = [
 
 [[package]]
 name = "compio-tls"
-version = "0.11.0-beta.1"
+version = "0.11.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54917ab6c123ed7d7fd8e01c37a7174d15401124d4cfc8e2262cd028b6d30859"
+checksum = "8153c956f7925e7209eca109033b40747b84e70014243af3e578e9097ee1641b"
 dependencies = [
  "futures-rustls",
  "futures-util",
@@ -466,9 +467,9 @@ dependencies = [
 
 [[package]]
 name = "compio-ws"
-version = "0.5.0-beta.1"
+version = "0.5.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8e60dbad75024c74b0d25a39c8b5b84e1bb82c3f9d708108d81dc0e8f279c24"
+checksum = "15ba27c60dd3e03af2fbc47720ffcf6b84075c3edcf694c66d4e15f70673dcb6"
 dependencies = [
  "async-tungstenite",
  "compio-buf",
@@ -972,9 +973,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1050,9 +1051,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -2044,9 +2045,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -2109,9 +2110,9 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.16"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -2297,9 +2298,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
