@@ -1,6 +1,6 @@
 //! report gateway and route conditions for the applied worker revision.
 use super::{
-    super::ir::RefError, GatewayStores, compile::RouteReport, config::Installation,
+    super::ir::RefError, CONTROLLER_NAME, GatewayStores, compile::RouteReport,
     service::Plan, tls::TlsError,
 };
 use k8s_openapi::NamespaceResourceScope;
@@ -29,32 +29,9 @@ fn entries<'a>(status: &'a Value, key: &str) -> &'a [Value] {
     status[key].as_array().map_or(&[], Vec::as_slice)
 }
 
-/// identify the status entries this installation can replace.
-struct StatusScope<'a> {
-    stores: &'a GatewayStores,
-    installation: &'a Installation,
-}
-
-impl StatusScope<'_> {
-    /// keep entries for other classes even when they use the same controller name.
-    fn owns_gateway(&self, entry: &Value, field: &str, source: &str) -> bool {
-        let reference = &entry[field];
-        entry["controllerName"] == self.installation.controller_name
-            && reference["group"]
-                .as_str()
-                .is_none_or(|g| g == "gateway.networking.k8s.io")
-            && reference["kind"].as_str().is_none_or(|k| k == "Gateway")
-            && reference["name"].as_str().is_some_and(|name| {
-                let namespace = reference["namespace"].as_str().unwrap_or(source);
-                self.stores
-                    .gateways
-                    .get(&ObjectRef::new(name).within(namespace))
-                    // a deleted gateway's reported attachment can be cleared.
-                    .is_none_or(|g| {
-                        g.spec.gateway_class_name == self.installation.gateway_class_name
-                    })
-            })
-    }
+/// identify attachment status entries this controller can replace.
+fn owns_attachment(entry: &Value) -> bool {
+    entry["controllerName"] == CONTROLLER_NAME
 }
 
 /// replace owned entries in place so independent controllers keep the same list order.
@@ -194,26 +171,28 @@ const FEATURES: &[&str] = &[
 pub async fn update_status(
     client: &Client,
     stores: &GatewayStores,
-    installation: &Installation,
     plans: &[Plan],
 ) -> anyhow::Result<()> {
-    let scope = StatusScope { stores, installation };
-    if let Some(class) = stores
-        .gateway_classes
-        .get(&ObjectRef::new(&installation.gateway_class_name))
-        .filter(|class| class.spec.controller_name == installation.controller_name)
-    {
+    for class in stores.gateway_classes.state() {
+        // gateway API requires status only for classes naming this controller.
+        if class.spec.controller_name != CONTROLLER_NAME {
+            continue;
+        }
         patch_status(
             Api::all(client.clone()),
             &*class,
             class.status.as_ref(),
             |status| {
                 let accepted = class.spec.parameters_ref.is_none();
-                let reason = if accepted { "Accepted" } else { "InvalidParameters" };
+                let (reason, message) = if accepted {
+                    ("Accepted", "Weiche gateway controller")
+                } else {
+                    ("InvalidParameters", "gateway class parametersRef is not supported")
+                };
                 status["conditions"] = stamp_conditions(
                     Some(status),
                     class.metadata.generation,
-                    &[("Accepted", accepted, reason, "Weiche gateway controller")],
+                    &[("Accepted", accepted, reason, message)],
                 );
                 status["supportedFeatures"] =
                     FEATURES.iter().map(|name| json!({"name":name})).collect();
@@ -228,7 +207,7 @@ pub async fn update_status(
         })
         .await?;
     }
-    update_policies(client, &scope, plans).await?;
+    update_policies(client, stores, plans).await?;
 
     let mut reports_by_uid = HashMap::<_, Vec<_>>::new();
     for report in plans.iter().flat_map(|p| &p.listeners).flat_map(|l| &l.reports) {
@@ -242,9 +221,8 @@ pub async fn update_status(
                 let r = route.as_ref();
                 let reports = reports_by_uid.get(&r.metadata.uid.as_deref())
                     .map_or(&[][..], Vec::as_slice);
-                let namespace = r.metadata.namespace.as_deref().unwrap_or_default();
                 patch_status(namespaced(client, r), r, r.status.as_ref(), |old| {
-                    route_status(old, r.metadata.generation, &scope, namespace, reports)
+                    route_status(old, r.metadata.generation, reports)
                 }).await?;
             }
         )+ };
@@ -257,12 +235,9 @@ pub async fn update_status(
 fn route_status(
     old: &mut Value,
     generation: Option<i64>,
-    scope: &StatusScope<'_>,
-    namespace: &str,
     route_reports: &[&RouteReport],
 ) {
     let old_parents = entries(old, "parents");
-    let owned_parent = |p: &Value| scope.owns_gateway(p, "parentRef", namespace);
     let mut reports = BTreeMap::new();
     for &report in route_reports {
         let key = report.parent.to_string();
@@ -286,7 +261,7 @@ fn route_status(
         let parent = &report.parent;
         let previous = old_parents
             .iter()
-            .find(|p| owned_parent(p) && &p["parentRef"] == parent);
+            .find(|p| owns_attachment(p) && &p["parentRef"] == parent);
         let refs_message = match report.refs_error {
             None => "backend references resolved",
             Some(RefError::InvalidTlsPolicy) => {
@@ -306,13 +281,13 @@ fn route_status(
         updated.insert(
             key,
             json!({
-                "controllerName": scope.installation.controller_name,
+                "controllerName": CONTROLLER_NAME,
                 "parentRef": parent,
                 "conditions": conditions,
             }),
         );
     }
-    let parents = merge_attachments(old_parents, "parentRef", owned_parent, updated);
+    let parents = merge_attachments(old_parents, "parentRef", owns_attachment, updated);
     if !parents.is_empty() || !old_parents.is_empty() {
         *old = json!({"parents":parents});
     }
@@ -399,7 +374,7 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
 /// publish all gateway ancestors for a policy against a single observed resource version.
 async fn update_policies(
     client: &Client,
-    scope: &StatusScope<'_>,
+    stores: &GatewayStores,
     plans: &[Plan],
 ) -> anyhow::Result<()> {
     let mut reports = HashMap::<_, BTreeMap<_, _>>::new();
@@ -416,16 +391,13 @@ async fn update_policies(
             }
         }
     }
-    for policy in scope.stores.tls_policies.state() {
+    for policy in stores.tls_policies.state() {
         let key = ObjectRef::from_obj(policy.as_ref());
         let reports = reports.remove(&key).unwrap_or_default();
         let p = policy.as_ref();
         patch_status(namespaced(client, p), p, p.status.as_ref(), |old| {
             let entries = entries(old, "ancestors");
-            let namespace = p.metadata.namespace.as_deref().unwrap_or_default();
-            let owned =
-                |entry: &Value| scope.owns_gateway(entry, "ancestorRef", namespace);
-            if reports.is_empty() && !entries.iter().any(owned) {
+            if reports.is_empty() && !entries.iter().any(owns_attachment) {
                 return;
             }
             let mut updated = BTreeMap::new();
@@ -434,9 +406,9 @@ async fn update_policies(
                     "group": "gateway.networking.k8s.io", "kind": "Gateway",
                     "name": name, "namespace": namespace
                 });
-                let previous = entries
-                    .iter()
-                    .find(|entry| owned(entry) && entry["ancestorRef"] == ancestor);
+                let previous = entries.iter().find(|entry| {
+                    owns_attachment(entry) && entry["ancestorRef"] == ancestor
+                });
                 let error = report.as_ref().err();
                 let (reason, refs_error) = match error.map(|e| e.reason) {
                     Some("InvalidCACertificateRef" | "InvalidKind") => {
@@ -451,7 +423,7 @@ async fn update_policies(
                     ancestor.to_string(),
                     json!({
                         "ancestorRef": ancestor,
-                        "controllerName": scope.installation.controller_name,
+                        "controllerName": CONTROLLER_NAME,
                         "conditions": stamp_conditions(previous, p.metadata.generation, &[
                             ("Accepted", error.is_none(), reason, message),
                             resolved(refs_error, "policy references resolved"),
@@ -459,7 +431,8 @@ async fn update_policies(
                     }),
                 );
             }
-            let ancestors = merge_attachments(entries, "ancestorRef", owned, updated);
+            let ancestors =
+                merge_attachments(entries, "ancestorRef", owns_attachment, updated);
             *old = json!({"ancestors":ancestors});
         })
         .await?;

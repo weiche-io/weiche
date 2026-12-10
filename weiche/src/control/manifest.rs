@@ -35,7 +35,7 @@ fn nonempty<T>(values: impl ExactSizeIterator<Item = T>) -> Option<Vec<T>> {
 pub struct Target<'a> {
     /// gateway namespace hosting the provisioned resources.
     pub namespace: &'a str,
-    /// release instance label isolating multi-release ownership.
+    /// release instance label identifying the controller installation.
     pub instance: &'a str,
     /// controller ownerReference pointing back to the Gateway.
     pub owner: &'a OwnerReference,
@@ -145,8 +145,6 @@ impl Target<'_> {
         let proxy = ProxySettings {
             gateway_name: self.owner.name.clone(),
             gateway_uid: self.owner.uid.clone(),
-            gateway_class_name: options.gateway_class_name.clone(),
-            controller_name: options.controller_name.clone(),
             provisioner_binding: options.provisioner_binding.clone(),
             bind_address: settings.bind_address,
             service: options.service.addresses.clone(),

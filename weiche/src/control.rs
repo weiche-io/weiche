@@ -11,7 +11,7 @@ mod status;
 mod tls;
 
 use super::log;
-pub use compile::{CONTROLLER_NAME, Compiled, compile};
+pub use compile::{Compiled, compile};
 pub use config::ProxySettings;
 pub use manifest::requested_addresses;
 pub use reconcile::run;
@@ -43,6 +43,9 @@ use weiche_gtwapi::v1::{
     referencegrants::ReferenceGrant, tcproutes::TcpRoute, tlsroutes::TlsRoute,
     udproutes::UdpRoute,
 };
+
+/// controller identity in every GatewayClass managed by weiche.
+pub const CONTROLLER_NAME: &str = "weiche.io/gateway-controller";
 
 /// register each watched kind once for both reflector setup and initial readiness.
 macro_rules! stores {
@@ -193,22 +196,17 @@ where
 }
 
 impl GatewayStores {
-    /// check whether the gateway has a live class managed by this installation.
-    pub fn manages(
-        &self,
-        gateway: &Gateway,
-        class_name: &str,
-        controller_name: &str,
-    ) -> bool {
+    /// check whether the gateway references a live class that weiche can serve.
+    pub fn manages(&self, gateway: &Gateway) -> bool {
         gateway.metadata.deletion_timestamp.is_none()
-            && gateway.spec.gateway_class_name == class_name
-            && self.gateway_classes.get(&ObjectRef::new(class_name)).is_some_and(
-                |class| {
-                    class.spec.controller_name == controller_name
+            && self
+                .gateway_classes
+                .get(&ObjectRef::new(&gateway.spec.gateway_class_name))
+                .is_some_and(|class| {
+                    class.spec.controller_name == CONTROLLER_NAME
                         && class.spec.parameters_ref.is_none()
                         && class.metadata.deletion_timestamp.is_none()
-                },
-            )
+                })
     }
 
     /// authorize a core resource reference using grants in the target namespace.

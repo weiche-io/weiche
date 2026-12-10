@@ -1,5 +1,4 @@
 //! read platform installation settings for gateway proxy workloads.
-use super::CONTROLLER_NAME;
 use anyhow::{Context, ensure};
 use k8s_openapi::api::core::v1::PodTemplateSpec;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
@@ -135,12 +134,8 @@ defaults! {
 defaults! {
     /// optional platform configuration shared by the controller and proxy workloads.
     Installation {
-        /// release instance name used to isolate multi-release workloads.
+        /// helm release instance label used to track gateway workloads.
         release: String = "weiche".into(),
-        /// the only gateway class managed by this installation.
-        gateway_class_name: String = "weiche".into(),
-        /// gateway class controller name matched by this controller.
-        controller_name: String = CONTROLLER_NAME.into(),
         /// coordination Lease name used for leader election.
         lease_name: String = "weiche-controller".into(),
         /// provisioner RoleBinding and ClusterRole name checked by proxies.
@@ -185,8 +180,6 @@ impl Settings {
         // a broken platform setting would affect every gateway managed by this controller.
         ensure!(
             !installation.release.is_empty()
-                && !installation.gateway_class_name.is_empty()
-                && !installation.controller_name.is_empty()
                 && !installation.lease_name.is_empty()
                 && !installation.provisioner_binding.is_empty()
                 && !installation.proxy_reader_binding.is_empty()
@@ -224,10 +217,6 @@ pub struct ProxySettings {
     pub gateway_name: String,
     /// identity of the Gateway that owns this workload.
     pub gateway_uid: String,
-    /// the gateway class managed by this installation.
-    pub gateway_class_name: String,
-    /// expected controller name of the gateway class.
-    pub controller_name: String,
     /// provisioner RoleBinding checked when serving the Gateway.
     pub provisioner_binding: String,
     /// local bind address for the Gateway's listeners.

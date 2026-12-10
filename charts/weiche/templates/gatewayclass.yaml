@@ -1,8 +1,0 @@
-{{- if .Values.gatewayClass.create }}
-apiVersion: gateway.networking.k8s.io/v1
-kind: GatewayClass
-metadata:
-  name: {{ include "weiche.gatewayClassName" . | quote }}
-spec:
-  controllerName: {{ .Values.gatewayClass.controllerName | quote }}
-{{- end }}

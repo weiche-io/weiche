@@ -15,10 +15,6 @@
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag | toString) -}}
 {{- end -}}
 
-{{- define "weiche.gatewayClassName" -}}
-{{- default (include "weiche.fullname" .) .Values.gatewayClass.name -}}
-{{- end -}}
-
 {{- define "weiche.controllerRole" -}}
 {{- printf "%s-gateway-controller" (include "weiche.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}

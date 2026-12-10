@@ -80,6 +80,7 @@ else
 	    --set "image.repository=$${image%:*}" --set "image.tag=$${image##*:}"
 endif
 	kubectl -n weiche-spec rollout status deployment/weiche --timeout=2m
+	kubectl apply -f test/gatewayclass.yaml
 	kubectl wait --for=condition=Accepted gatewayclass/weiche --timeout=2m
 	# keep docker cp on the node's root filesystem because kind mounts /tmp separately.
 	docker cp "$<" "$$node:/conformance.test"

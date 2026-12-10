@@ -84,11 +84,7 @@ async fn lead(
         let mut plans = Vec::new();
         let mut retry = false;
         for gateway in stores.gateways.state() {
-            if !stores.manages(
-                &gateway,
-                &options.gateway_class_name,
-                &options.controller_name,
-            ) {
+            if !stores.manages(&gateway) {
                 continue;
             }
             let allowed =
@@ -130,7 +126,7 @@ async fn lead(
             log!(warn, "could not authorize proxy readers", error = error.to_string());
             retry = true;
         }
-        if let Err(error) = update_status(client, stores, options, &plans).await {
+        if let Err(error) = update_status(client, stores, &plans).await {
             log!(warn, "could not update gateway status", error = error.to_string());
             retry = true;
         }
