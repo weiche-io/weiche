@@ -9,6 +9,7 @@ mod watch;
 mod worker;
 
 use super::affinity::{self, Affinity};
+use super::control::ProxySettings;
 use super::ir::GatewaySnapshot;
 use super::log;
 use super::metrics::{self, ProxyMetrics};
@@ -166,7 +167,7 @@ impl Drop for Threads {
 
 /// start the watch on Tokio, run worker zero locally and join the other compio workers.
 pub async fn run(
-    name: String,
+    settings: ProxySettings,
     policy: RuntimeConfig,
     placement: Placement,
 ) -> anyhow::Result<()> {
@@ -177,7 +178,6 @@ pub async fn run(
     let mut threads = Threads { stop, handles: Vec::new() };
     let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
     let metrics = ProxyMetrics::new(policy.workers.get());
-    let http3 = policy.quic.enabled;
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
     let metrics_admission = admission.clone();
@@ -204,7 +204,7 @@ pub async fn run(
             .enable_all()
             .build()
             .context("create control-plane Tokio runtime")?
-            .block_on(watch::run(name, http3, writer, state, watch_metrics, watch_stop))
+            .block_on(watch::run(settings, writer, state, watch_metrics, watch_stop))
     })?;
 
     let listeners = Arc::new(listeners);

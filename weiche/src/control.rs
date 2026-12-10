@@ -12,8 +12,11 @@ mod tls;
 
 use super::log;
 pub use compile::{CONTROLLER_NAME, Compiled, compile};
+pub use config::ProxySettings;
+pub use manifest::requested_addresses;
 pub use reconcile::run;
 pub use resolve::ResolveError;
+pub use service::Plan;
 
 use futures::{
     StreamExt,
@@ -27,7 +30,7 @@ use kube::{
     Api, Client, Resource, ResourceExt,
     runtime::{
         WatchStreamExt,
-        reflector::{self, Store},
+        reflector::{self, ObjectRef, Store},
         watcher,
     },
 };
@@ -47,22 +50,33 @@ macro_rules! stores {
         /// live, eventually consistent snapshots maintained by the reflectors.
         #[derive(Clone)]
         pub struct GatewayStores {
+            /// gateways in scope for this controller or proxy.
+            pub gateways: Store<Gateway>,
             $(#[doc = $doc] pub $field: Store<$kind>,)+
         }
 
         impl GatewayStores {
             /// wait for every reflector to publish its initial list.
             pub async fn wait_until_ready(&self) -> anyhow::Result<()> {
-                tokio::try_join!($(self.$field.wait_until_ready()),+)?;
+                tokio::try_join!(self.gateways.wait_until_ready(), $(self.$field.wait_until_ready()),+)?;
                 Ok(())
             }
         }
 
-        impl GatewayController {
-            /// create cluster-wide reflectors for the controller.
-            pub fn new(client: Client) -> Self {
+        impl GatewayWatch {
+            /// watch one gateway for a proxy or all gateways for the controller.
+            pub fn new(client: Client, gateway: Option<(&str, &str)>) -> Self {
                 let mut watches = Vec::new();
+                let config = watcher::Config::default();
+                let gateways = match gateway {
+                    Some((namespace, name)) => cache(
+                        Api::namespaced(client.clone(), namespace),
+                        config.fields(&format!("metadata.name={name}")), &mut watches,
+                    ),
+                    None => cache(Api::all(client.clone()), config, &mut watches),
+                };
                 let stores = GatewayStores {
+                    gateways,
                     $($field: cache(Api::all(client.clone()),
                         watcher::Config::default()$(.fields($selector))?, &mut watches),)+
                 };
@@ -75,8 +89,6 @@ macro_rules! stores {
 stores! {
     /// gateway classes used to identify owned gateways.
     gateway_classes: GatewayClass,
-    /// gateways that may own proxy workloads.
-    gateways: Gateway,
     /// watched routes for HTTP and HTTPS listeners.
     http_routes: HttpRoute,
     /// watched gRPC routes available for listener attachment.
@@ -103,15 +115,15 @@ stores! {
     endpoint_slices: EndpointSlice,
 }
 
-/// maintains resource caches for the reconciliation loop.
+/// maintains resource caches shared by controller and proxy reconciliation.
 /// uses reflectors directly because these watches have no per-object reconcile.
-pub struct GatewayController {
+pub struct GatewayWatch {
     /// resource stores shared with the compiler.
     stores: GatewayStores,
     /// watch streams that update the stores.
     watches: Vec<BoxStream<'static, ()>>,
 }
-impl GatewayController {
+impl GatewayWatch {
     /// clone the read handles for reconciliation.
     pub fn stores(&self) -> GatewayStores {
         self.stores.clone()
@@ -181,6 +193,24 @@ where
 }
 
 impl GatewayStores {
+    /// check whether the gateway has a live class managed by this installation.
+    pub fn manages(
+        &self,
+        gateway: &Gateway,
+        class_name: &str,
+        controller_name: &str,
+    ) -> bool {
+        gateway.metadata.deletion_timestamp.is_none()
+            && gateway.spec.gateway_class_name == class_name
+            && self.gateway_classes.get(&ObjectRef::new(class_name)).is_some_and(
+                |class| {
+                    class.spec.controller_name == controller_name
+                        && class.spec.parameters_ref.is_none()
+                        && class.metadata.deletion_timestamp.is_none()
+                },
+            )
+    }
+
     /// authorize a core resource reference using grants in the target namespace.
     pub fn permits(
         &self,

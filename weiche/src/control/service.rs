@@ -4,7 +4,6 @@ use super::{
         GatewaySnapshot, Listener, SocketRoutes, StreamListener, TlsSocket, Transport,
     },
     Compiled, GatewayStores, compile,
-    config::Settings,
 };
 use kube::ResourceExt;
 use std::{
@@ -36,6 +35,8 @@ pub struct Plan {
     pub addresses: Vec<(String, String)>,
     /// whether the workers have applied the desired revision.
     pub programmed: bool,
+    /// whether this gateway's owned proxy account is provisioned.
+    pub proxy_account: bool,
     /// whether the gateway is outside the deployment scope.
     pub denied: bool,
     /// whether the gateway requested unsupported infrastructure parameters.
@@ -52,9 +53,8 @@ pub struct Plan {
 
 impl Plan {
     /// start a plan for the observed gateway.
-    pub fn new(gateway: Arc<Gateway>, settings: &Settings) -> Self {
-        let denied =
-            !settings.namespaces.contains(&gateway.namespace().unwrap_or_default());
+    pub fn new(gateway: Arc<Gateway>, allowed: bool) -> Self {
+        let denied = !allowed;
         let invalid_parameters = !denied
             && gateway
                 .spec
@@ -72,6 +72,7 @@ impl Plan {
             gateway,
             addresses: vec![],
             programmed: false,
+            proxy_account: false,
             denied,
             invalid_parameters,
             unsupported_address,
@@ -139,12 +140,14 @@ impl Plan {
         snapshot
     }
 
+    /// check whether the gateway can own a proxy workload.
+    pub fn eligible(&self) -> bool {
+        !self.denied && !self.invalid_parameters && !self.unsupported_address
+    }
+
     /// check that the gateway is eligible and has at least one accepted listener.
     pub fn accepted(&self) -> bool {
-        !self.denied
-            && !self.invalid_parameters
-            && !self.unsupported_address
-            && self.listeners.iter().any(|l| l.accepted)
+        self.eligible() && self.listeners.iter().any(|l| l.accepted)
     }
 
     /// reserve supported listener ports even while a certificate or route is pending.

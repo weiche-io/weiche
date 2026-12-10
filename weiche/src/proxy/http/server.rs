@@ -75,12 +75,12 @@ impl Worker {
                 socket,
                 &mut rx,
                 &mut stream::empty::<()>(),
-                |(stream, peer), certs, permit, _| {
+                |accepted, certs, permit, _| {
                     let connection = worker.clone().serve(
                         binding.clone(),
                         certs.borrow().clone(),
-                        stream,
-                        peer,
+                        accepted,
+                        worker.proxy_protocol.get(),
                         permit,
                         connections.subscribe(),
                     );
@@ -101,8 +101,8 @@ impl Worker {
         self: Rc<Self>,
         listener: Rc<Binding>,
         certs: Rc<[Arc<ServerTls>]>,
-        stream: TcpStream,
-        peer: SocketAddr,
+        (mut stream, peer): (TcpStream, SocketAddr),
+        proxy_protocol: bool,
         permit: Permit,
         mut shutdown: watch::Receiver<bool>,
     ) {
@@ -118,6 +118,13 @@ impl Worker {
             );
             return;
         }
+        let peer = tokio::select! {
+            _ = shutdown.changed() => return,
+            result = tcp::client_addr(&mut stream, peer, proxy_protocol) => match result {
+                Ok(peer) => peer,
+                Err(_) => return,
+            },
+        };
         let (stream, h2, tls_listener) = if listener.tls {
             let (stream, selected) = tokio::select! {
                 _ = shutdown.changed() => return,

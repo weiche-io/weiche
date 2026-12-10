@@ -32,7 +32,7 @@ per-Gateway proxy workloads, then install the Helm chart:
 kubectl create namespace edge-gateways
 
 helm install weiche oci://ghcr.io/weiche-io/charts/weiche \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --namespace weiche-system --create-namespace \
   --set 'gatewayNamespaces={edge-gateways}'
 ```

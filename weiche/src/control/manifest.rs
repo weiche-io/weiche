@@ -1,18 +1,17 @@
 //! build the Kubernetes resources owned by a gateway.
 use super::{
-    super::ir::{
-        Transport,
-        wire::{CHUNK_KEY, MANIFEST_KEY, SNAPSHOT_KEY},
+    super::ir::Transport,
+    config::{
+        IpFamily, IpFamilyPolicy, ProxySettings, ServiceAddresses, ServiceSettings,
+        ServiceType, Settings,
     },
-    config::{IpFamily, IpFamilyPolicy, ServiceSettings, ServiceType, Settings},
     service::{GATEWAY_NAME, OWNER},
 };
 use anyhow::{Context, ensure};
 use k8s_openapi::{
-    ByteString,
     api::{
         apps::v1::{Deployment, DeploymentSpec},
-        core::v1::{Secret, Service, ServicePort, ServiceSpec},
+        core::v1::{Service, ServicePort, ServiceSpec},
         rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject},
     },
     apimachinery::pkg::{
@@ -36,8 +35,6 @@ fn nonempty<T>(values: impl ExactSizeIterator<Item = T>) -> Option<Vec<T>> {
 pub struct Target<'a> {
     /// gateway namespace hosting the provisioned resources.
     pub namespace: &'a str,
-    /// deterministic resource name (`weiche-gw-<uid>`).
-    pub name: &'a str,
     /// release instance label isolating multi-release ownership.
     pub instance: &'a str,
     /// controller ownerReference pointing back to the Gateway.
@@ -71,7 +68,7 @@ impl Target<'_> {
     /// identify an owned resource and attach its controller reference.
     fn metadata(&self, annotations: Tags) -> ObjectMeta {
         ObjectMeta {
-            name: Some(self.name.into()),
+            name: Some(self.owner.name.clone()),
             namespace: Some(self.namespace.into()),
             owner_references: Some(vec![self.owner.clone()]),
             ..self.template(Tags::new(), annotations)
@@ -85,35 +82,8 @@ impl Target<'_> {
         resource
     }
 
-    /// publish an inline gateway snapshot under the proxy's watched key.
-    pub fn snapshot(&self, payload: Vec<u8>) -> Secret {
-        Secret {
-            type_: Some("weiche.io/snapshot".into()),
-            data: Some(BTreeMap::from([(SNAPSHOT_KEY.into(), ByteString(payload))])),
-            ..self.owned()
-        }
-    }
-
-    /// publish a chunked snapshot index under the proxy's watched Secret.
-    pub fn snapshot_manifest(&self, manifest: Vec<u8>) -> Secret {
-        Secret {
-            type_: Some("weiche.io/snapshot".into()),
-            data: Some(BTreeMap::from([(MANIFEST_KEY.into(), ByteString(manifest))])),
-            ..self.owned()
-        }
-    }
-
-    /// publish one content-addressed snapshot chunk owned by this gateway.
-    pub fn snapshot_chunk(&self, name: &str, chunk: Vec<u8>) -> Secret {
-        let mut secret: Secret = self.owned();
-        secret.metadata.name = Some(name.into());
-        secret.type_ = Some("weiche.io/snapshot-chunk".into());
-        secret.data = Some(BTreeMap::from([(CHUNK_KEY.into(), ByteString(chunk))]));
-        secret
-    }
-
-    /// restrict proxy access to its snapshot, active chunks, report and provisioner binding.
-    pub fn role(&self, binding: &str, chunks: &[String]) -> Role {
+    /// allow the proxy to report readiness and check namespace authorization.
+    pub fn role(&self, binding: &str) -> Role {
         let rule = |group: &str, resource: &str, names: Vec<String>, verbs: &[&str]| {
             PolicyRule {
                 api_groups: Some(vec![group.into()]),
@@ -123,9 +93,8 @@ impl Target<'_> {
                 ..Default::default()
             }
         };
-        let mut rules = vec![
-            rule("", "secrets", vec![self.name.into()], &["get", "list", "watch"]),
-            rule("", "configmaps", vec![self.name.into()], &["patch"]),
+        let rules = vec![
+            rule("", "configmaps", vec![self.owner.name.clone()], &["patch"]),
             rule(
                 "rbac.authorization.k8s.io",
                 "rolebindings",
@@ -133,9 +102,6 @@ impl Target<'_> {
                 &["get"],
             ),
         ];
-        if !chunks.is_empty() {
-            rules.push(rule("", "secrets", chunks.to_vec(), &["get"]));
-        }
         Role {
             metadata: self.metadata(Tags::new()),
             rules: Some(rules),
@@ -149,11 +115,11 @@ impl Target<'_> {
             role_ref: RoleRef {
                 api_group: Some("rbac.authorization.k8s.io".into()),
                 kind: "Role".into(),
-                name: self.name.into(),
+                name: self.owner.name.clone(),
             },
             subjects: Some(vec![Subject {
                 kind: "ServiceAccount".into(),
-                name: self.name.into(),
+                name: self.owner.name.clone(),
                 namespace: Some(self.namespace.into()),
                 ..Default::default()
             }]),
@@ -165,8 +131,8 @@ impl Target<'_> {
         BTreeMap::from([(OWNER.into(), self.owner.uid.clone())])
     }
 
-    /// bind the platform pod template to this gateway's identity and snapshot.
-    pub fn deployment(&self, settings: &Settings) -> Deployment {
+    /// bind the platform pod template to this gateway's identity.
+    pub fn deployment(&self, settings: &Settings) -> anyhow::Result<Deployment> {
         let mut template = settings.pod_template.clone();
         let meta = template.metadata.get_or_insert_default();
         let gateway = self.template(
@@ -175,11 +141,27 @@ impl Target<'_> {
         );
         meta.labels = gateway.labels;
         meta.labels.get_or_insert_default().extend(self.selector());
-        meta.annotations = gateway.annotations;
+        let options = &settings.installation;
+        let proxy = ProxySettings {
+            gateway_name: self.owner.name.clone(),
+            gateway_uid: self.owner.uid.clone(),
+            gateway_class_name: options.gateway_class_name.clone(),
+            controller_name: options.controller_name.clone(),
+            provisioner_binding: options.provisioner_binding.clone(),
+            bind_address: settings.bind_address,
+            service: options.service.addresses.clone(),
+            http3: options.http3,
+            http3_port: settings.http3_port.filter(|_| options.http3),
+            metrics_port: settings.metrics_port,
+        };
+        // write the startup settings after merging gateway infrastructure annotations.
+        let mut annotations = gateway.annotations.unwrap_or_default();
+        annotations
+            .insert("weiche.io/proxy-config".into(), serde_json::to_string(&proxy)?);
+        meta.annotations = Some(annotations);
         template.spec.get_or_insert_default().service_account_name =
-            Some(self.name.into());
+            Some(self.owner.name.clone());
         let mut deployment: Deployment = self.owned();
-        deployment.metadata.name = Some(self.owner.name.clone());
         deployment.spec = DeploymentSpec {
             replicas: Some(settings.replicas),
             selector: LabelSelector {
@@ -189,10 +171,10 @@ impl Target<'_> {
             template,
             ..Default::default()
         };
-        deployment
+        Ok(deployment)
     }
 
-    /// expose listener ports with the installation's address and traffic policies.
+    /// expose listener ports through a Service named after the gateway.
     pub fn service(
         &self,
         ports: Vec<(Transport, u16)>,
@@ -212,10 +194,13 @@ impl Target<'_> {
                 }
             })
             .collect();
+        let addresses = &settings.addresses;
         let mut spec = ServiceSpec {
-            type_: Some(settings.r#type.as_str().into()),
-            ip_family_policy: Some(settings.ip_family_policy.as_str().into()),
-            ip_families: nonempty(settings.ip_families.iter().map(|f| f.as_str().into())),
+            type_: Some(addresses.typ.as_str().into()),
+            ip_family_policy: Some(addresses.ip_family_policy.as_str().into()),
+            ip_families: nonempty(
+                addresses.ip_families.iter().map(|f| f.as_str().into()),
+            ),
             external_traffic_policy: settings
                 .external_traffic_policy
                 .map(|p| p.as_str().into()),
@@ -224,7 +209,7 @@ impl Target<'_> {
             ..Default::default()
         };
         if let Some(first) = requested_ips.first() {
-            if settings.r#type == ServiceType::LoadBalancer {
+            if addresses.typ == ServiceType::LoadBalancer {
                 spec.load_balancer_ip = Some(first.to_string());
             } else {
                 spec.cluster_ip = Some(first.to_string());
@@ -248,7 +233,7 @@ fn ip_family(ip: IpAddr) -> IpFamily {
 /// validate and parse optional static IP addresses requested in `Gateway.spec.addresses`.
 pub fn requested_addresses(
     gateway: &Gateway,
-    service: &ServiceSettings,
+    service: &ServiceAddresses,
 ) -> anyhow::Result<Vec<IpAddr>> {
     let mut ips = Vec::new();
     for addr in gateway.spec.addresses.iter().flatten() {
@@ -268,7 +253,7 @@ pub fn requested_addresses(
         ips.push(ip);
     }
     let configured = &service.ip_families;
-    if service.r#type == ServiceType::LoadBalancer {
+    if service.typ == ServiceType::LoadBalancer {
         // loadBalancerIP carries one address, so report any extra request on the Gateway.
         ensure!(
             ips.len() <= 1,

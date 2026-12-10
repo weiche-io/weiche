@@ -1,13 +1,19 @@
+{{- $http3Port := .Values.proxy.http3.advertisedPort -}}
+{{- $metrics := .Values.proxy.metrics | default dict -}}
 {{- $settings := dict
     "release" .Release.Name
+    "gatewayClassName" (include "weiche.gatewayClassName" .)
     "controllerName" .Values.gatewayClass.controllerName
     "leaseName" (include "weiche.leaseName" .)
     "provisionerBinding" (include "weiche.provisionerRole" .)
+    "proxyReaderBinding" (include "weiche.proxyReaderBinding" .)
     "podTemplate" (include "weiche.proxyTemplate" . | fromYaml)
     "replicas" .Values.proxy.replicas
     "bindAddress" .Values.proxy.bindAddress
     "service" .Values.proxy.service
     "http3" .Values.proxy.http3.enabled
+    "http3Port" (ternary (int $http3Port) nil (ne $http3Port nil))
+    "metricsPort" (ternary (int $metrics.port) nil ($metrics.enabled | default false))
     "namespaces" (.Values.gatewayNamespaces | default (list .Release.Namespace) | uniq)
 -}}
 apiVersion: v1

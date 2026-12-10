@@ -1,7 +1,3 @@
-{{- define "weiche.name" -}}
-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
-{{- end -}}
-
 {{- define "weiche.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
@@ -29,6 +25,14 @@
 
 {{- define "weiche.provisionerRole" -}}
 {{- printf "%s-gateway-provisioner" (include "weiche.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "weiche.gatewayReaderRole" -}}
+{{- printf "%s-gateway-reader" (include "weiche.fullname" . | trunc 48 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "weiche.proxyReaderBinding" -}}
+{{- printf "%s-proxy-readers" (include "weiche.fullname" . | trunc 49 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "weiche.leaseName" -}}

@@ -1,11 +1,13 @@
 //! configure the workers and publish immutable gateway snapshots.
-use super::super::ir::{GatewaySnapshot, PublishedSnapshot, Revision};
+use super::super::{
+    control::ProxySettings,
+    ir::{GatewaySnapshot, PublishedSnapshot, Revision},
+};
 use anyhow::Context;
 use std::{
     env::{self, VarError},
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     num::{NonZeroU16, NonZeroUsize},
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -121,38 +123,27 @@ impl RuntimeConfig {
         }
     }
 
-    /// load process policy from the proxy environment.
-    pub fn from_env() -> anyhow::Result<Self> {
-        let workers =
-            setting("WEICHE_WORKERS", "WEICHE_WORKERS must be a positive integer")?;
+    /// apply the startup configuration and the optional worker count override.
+    pub fn for_proxy(settings: &ProxySettings) -> anyhow::Result<Self> {
         // leave a CPU's worth of parallelism for logging and metrics, even when quota
         // limits available parallelism more than the affinity mask does.
-        let mut config = Self::new(match workers {
-            Some(count) => count,
-            None => NonZeroUsize::new(std::thread::available_parallelism()?.get() - 1)
-                .unwrap_or(NonZeroUsize::MIN),
-        });
-        config.quic.enabled = match env::var("WEICHE_HTTP3").as_deref() {
-            Ok("true" | "1") => true,
-            Ok("false" | "0") | Err(VarError::NotPresent) => false,
-            _ => anyhow::bail!("WEICHE_HTTP3 must be true, 1, false or 0"),
+        let workers = match env::var("WEICHE_WORKERS") {
+            Ok(value) => {
+                value.parse().context("WEICHE_WORKERS must be a positive integer")?
+            }
+            Err(VarError::NotPresent) => {
+                NonZeroUsize::new(std::thread::available_parallelism()?.get() - 1)
+                    .unwrap_or(NonZeroUsize::MIN)
+            }
+            Err(error) => return Err(error.into()),
         };
-        config.quic.advertised_port =
-            setting("WEICHE_HTTP3_PORT", "invalid WEICHE_HTTP3_PORT")?;
-        config.metrics_addr = super::super::metrics::listen_addr()?;
+        let mut config = Self::new(workers);
+        config.quic.enabled = settings.http3;
+        config.quic.advertised_port = settings.http3_port;
+        config.metrics_addr = settings
+            .metrics_port
+            .map(|port| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port.get()));
         Ok(config)
-    }
-}
-
-/// parse an optional numeric setting, preserving errors for non-unicode values.
-fn setting<T: FromStr>(name: &str, invalid: &'static str) -> anyhow::Result<Option<T>>
-where
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    match env::var(name) {
-        Ok(value) => Ok(Some(value.parse().context(invalid)?)),
-        Err(VarError::NotPresent) => Ok(None),
-        Err(error) => Err(error.into()),
     }
 }
 

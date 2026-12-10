@@ -1,0 +1,33 @@
+{{- $metricsEnabled := or .Values.controller.metrics.enabled .Values.proxy.metrics.enabled -}}
+{{- if and .Values.monitoring.podMonitor.enabled $metricsEnabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PodMonitor") -}}
+{{- $job := index ((.Files.Get "prometheus/weiche.yaml" | fromYaml).scrape_configs) 0 -}}
+{{- $fields := dict "source_labels" "sourceLabels" "target_label" "targetLabel" -}}
+{{- $relabelings := list (dict "targetLabel" "job" "replacement" $job.job_name) -}}
+{{- range $raw := $job.relabel_configs -}}
+  {{- /* The operator already attaches namespace and pod labels. */ -}}
+  {{- if not (has $raw.target_label (list "namespace" "pod")) -}}
+    {{- $rule := dict -}}
+    {{- range $key, $value := $raw -}}
+      {{- $_ := set $rule (default $key (get $fields $key)) $value -}}
+    {{- end -}}
+    {{- $relabelings = append $relabelings $rule -}}
+  {{- end -}}
+{{- end -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "weiche.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  {{- with .Values.monitoring.podMonitor.labels }}
+  labels: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    matchNames: {{- uniq (prepend (default (list) .Values.gatewayNamespaces) .Release.Namespace) | toYaml | nindent 6 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  podMetricsEndpoints:
+    - port: metrics
+      relabelings: {{- toYaml $relabelings | nindent 8 }}
+{{- end }}

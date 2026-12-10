@@ -2,7 +2,9 @@
 use anyhow::{Context, bail};
 use mimalloc::MiMalloc;
 use weiche::{
-    affinity, control, log, logging,
+    affinity,
+    control::{self, ProxySettings},
+    log, logging,
     proxy::{self, Placement, config::RuntimeConfig},
 };
 
@@ -25,8 +27,9 @@ fn main() -> anyhow::Result<()> {
                 .build()?
                 .block_on(control::run())
         }
-        [role, resource] if role == "proxy" => {
-            let runtime = RuntimeConfig::from_env()?;
+        [role] if role == "proxy" => {
+            let settings = ProxySettings::load()?;
+            let runtime = RuntimeConfig::for_proxy(&settings)?;
             let placement = Placement::detect(runtime.workers)?;
             let cpu = placement.worker_cpu(0);
             affinity::pin(cpu)?;
@@ -40,9 +43,9 @@ fn main() -> anyhow::Result<()> {
                 background_cpu = placement.background_cpu(),
                 driver = format!("{:?}", io.driver_type())
             );
-            io.block_on(proxy::run(resource.clone(), runtime, placement))
+            io.block_on(proxy::run(settings, runtime, placement))
         }
         [role] if role == "ready" => proxy::ready(),
-        _ => bail!("usage: weiche controller | proxy <gateway-resource-name> | ready"),
+        _ => bail!("usage: weiche controller | proxy | ready"),
     }
 }

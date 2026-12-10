@@ -10,6 +10,7 @@ imagePullSecrets: []
 
 gatewayClass:
   create: true
+  # The class managed by this release, even when create is false.
   # Empty defaults to the release fullname (for example "weiche").
   name: ""
   controllerName: weiche.io/gateway-controller
@@ -17,6 +18,14 @@ gatewayClass:
 # Existing, platform-controlled namespaces where proxies and their TLS material may run.
 # An empty list selects the release namespace. Pull secrets must exist in each namespace.
 gatewayNamespaces: []
+
+monitoring:
+  dashboard:
+    enabled: true
+  podMonitor:
+    # Disable when the same Prometheus already loads prometheus/weiche.yaml.
+    enabled: true
+    labels: {}
 
 controller:
   replicas: 1

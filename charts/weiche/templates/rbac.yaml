@@ -1,6 +1,8 @@
 {{- $fullname := include "weiche.fullname" . -}}
 {{- $controllerRole := include "weiche.controllerRole" . -}}
 {{- $provisionerRole := include "weiche.provisionerRole" . -}}
+{{- $readerRole := include "weiche.gatewayReaderRole" . -}}
+{{- $proxyReaders := include "weiche.proxyReaderBinding" . -}}
 {{- $electionRole := include "weiche.electionRole" . -}}
 {{- $leaseName := include "weiche.leaseName" . -}}
 apiVersion: v1
@@ -12,23 +14,53 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ $controllerRole | quote }}
+  name: {{ $readerRole | quote }}
 rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gatewayclasses, gateways, httproutes, grpcroutes, tcproutes, tlsroutes, udproutes, referencegrants, backendtlspolicies]
-    verbs: [get, list, watch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gatewayclasses/status, gateways/status, httproutes/status, grpcroutes/status, tcproutes/status, tlsroutes/status, udproutes/status, backendtlspolicies/status]
-    verbs: [get, patch]
+    verbs: [list, watch]
   - apiGroups: ['']
-    resources: [services, namespaces]
-    verbs: [get, list, watch]
-  - apiGroups: ['']
-    resources: [configmaps, secrets]
+    resources: [services, namespaces, configmaps, secrets]
     verbs: [list, watch]
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
-    verbs: [get, list, watch]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $readerRole | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $readerRole | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $fullname | quote }}
+    namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $proxyReaders | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $readerRole | quote }}
+# The controller reconciles the proxy ServiceAccount subjects.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $controllerRole | quote }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses/status, gateways/status, httproutes/status, grpcroutes/status, tcproutes/status, tlsroutes/status, udproutes/status, backendtlspolicies/status]
+    verbs: [get, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterrolebindings]
+    resourceNames: [{{ $proxyReaders | quote }}]
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -77,7 +109,7 @@ metadata:
   name: {{ $provisionerRole | quote }}
 rules:
   - apiGroups: ['']
-    resources: [services, secrets, configmaps, serviceaccounts]
+    resources: [services, configmaps, serviceaccounts]
     verbs: [get, create, patch, delete]
   - apiGroups: [apps]
     resources: [deployments]

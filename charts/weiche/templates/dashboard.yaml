@@ -1,0 +1,12 @@
+{{- if .Values.monitoring.dashboard.enabled -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-dashboard" (include "weiche.fullname" .) | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    grafana_dashboard: "1"
+data:
+  weiche.json: |
+    {{- .Files.Get "grafana/weiche.json" | nindent 4 }}
+{{- end }}
