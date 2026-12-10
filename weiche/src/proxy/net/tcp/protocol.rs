@@ -1,42 +1,110 @@
-//! consume a required PROXY protocol header without reading application bytes.
+//! detect and consume an optional PROXY header without reading application bytes.
+use super::PROXY_HEADER_TIMEOUT;
 use compio::{
     BufResult,
     buf::{IntoInner, IoBufExt},
+    driver::{
+        ToSharedFd,
+        op::{Interest, PollOnce},
+    },
     io::AsyncReadExt,
     net::TcpStream,
+    runtime::{
+        submit,
+        time::{timeout, timeout_at},
+    },
 };
 use std::{
     io,
+    mem::DropGuard,
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    os::fd::AsRawFd,
+    time::{Duration, Instant},
 };
 
+/// identifying bytes before the v1 address family.
+const V1_SIGNATURE: &[u8] = b"PROXY ";
 /// maximum v1 line length including its CRLF.
 const V1_MAX: usize = 107;
-/// bytes after the first CR in the v2 signature.
-const V2_SIGNATURE_TAIL: [u8; 11] = *b"\n\r\n\0\r\nQUIT\n";
+/// the complete v2 signature.
+const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
 
 /// report a malformed PROXY header.
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid PROXY protocol header")
 }
 
-/// read either supported version, using the socket peer for addressless headers.
-pub async fn read(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketAddr> {
-    let BufResult(result, [first]) = stream.read_exact([0; 1]).await;
-    result?;
-    // only the two protocol signatures can start a connection on this listener.
-    match first {
-        b'P' => read_v1(stream, peer).await,
-        b'\r' => read_v2(stream, peer).await,
-        _ => Err(invalid()),
+/// keep the socket peer when no complete PROXY signature is found.
+pub async fn read(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    first_byte_timeout: Duration,
+) -> io::Result<SocketAddr> {
+    let deadline = Instant::now() + PROXY_HEADER_TIMEOUT;
+    let Ok(BufResult(count, mut bytes)) =
+        timeout(first_byte_timeout, stream.peek([0; V2_SIGNATURE.len()])).await
+    else {
+        return Ok(peer);
+    };
+    let mut used = count?;
+    let signature = match bytes[..used].first() {
+        Some(b'P') => V1_SIGNATURE,
+        Some(b'\r') => V2_SIGNATURE,
+        _ => return Ok(peer),
+    };
+
+    while used < signature.len() && signature.starts_with(&bytes[..used]) {
+        // peek leaves the old bytes readable. wait for one more byte or EOF.
+        // restore the watermark before the application reads from the socket.
+        set_low_water(stream, used as libc::c_int + 1)?;
+        let _restore = DropGuard::new(&*stream, |stream| {
+            let _ = set_low_water(stream, 1);
+        });
+        let readable = PollOnce::new(stream.to_shared_fd(), Interest::Readable);
+        let Ok(BufResult(result, _)) = timeout_at(deadline, submit(readable)).await
+        else {
+            return Ok(peer);
+        };
+        result?;
+        let BufResult(count, peeked) = stream.peek(bytes).await;
+        bytes = peeked;
+        let count = count?;
+        // a readable socket without additional bytes has reached EOF.
+        if count <= used {
+            return Ok(peer);
+        }
+        used = count;
     }
+    if !bytes[..used].starts_with(signature) {
+        return Ok(peer);
+    }
+    // a recognized signature commits the connection to parsing its header.
+    match signature {
+        V1_SIGNATURE => timeout_at(deadline, read_v1(stream, peer)).await,
+        _ => timeout_at(deadline, read_v2(stream, peer)).await,
+    }
+    .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+/// set the Linux TCP receive watermark used by readiness polling.
+fn set_low_water(stream: &TcpStream, size: libc::c_int) -> io::Result<()> {
+    // safety: stream owns the live fd and the argument is a full socket option int.
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVLOWAT,
+            (&raw const size).cast(),
+            size_of_val(&size) as libc::socklen_t,
+        )
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// peek for CRLF so bytes following a v1 header remain on the socket.
 async fn read_v1(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketAddr> {
     let mut line = [0; V1_MAX];
-    line[0] = b'P';
-    let mut used = 1;
+    let mut used = 0;
     // a header without CRLF within the protocol's length limit is malformed.
     while used < line.len() {
         let BufResult(result, peeked) = stream.peek(line.slice(used..)).await;
@@ -63,7 +131,7 @@ async fn read_v1(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketA
 /// decode the v1 signature, addresses and ports using the declared family.
 fn parse_v1(line: &[u8], peer: SocketAddr) -> Option<SocketAddr> {
     // the wire format requires this signature and a complete CRLF terminator.
-    let line = line.strip_prefix(b"PROXY ")?.strip_suffix(b"\r\n")?;
+    let line = line.strip_prefix(V1_SIGNATURE)?.strip_suffix(b"\r\n")?;
     let mut fields = line.split(|&byte| byte == b' ');
     let family = fields.next()?;
     // v1 defines any bytes after UNKNOWN as opaque connection information.
@@ -95,13 +163,9 @@ fn parse_port(raw: &[u8]) -> Option<u16> {
 
 /// read the v2 address block and discard any remaining header bytes.
 async fn read_v2(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketAddr> {
-    let BufResult(result, [signature @ .., command, family, high, low]) =
-        stream.read_exact([0; 15]).await;
+    let BufResult(result, [.., command, family, high, low]) =
+        stream.read_exact([0; 16]).await;
     result?;
-    // the fixed header must match the binary v2 signature before using its length.
-    if signature != V2_SIGNATURE_TAIL {
-        return Err(invalid());
-    }
     // the LOCAL command and recognized non-TCP families use the socket peer.
     let address_size = match (command, family) {
         (0x20, _) | (0x21, 0x00) => 0,
@@ -133,7 +197,7 @@ async fn read_v2(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketA
     };
     let mut remaining = length - consumed;
     // v2 permits skipping TLVs, and a fixed buffer bounds memory for large headers.
-    let mut scratch = [0; 1024];
+    let mut scratch = vec![0; remaining.min(1024)];
     while remaining != 0 {
         let count = remaining.min(scratch.len());
         let BufResult(result, discarded) =

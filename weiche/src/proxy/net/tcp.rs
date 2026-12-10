@@ -22,20 +22,22 @@ use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 /// bound the time a PROXY header can hold a downstream admission permit.
-const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+/// give a TCP peer time to send a header before connecting to a server-first backend.
+pub const SERVER_FIRST_PROBE: Duration = Duration::from_millis(250);
 
 /// prepare a downstream TCP stream and return its effective client address.
 pub async fn client_addr(
     stream: &mut TcpStream,
     peer: SocketAddr,
     proxy_protocol: bool,
+    first_byte_timeout: Duration,
 ) -> io::Result<SocketAddr> {
     if !proxy_protocol {
         return Ok(peer);
     }
-    timeout(PROXY_HEADER_TIMEOUT, protocol::read(stream, peer))
+    protocol::read(stream, peer, first_byte_timeout)
         .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         .inspect_err(|error| {
             log!(
                 debug,
@@ -51,6 +53,7 @@ pub fn serve<T: 'static>(
     worker: &Rc<Worker>,
     socket: TcpListener,
     mut routes: watch::Receiver<T>,
+    first_byte_timeout: Duration,
     forward: impl AsyncFn(TcpStream, watch::Receiver<T>, &RuntimeConfig) -> io::Result<()>
     + 'static,
 ) -> Task {
@@ -69,7 +72,10 @@ pub fn serve<T: 'static>(
                 let proxy_protocol = worker.proxy_protocol.get();
                 tasks.push(async move {
                     let _permit = permit;
-                    if client_addr(&mut client, peer, proxy_protocol).await.is_ok() {
+                    if client_addr(&mut client, peer, proxy_protocol, first_byte_timeout)
+                        .await
+                        .is_ok()
+                    {
                         let _ = forward(client, routes, config).await;
                     }
                 });

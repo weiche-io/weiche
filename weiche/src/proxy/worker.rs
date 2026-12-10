@@ -134,7 +134,8 @@ impl Listeners {
             |address, socket| {
                 let listener = tcp::listen(address, &worker.runtime.tcp, worker.id)?;
                 let (tx, rx) = watch::channel(socket.clone());
-                Ok((tx, tcp::serve(worker, listener, rx, tcp::passthrough)))
+                let probe = tcp::PROXY_HEADER_TIMEOUT;
+                Ok((tx, tcp::serve(worker, listener, rx, probe, tcp::passthrough)))
             },
             |address, error| {
                 log!(
@@ -156,7 +157,8 @@ impl Listeners {
                     Transport::Tcp => {
                         let listener =
                             tcp::listen(address, &worker.runtime.tcp, worker.id)?;
-                        tcp::serve(worker, listener, rx, tcp::forward)
+                        let probe = tcp::SERVER_FIRST_PROBE;
+                        tcp::serve(worker, listener, rx, probe, tcp::forward)
                     }
                     Transport::Udp => {
                         let listener =
