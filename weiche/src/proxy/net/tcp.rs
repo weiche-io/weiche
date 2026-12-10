@@ -1,4 +1,7 @@
-//! relay opaque TCP and TLS passthrough connections with bidirectional half-close.
+//! accept Gateway TCP connections and relay streams with bidirectional half-close.
+mod protocol;
+
+use super::super::super::log;
 use super::super::{
     super::ir::{StreamRoute, TlsSocket},
     admission::Permit,
@@ -15,8 +18,33 @@ use compio::{
     tls::rustls::pki_types::DnsName,
 };
 use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
-use std::{io, net::SocketAddr, rc::Rc, sync::Arc};
+use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use tokio::sync::watch;
+
+/// bound the time a PROXY header can hold a downstream admission permit.
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// prepare a downstream TCP stream and return its effective client address.
+pub async fn client_addr(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    proxy_protocol: bool,
+) -> io::Result<SocketAddr> {
+    if !proxy_protocol {
+        return Ok(peer);
+    }
+    timeout(PROXY_HEADER_TIMEOUT, protocol::read(stream, peer))
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .inspect_err(|error| {
+            log!(
+                debug,
+                "proxy protocol header failed",
+                peer = peer.to_string(),
+                error = error.to_string()
+            );
+        })
+}
 
 /// serve a stream socket and keep the worker resources alive in its accept loop.
 pub fn serve<T: 'static>(
@@ -34,11 +62,16 @@ pub fn serve<T: 'static>(
             socket,
             &mut routes,
             &mut connections,
-            |(client, _), routes, permit, tasks| {
-                let connection = forward(client, routes.clone(), &worker.runtime);
+            |(mut client, peer), routes, permit, tasks| {
+                let routes = routes.clone();
+                let forward = &forward;
+                let config = &worker.runtime;
+                let proxy_protocol = worker.proxy_protocol.get();
                 tasks.push(async move {
                     let _permit = permit;
-                    let _ = connection.await;
+                    if client_addr(&mut client, peer, proxy_protocol).await.is_ok() {
+                        let _ = forward(client, routes, config).await;
+                    }
                 });
             },
         )

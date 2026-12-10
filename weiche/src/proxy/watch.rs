@@ -24,6 +24,10 @@ use tokio::sync::watch;
 /// readiness marker containing the last applied local revision.
 const READY: &str = "/run/weiche/ready";
 
+/// annotation opting all TCP listeners on a Gateway into PROXY protocol v1 and v2.
+/// enabled listeners must be reachable only by trusted proxies.
+const PROXY_PROTOCOL: &str = "weiche.io/proxy-protocol";
+
 /// kubelet exec probe, including the applied local revision for diagnostics.
 pub fn ready() -> anyhow::Result<()> {
     println!("{}", fs::read_to_string(READY).context("listeners pending")?);
@@ -145,6 +149,12 @@ pub async fn run(
                 let mut plan = Plan::new(gateway, true);
                 if plan.eligible() {
                     snapshot = plan.compile(&stores, settings.bind_address);
+                    // only an explicit opt-in lets peers supply their own connection identity.
+                    snapshot.proxy_protocol = plan
+                        .gateway
+                        .annotations()
+                        .get(PROXY_PROTOCOL)
+                        .is_some_and(|value| value == "true");
                 }
             }
             if snapshot.is_empty() {

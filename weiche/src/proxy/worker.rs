@@ -17,6 +17,7 @@ use super::{
 use compio::runtime::time::sleep;
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, btree_map::Entry},
     io,
     net::SocketAddr,
@@ -56,6 +57,8 @@ pub struct Worker {
     pub id: usize,
     /// immutable timeouts, worker count and HTTP/3 policy.
     pub runtime: Arc<RuntimeConfig>,
+    /// current Gateway policy captured at TCP connection admission.
+    pub proxy_protocol: Cell<bool>,
     /// connection and flow budget shared with the other workers.
     pub admission: Arc<Admission>,
     /// datagram reservations and status reports for the group.
@@ -93,6 +96,7 @@ impl Listeners {
     ) -> anyhow::Result<bool> {
         worker.server.service.apply(&snapshot)?;
         let gateway = &snapshot.gateway;
+        worker.proxy_protocol.set(gateway.proxy_protocol);
         retain(&mut self.http, &gateway.sockets, |http, socket| {
             http.reload(&socket.listener)
         });
@@ -320,7 +324,14 @@ pub async fn run(
     let snapshot = config.borrow_and_update().clone();
     let service = ProxyService::new(snapshot, &runtime, metrics)?;
     let server = Server::new(service, &runtime);
-    let worker = Rc::new(Worker { id, runtime, admission, group, server });
+    let worker = Rc::new(Worker {
+        id,
+        runtime,
+        proxy_protocol: Cell::default(),
+        admission,
+        group,
+        server,
+    });
     let mut listeners = Listeners::default();
     let stopping = stopped(stop);
     tokio::pin!(stopping);
