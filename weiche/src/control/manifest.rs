@@ -131,8 +131,12 @@ impl Target<'_> {
         BTreeMap::from([(OWNER.into(), self.owner.uid.clone())])
     }
 
-    /// bind the platform pod template to this gateway's identity.
-    pub fn deployment(&self, settings: &Settings) -> anyhow::Result<Deployment> {
+    /// bind the platform pod template and desired replica count to this gateway's identity.
+    pub fn deployment(
+        &self,
+        settings: &Settings,
+        replicas: i32,
+    ) -> anyhow::Result<Deployment> {
         let mut template = settings.pod_template.clone();
         let meta = template.metadata.get_or_insert_default();
         let gateway = self.template(
@@ -161,7 +165,7 @@ impl Target<'_> {
             Some(self.owner.name.clone());
         let mut deployment: Deployment = self.owned();
         deployment.spec = DeploymentSpec {
-            replicas: Some(settings.replicas),
+            replicas: Some(replicas),
             selector: LabelSelector {
                 match_labels: Some(self.selector()),
                 ..Default::default()

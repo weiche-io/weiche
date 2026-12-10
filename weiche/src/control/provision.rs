@@ -158,7 +158,9 @@ pub async fn reconcile(
         target.role_binding(),
     );
     plan.proxy_account = true;
-    apply!(target.deployment(settings)?);
+    // keep the workload definition and Service address while no listener can be bound.
+    let replicas = if snapshot.is_empty() { 0 } else { settings.replicas };
+    apply!(target.deployment(settings, replicas)?);
     let Some(ips) = requested_ips else { return Ok(()) };
     let ports = plan.ports(options.http3);
     if !ports.is_empty() {
