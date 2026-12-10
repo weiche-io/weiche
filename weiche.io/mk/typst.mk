@@ -1,10 +1,10 @@
 TYPST          ?= typst
-TYPST_CMD      := $(TYPST) c --root . --font-path .fonts --features html
+TYPST_CMD      := $(TYPST) c --root $(SITE) --font-path $(SITE)/.fonts --features html
 TYPSTYLE       ?= typstyle
 TYPSTYLE_FLAGS := --wrap-text -t 2 -l 80
 
-TYP_SRCS   := $(wildcard *.typ) $(shell find src -type f -name '*.typ' | sort)
-SITE_TMPLS := page.typ meta.typ diagram.typ build/nav.typ $(TYPST_FONTS)
+TYP_SRCS   := $(wildcard $(SITE)/*.typ) $(shell find $(SITE_SRC) -type f -name '*.typ' | sort)
+SITE_TMPLS := $(addprefix $(SITE)/,page.typ meta.typ diagram.typ) $(SITE_BUILD)/nav.typ $(TYPST_FONTS)
 
 .PHONY: fmt lint
 
@@ -16,16 +16,15 @@ lint:
 	$(call log,LINT,typstyle)
 	$(Q)$(TYPSTYLE) --diff $(TYPSTYLE_FLAGS) $(TYP_SRCS)
 
-build/index.html: src/index.typ $(SITE_TMPLS)
+$(SITE_BUILD)/index.html: $(SITE_SRC)/index.typ $(SITE_TMPLS)
 	$(call log,TYP,$<)
-	$(Q)$(MKDIR_P) $(@D)
-	$(Q)$(call run,$(TYPST_CMD) --input src=$< $< $@)
+	$(Q)$(call run,$(TYPST_CMD) --input src=src/index.typ $< $@)
 ifeq ($(MINIFY),y)
 	$(call log,MINI,$@)
 	$(Q)$(call run,$(MINIFY_CMD) -o $@ $@)
 endif
 
-build/%/index.html: build/%/index.typ $(SITE_TMPLS)
+$(SITE_BUILD)/%/index.html: $(SITE_BUILD)/%/index.typ $(SITE_TMPLS)
 	$(call log,TYP,$<)
 	$(Q)$(call run,$(TYPST_CMD) --input src=src/$*/index.typ $< $@)
 ifeq ($(MINIFY),y)
