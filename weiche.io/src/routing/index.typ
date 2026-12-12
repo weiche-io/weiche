@@ -134,8 +134,9 @@ metadata:
 ```
 
 The setting applies to new HTTP, HTTPS, TLS passthrough and raw TCP connections.
-Weiche consumes the header before processing the application stream. For HTTP
-access logs, a TCP4 or TCP6 source becomes `ClientAddr`. Direct connections
+Weiche consumes the header before processing the application stream. For HTTP, a
+TCP4 or TCP6 source becomes `ClientAddr` in the access log. Weiche appends the
+effective client IP to the upstream `X-Forwarded-For` chain. Direct connections
 without a header keep their socket peer and application bytes. The same peer
 address is used for v1 `UNKNOWN` and v2 `LOCAL`.
 
@@ -152,14 +153,20 @@ wildcard suffix).
 
 == Matching
 
-Each rule supports any combination of match predicates:
+A rule matches when any entry in `matches` succeeds. All predicates within that
+entry must match. For a given hostname, Weiche prefers exact paths, then the
+longest matching segment prefix, then regexes. A method match, more header
+predicates and more query predicates break ties in that order.
 
 - *Path*: `PathPrefix` (default `/`), `Exact`, or `RegularExpression` (Rust
-  regex syntax, checked when compiling the rule).
-- *Method*: `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`,
-  `TRACE`, `PATCH`.
+  regex syntax, checked when compiling the rule). A prefix of `/api` matches
+  `/api/orders` and excludes `/apiv2`.
+- *Method* — match methods such as `GET` or `POST`. The proxy returns `501` for
+  `CONNECT` before route selection.
 - *Headers* and *query parameters*: `Exact` or `RegularExpression`. When a match
-  lists duplicate header or query parameter names, the first entry wins.
+  lists duplicate header or query parameter names, the first entry wins. Weiche
+  compares header names case-insensitively. It decodes query parameters and uses
+  the first value for each case-sensitive name.
 
 == Filters and traffic splitting
 
@@ -295,6 +302,12 @@ spec:
 to upstream Kubernetes `Service`s over HTTP/2 (either cleartext `h2c` or HTTP/2
 over TLS when paired with a `BackendTLSPolicy`).
 
+Weiche recognizes native gRPC as an HTTP/2 or HTTP/3 POST with content type
+`application/grpc`, optionally with a codec suffix such as `+proto`. A host with
+a matching GRPCRoute hostname uses the gRPC routing table for these requests. An
+unmatched RPC returns `grpc-status: 12`. Hosts with only HTTPRoutes use HTTP
+matching.
+
 - Match by gRPC `method.service` and/or `method.method` using `Exact` or
   `RegularExpression`, plus request `headers`.
 - Apply `RequestHeaderModifier` and `ResponseHeaderModifier` filters on rules
@@ -349,7 +362,10 @@ spec:
         mode: Passthrough
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: security
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: TLSRoute
@@ -385,6 +401,69 @@ on the Service port for a UDP backend.
 - *`UDPRoute`*: relays UDP datagrams to weighted backend endpoints and tracks
   per-client return flows so backend replies return to the originating client.
   Idle UDP flows expire after 30 seconds.
+
+The following Gateway exposes DNS over both transports on port 53. The
+`resolver` Service in `data` needs two named ports, one TCP and one UDP, both
+numbered 53. Each route selects its listener by name.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: dns
+  namespace: edge-gateways
+spec:
+  gatewayClassName: weiche
+  listeners:
+    - name: dns-tcp
+      protocol: TCP
+      port: 53
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+    - name: dns-udp
+      protocol: UDP
+      port: 53
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata:
+  name: dns
+  namespace: data
+spec:
+  parentRefs:
+    - name: dns
+      namespace: edge-gateways
+      sectionName: dns-tcp
+  rules:
+    - backendRefs:
+        - name: resolver
+          port: 53
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata:
+  name: dns
+  namespace: data
+spec:
+  parentRefs:
+    - name: dns
+      namespace: edge-gateways
+      sectionName: dns-udp
+  rules:
+    - backendRefs:
+        - name: resolver
+          port: 53
+```
 
 = Upstream TLS with BackendTLSPolicy <backend-tls>
 
