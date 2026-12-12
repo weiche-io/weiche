@@ -109,7 +109,11 @@
     html.body({
       html.a(class: "skip", href: "#main")[Skip to content]
       banner(root, path)
-      html.main(id: "main", body)
+      html.main(
+        id: "main",
+        class: if path == "" { "home" } else { "docs" },
+        body,
+      )
       footer(root, path)
     })
   })

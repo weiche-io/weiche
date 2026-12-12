@@ -146,23 +146,29 @@ header [aria-current] { box-shadow: 0 2px var(--orange); }
   }
 }
 
-/* documentation */
-main:has(article) {
+.home small, #contents, .breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font: 600 0.77rem/1.5 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+/* documentation layout */
+.docs {
   padding-top: clamp(2rem, 5vw, 4rem);
 }
 
 .breadcrumb a:not(:hover) { color: var(--link); }
 .breadcrumb a:hover { text-decoration: none; }
 
-.breadcrumb span:first-of-type {
-  color: var(--orange);
-}
+.breadcrumb span[aria-hidden] { color: var(--orange); }
 
-main:has(article) h1 {
-  margin-top: 1rem;
-}
+.docs h1 { margin-top: 1rem; }
 
-main:has(article) header p {
+.docs header p {
   color: var(--muted);
   max-width: 45rem;
   margin-bottom: 2.3rem;
@@ -179,23 +185,18 @@ aside {
   line-height: 1.5;
 }
 
-#contents {
-  margin: 0 0 1rem;
-}
+#contents { margin: 0 0 1rem; }
 
 @media (min-width: 62rem) {
-  main:has(article) {
+  .docs {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 15rem;
     column-gap: clamp(3rem, 6vw, 5rem);
   }
 
-  article {
-    grid-column: 1;
-  }
-
   aside {
-    grid-area: 1 / 2 / 3 / 3;
+    grid-column: 2;
+    grid-row: 1 / span 2;
     position: sticky;
     align-self: start;
     top: 2rem;
@@ -212,18 +213,14 @@ aside {
   }
 }
 
+/* article sections and permalinks */
 article h2 {
   padding-top: 2rem;
   border-top: var(--rule);
 }
 
-article h2:not(:first-child) {
-  margin-top: 3.2rem;
-}
-
-article h3 {
-  margin: 2.25rem 0 1rem;
-}
+article h2:not(:first-child) { margin-top: 3.2rem; }
+article h3 { margin: 2.25rem 0 1rem; }
 
 article :is(h2, h3) a {
   color: inherit;
@@ -245,36 +242,30 @@ article :target a::after {
   opacity: 1;
 }
 
-article :is(ul, ol) {
-  padding-left: 1.4rem;
-}
+article :is(ul, ol) { padding-left: 1.4rem; }
 
 article li {
   padding-left: 0.25rem;
   margin: 0.5rem 0;
 }
 
-article li::marker {
-  color: var(--rust);
-}
+article li::marker { color: var(--rust); }
 
-article :is(pre, table) {
+/* keep wide content scrollable within the reading column. */
+pre, table, figure {
+  overflow-x: auto;
   margin: 1.5rem 0;
 }
 
-article table {
-  font-size: 0.95rem;
-  line-height: 1.55;
-}
+pre, table { line-height: 1.55; }
 
 table {
   display: block;
-  overflow-x: auto;
   border-collapse: collapse;
+  font-size: 0.95rem;
 }
 
-th,
-td {
+th, td {
   padding: 0.75rem;
   text-align: left;
   vertical-align: top;
@@ -290,23 +281,24 @@ tbody tr:hover {
   background: color-mix(in srgb, var(--wash) 60%, transparent);
 }
 
+/* keep Helm keys and condition names intact. */
+td:first-child code { overflow-wrap: normal; }
+td:last-child { min-width: 13rem; }
+td:nth-child(2):not(:last-child) { min-width: 8rem; }
+
 pre code[data-lang="sh"] {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
 pre {
-  overflow-x: auto;
-  line-height: 1.55;
   padding: 1.2rem 1.4rem;
   border-radius: 0.55rem;
   background: #1e1e2e;
   color: #cdd6f4;
 }
 
-code {
-  font: 0.9em/1.6 var(--mono);
-}
+code { font: 0.9em/1.6 var(--mono); }
 
 :not(pre) > code {
   padding: 0.1em 0.3em;
@@ -316,24 +308,7 @@ code {
   overflow-wrap: anywhere;
 }
 
-/* keep Helm keys and condition names readable when tables need to scroll. */
-td:first-child code {
-  overflow-wrap: normal;
-}
-
-td:last-child {
-  min-width: 13rem;
-}
-
-td:nth-child(2):not(:last-child) {
-  min-width: 8rem;
-}
-
-figure {
-  margin: 1.5rem 0;
-  overflow-x: auto;
-}
-
+/* Typst sets inline dimensions on the SVG frame. */
 figure svg {
   display: block;
   min-width: 46rem;
@@ -348,18 +323,6 @@ figure svg {
 }
 
 /* overview */
-main small,
-#contents,
-.breadcrumb {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  font: 600 0.77rem/1.5 var(--mono);
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  color: var(--muted);
-}
-
 main small::before {
   content: "";
   width: 1.8rem;
