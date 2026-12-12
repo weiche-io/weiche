@@ -11,23 +11,23 @@
     import "@preview/cetz:0.5.2"
     import cetz.draw: content, rect
 
-    // --- Top strip: Hot-Reload Control Path (copper dashed) ---
+    // each pod compiles its own configuration.
     group-box(
       (0.3, 8.75),
       (17.7, 10.35),
-      [Hot-Reload Path (Control Thread)],
-      sub: [zero-restart TLS & route updates],
+      [Proxy configuration],
+      sub: [local to each pod],
     )
     node-card(
       (0.55, 9.0),
       (4.6, 9.75),
-      [`Snapshot Secret` (rmp)],
+      [Kubernetes watches],
       role: "copper",
     )
     node-card(
       (5.4, 9.0),
       (10.0, 9.75),
-      [watch task · decode IR & TLS],
+      [Compile this Gateway],
       role: "panel",
     )
     node-card(
@@ -66,7 +66,7 @@
       (5.15, 0.4),
       (13.85, 8.2),
       [Thread-per-Core Workers],
-      sub: [lock-free hot path],
+      sub: [worker-local routes and pools],
     )
 
     // Worker 0 expanded
@@ -152,37 +152,66 @@
   }),
 )
 
-Weiche ships as a single static Rust binary with two process roles: `controller`
-reconciles Kubernetes Gateway API resources into per-Gateway snapshots, and
-`proxy` serves traffic on an `io_uring` thread-per-core data plane.
+One Rust binary runs in two roles. The controller manages Kubernetes objects and
+reports status. Each proxy pod watches Kubernetes independently and builds the
+routing table for one Gateway.
 
-= Control plane and per-Gateway isolation
+= From class to workload <control-plane>
 
-The controller watches `GatewayClass`, `Gateway`, route resources (`HTTPRoute`,
-`GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`), `BackendTLSPolicy`,
-`ReferenceGrant`, `Service`, `EndpointSlice`, `Secret`, and `ConfigMap` through
-in-memory reflectors.
+Controller replicas keep local caches. The holder of the release's `Lease`
+writes status and reconciles workloads. It follows every live `GatewayClass`
+with `controllerName: weiche.io/gateway-controller` and no `parametersRef`.
+Classes share the same installation settings.
 
-For every accepted `Gateway`, the controller provisions an isolated runtime
-stack in the Gateway's namespace:
+For an eligible Gateway, the controller creates a `Deployment`,
+`ServiceAccount`, `Role`, `RoleBinding` and reporting `ConfigMap` in its
+namespace. A `Service` exposes supported listener ports. Each object takes the
+Gateway's name and carries its owner reference. The Service selects pods by
+`weiche.io/gateway-uid`. A same-name object with another owner blocks
+provisioning.
 
-- A proxy `Deployment` running `weiche proxy`.
-- A `Service` exposing the Gateway's listener ports.
-- A dedicated `ServiceAccount`, `Role`, and `RoleBinding` granting read access
-  only to that Gateway's snapshot `Secret`.
-- A compressed `Secret` carrying the compiled `GatewaySnapshot` IR.
+An eligible Gateway with no usable listeners keeps its Deployment at zero
+replicas. For example, a Gateway whose only HTTPS listener lacks its certificate
+can keep its Service address. Once that listener becomes valid, the controller
+restores `proxy.replicas`. A valid listener can run with no attached routes.
 
-= Snapshot wire protocol
+= Configuration inside a proxy <configuration>
 
-The controller compiles validated routes, listener certificates, backend TLS
-verifiers, and resolved endpoints into a `GatewaySnapshot`, serializes it with
-MessagePack, and writes the compressed payload into the Gateway's snapshot
-`Secret`.
+The controller reads installation settings from a Helm-managed ConfigMap. It
+places each proxy's startup settings in the pod template annotation
+`weiche.io/proxy-config`. The Downward API mounts that annotation at
+`/etc/weiche/proxy.json` and the pod UID at `/etc/weiche/pod-uid`.
 
-Inside each proxy pod, a watch task observes updates to that `Secret`, decodes
-the new snapshot, and publishes an immutable `Arc<PublishedSnapshot>` over an
-internal watch channel. Workers pick up new routes and TLS certificates in place
-without restarting pods or dropping idle listeners.
+The proxy watches its Gateway by namespace and name and checks its UID. A
+replacement Gateway with the same name cannot inherit the old pod's listeners.
+Both process roles also watch classes, routes, namespaces, grants, policies,
+Services, EndpointSlices, ConfigMaps and TLS Secrets. See the #link(
+  "../security/#permissions",
+)[RBAC model] for the scope of these reads.
+
+The controller and proxy run the same compiler against their respective caches.
+The proxy resolves listener certificates, backend trust and ready endpoints into
+an in-memory `GatewaySnapshot`. A changed snapshot gets a local revision and
+reaches every worker through a watch channel. Route and endpoint changes take
+effect without a pod rollout. New TLS handshakes use the updated certificate.
+
+= Readiness and status <readiness>
+
++ Each worker reports its local revision and bound TCP and UDP sockets.
++ When every worker matches the desired revision and socket set, the proxy
+  writes the revision to `/run/weiche/ready`. The kubelet runs `weiche ready` to
+  read it. During a reload the pod can keep its previous acknowledgement while
+  every worker still has bound sockets.
++ The proxy records a listener digest under its pod UID in the Gateway's
+  ConfigMap. This digest covers listener bindings, hostnames and certificates.
+  Route rules and backend endpoints can change independently.
++ The controller marks an accepted Gateway `Programmed` once the Service has an
+  address and at least one ready, non-terminating EndpointSlice member reports
+  the expected listener digest.
+
+Use #link("../operations/#diagnose")[route status and a request] to check a
+specific backend. Local revision numbers are meaningful only within a single
+proxy process.
 
 = Thread-per-core `io_uring` data plane
 
@@ -204,8 +233,10 @@ worker runs a thread-local `compio` `io_uring` runtime and keeps its own:
 
 == HTTP/3 and cBPF Connection ID steering
 
-When HTTP/3 is enabled on an HTTPS listener, each worker binds a `SO_REUSEPORT`
-UDP socket and attaches a Linux `SO_ATTACH_REUSEPORT_CBPF` filter. The filter
-inspects the QUIC Connection ID (or UDP flow hash for initial packets) so every
-datagram belonging to a QUIC connection lands on the same worker's `Endpoint`,
-preserving connection locality even across client NAT rebinding.
+With HTTP/3 enabled, each worker owns a UDP socket in a shared `SO_REUSEPORT`
+group. With multiple workers Weiche tries to attach a single
+`SO_ATTACH_REUSEPORT_CBPF` filter to the group. Linux selects a worker for a new
+connection using the UDP flow hash. The server encodes the worker index in its
+connection IDs so the filter can steer later packets to that worker, even after
+the client changes address. If attachment fails, Weiche logs a warning and
+continues with kernel socket selection.

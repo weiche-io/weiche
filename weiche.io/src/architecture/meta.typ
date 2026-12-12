@@ -1,7 +1,7 @@
 #let order = 40
 #let title = "Architecture"
-#let description = "Control plane reconciliation, snapshot wire format and compio io_uring workers."
+#let description = "How Weiche provisions Gateway workloads, compiles routes inside each proxy and reports listener readiness."
 #let breadcrumb = [Architecture]
 #let heading = [Architecture]
-#let intro = [How the controller, snapshot protocol and io_uring data plane fit
-  together.]
+#let intro = [Follow a Gateway from Kubernetes watches to worker sockets and
+  back to status.]
