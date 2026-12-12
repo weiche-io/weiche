@@ -153,7 +153,7 @@
     through a Rust data plane built on Linux io_uring.]
   html.nav(aria-label: "Project resources", {
     html.a(href: "guide/")[Get started]
-    html.a(href: "architecture/")[Explore the architecture]
+    html.a(href: "architecture/")[How it works]
   })
   html.img(src: "gateway.svg", width: 600, height: 440, alt: "")
 })
