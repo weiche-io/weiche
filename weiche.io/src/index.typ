@@ -146,13 +146,13 @@
   }),
 )
 
-#html.header(id: "overview", {
+#html.header(id: "overview", class: "hero", {
   html.small[Kubernetes Gateway API]
   html.h1(id: "title")[One proxy per#html.br()Gateway#html.span[.]]
   html.p[Weiche routes HTTP, gRPC, TLS, TCP and UDP directly to your pods
     through a Rust data plane built on Linux io_uring.]
   html.nav(aria-label: "Project resources", {
-    html.a(href: "guide/")[Get started]
+    html.a(class: "primary", href: "guide/")[Get started]
     html.a(href: "architecture/")[How it works]
   })
   html.img(src: "gateway.svg", width: 600, height: 440, alt: "")
@@ -208,7 +208,7 @@
 #html.section(aria-labelledby: "operate", {
   html.small[Operations]
   html.h2(id: "operate")[Run Weiche on your cluster]
-  html.ul({
+  html.ul(class: "resources", {
     html.li[Choose #link("reference/#addresses")[Service addresses] and review
       #link("security/#permissions")[proxy permissions].]
     html.li[See how each proxy #link("architecture/#configuration")[compiles

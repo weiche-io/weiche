@@ -323,37 +323,35 @@ figure svg {
 }
 
 /* overview */
-main small::before {
+.home small::before {
   content: "";
   width: 1.8rem;
   height: 2px;
   background: var(--orange);
 }
 
-#overview {
+.hero {
   display: grid;
   grid-template-columns: 1fr 1.1fr;
   grid-template-rows: 1fr auto auto 1fr;
   padding: clamp(2.5rem, 4vw, 4rem) 0;
 }
 
-#overview small {
+.hero small {
   align-self: end;
   color: var(--rust);
 }
 
-#overview h1 {
+.hero h1 {
   font-size: clamp(2.6rem, 6.1vw, 4.9rem);
   line-height: 1.01;
   letter-spacing: -0.055em;
   margin-top: 1.3rem;
 }
 
-#overview h1 span {
-  color: var(--orange);
-}
+.hero h1 span { color: var(--orange); }
 
-#overview p {
+.hero p {
   max-width: 27rem;
   font-size: 1.19rem;
   line-height: 1.62;
@@ -361,67 +359,54 @@ main small::before {
   text-wrap: pretty;
 }
 
-#overview img {
+.hero img {
   grid-area: 1 / 2 / -1 / 3;
   align-self: center;
   width: 100%;
 }
 
-#overview nav {
+.hero nav {
   align-self: start;
   align-items: center;
   gap: 1rem 1.65rem;
   font-size: 0.96rem;
   font-weight: 620;
-}
-
-#overview nav a {
-  text-decoration: none;
   color: var(--ink);
 }
 
-#overview nav a:first-child {
+.hero .primary {
+  text-decoration: none;
   padding: 0.72rem 1.2rem;
   background: var(--ink);
   color: var(--paper);
   border-radius: 0.4rem;
 }
 
-#overview nav a:first-child::after,
-main > section h3 a::after {
+.primary::after, .home h3 a::after {
   content: " →" / "";
   margin-left: 0.4em;
 }
 
-#overview nav a:first-child:hover {
-  background: var(--link);
-}
+.primary:hover { background: var(--link); }
 
-#overview nav a:last-child:hover {
-  color: var(--rust);
-  text-decoration: underline;
-}
-
-main > section {
+.home section {
   border-top: var(--rule);
   padding: clamp(2rem, 5vw, 3.75rem) 0;
 }
 
-main > section h2 {
+.home h2 {
   margin: 0.85rem 0 1.25rem;
   font-size: clamp(2rem, 4vw, 2.75rem);
 }
 
-main > section > p {
+.home section > p {
   max-width: 45rem;
   font-size: 1.08rem;
 }
 
-main > section figure {
-  margin: 2.75rem 0 0;
-}
+.home figure { margin: 2.75rem 0 0; }
 
-main > section ul {
+.home ul {
   list-style: none;
   padding: 0;
   display: grid;
@@ -430,52 +415,38 @@ main > section ul {
   grid-template-columns: repeat(2, 1fr);
 }
 
-main > section:last-child ul {
+.home .resources {
   grid-template-columns: repeat(3, 1fr);
   margin-bottom: 0;
 }
 
-main > section h3 a {
-  color: var(--ink);
-  text-decoration: none;
-}
-
-main > section h3 a:hover,
-main > section h3 a::after {
-  color: var(--rust);
-}
-
-main > section li p {
-  margin: 0.45rem 0 0;
-}
+.home h3 a { text-decoration: none; }
+.home h3 a:not(:hover) { color: inherit; }
+.home h3 a::after { color: var(--rust); }
+.home li p { margin: 0.45rem 0 0; }
 
 @media (max-width: 53rem) {
-  #overview {
+  .hero {
     display: block;
     padding-bottom: 1rem;
   }
 
-  #overview h1 {
-    font-size: clamp(2.6rem, 13vw, 4.4rem);
-  }
+  .hero h1 { font-size: clamp(2.6rem, 13vw, 4.4rem); }
 
-  #overview nav {
+  .hero nav {
     gap: 1rem;
     font-size: 0.9rem;
   }
 
-  #overview p {
-    font-size: 1.08rem;
-  }
+  .hero p { font-size: 1.08rem; }
 
-  #overview img {
+  .hero img {
     display: block;
     max-width: 28rem;
     margin: 1rem auto 0;
   }
 
-  main > section ul,
-  main > section:last-child ul {
+  .home ul, .home .resources {
     grid-template-columns: 1fr;
     gap: 1.25rem;
   }
