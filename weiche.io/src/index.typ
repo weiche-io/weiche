@@ -145,26 +145,28 @@
   }),
 )
 
-#html.header({
-  html.h1(id: "title")[#site.name]
-  html.p[Weiche implements the Kubernetes Gateway API in Rust. Each Gateway gets
-    its own proxy Deployment and Service. The proxy routes traffic directly to
-    backend endpoints using Linux io_uring.]
+#html.header(id: "overview", {
+  html.small[Kubernetes Gateway API]
+  html.h1(id: "title")[One proxy per#html.br()Gateway#html.span[.]]
+  html.p[Weiche routes HTTP, gRPC, TLS, TCP and UDP directly to your pods
+    through a Rust data plane built on Linux io_uring.]
   html.nav(aria-label: "Project resources", {
-    html.a(href: "guide/")[Run your first Gateway]
-    html.a(href: site.repository)[View source]
+    html.a(href: "guide/")[Get started]
+    html.a(href: "architecture/")[Explore the architecture]
   })
+  html.img(src: "gateway.svg", width: 600, height: 440, alt: "")
 })
 
 #html.section(aria-labelledby: "topology", {
-  html.h2(id: "topology")[How traffic reaches your workloads]
-  html.p[One controller manages every GatewayClass that selects Weiche. In this
-    example, the platform team runs two Gateways in `edge-gateways`. Teams in
-    `apps` and `data` attach routes from their own namespaces.]
+  html.small[Traffic flow]
+  html.h2(id: "topology")[From client to pod]
+  html.p[One controller manages both Gateways in `edge-gateways`. The
+    application and data teams attach routes from their own namespaces.]
   topology-diagram
 })
 
 #html.section(aria-labelledby: "routes", {
+  html.small[Protocols]
   html.h2(id: "routes")[Choose a route]
   html.ul({
     for (name, detail, anchor) in (
@@ -203,6 +205,7 @@
 })
 
 #html.section(aria-labelledby: "operate", {
+  html.small[Operations]
   html.h2(id: "operate")[Run Weiche on your cluster]
   html.ul({
     html.li[Choose #link("reference/#addresses")[Service addresses] and review
