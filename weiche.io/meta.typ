@@ -2,7 +2,7 @@
 #let site = (
   name: "Weiche",
   url: "https://weiche.io",
-  description: "A Kubernetes gateway, built in Rust.",
+  description: "Weiche implements the Kubernetes Gateway API in Rust with a per-Gateway io_uring proxy for HTTP, gRPC, TLS, TCP and UDP.",
   repository: "https://github.com/weiche-io/weiche",
   source-ref: "codex",
 )

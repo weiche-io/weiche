@@ -30,7 +30,7 @@
       }
       html.a(href: root + item.path, ..current, item.label)
     }
-    html.a(href: site.repository)[GitHub]
+    html.a(href: site.repository + "/tree/" + site.source-ref)[GitHub]
   })
 })
 
@@ -47,7 +47,7 @@
     } else {
       (:)
     }
-    html.a(href: source)[Source]
+    html.a(href: source)[Source (#site.source-ref)]
     html.a(href: site.repository + "/issues")[Issues]
     html.a(href: root + "security/", ..security-current)[Security]
   })
