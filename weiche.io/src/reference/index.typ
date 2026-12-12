@@ -34,7 +34,7 @@ latter controls provisioning. Use #link("../routing/#attachment")[listener
 The #link(blob + "charts/weiche/values.yaml")[Weiche Helm chart] installs the
 controller, RBAC, proxy settings and monitoring resources.
 
-== Image and release
+== Image and release <image>
 
 #table(
   columns: 3,
@@ -61,7 +61,7 @@ controller, RBAC, proxy settings and monitoring resources.
     authorizes only the release namespace.],
 )
 
-== Controller workload
+== Controller workload <controller>
 
 #table(
   columns: 3,
@@ -104,7 +104,7 @@ controller, RBAC, proxy settings and monitoring resources.
   [Additional environment variables on the controller container.],
 )
 
-== Proxy workload, Service and HTTP/3
+== Proxy workload, Service and HTTP/3 <proxy>
 
 #table(
   columns: 3,
@@ -265,7 +265,7 @@ The `weiche` binary accepts one subcommand with no positional arguments.
 - `weiche ready` — prints the local revision from `/run/weiche/ready`. The
   kubelet probe exits nonzero when this file is absent.
 
-== Environment variables
+== Environment variables <environment>
 
 #table(
   columns: 3,
@@ -375,7 +375,7 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
 
 = Status conditions <status-conditions>
 
-== GatewayClass
+== GatewayClass <class-conditions>
 
 #table(
   columns: 3,
@@ -385,7 +385,7 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
   [Accepted when `parametersRef` is omitted.],
 )
 
-== Gateway and listeners
+== Gateway and listeners <gateway-conditions>
 
 #table(
   columns: 3,
@@ -420,7 +420,7 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
   [Whether the listener is accepted and programmed on the data plane.],
 )
 
-== Routes and BackendTLSPolicy
+== Routes and BackendTLSPolicy <route-conditions>
 
 #table(
   columns: 3,

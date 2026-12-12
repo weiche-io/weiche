@@ -151,7 +151,7 @@ bypass this setting.
 follow Gateway API precedence (exact hostnames before wildcards, then longest
 wildcard suffix).
 
-== Matching
+== Matching <matching>
 
 A rule matches when any entry in `matches` succeeds. All predicates within that
 entry must match. For a given hostname, Weiche prefers exact paths, then the
@@ -168,7 +168,7 @@ predicates and more query predicates break ties in that order.
   compares header names case-insensitively. It decodes query parameters and uses
   the first value for each case-sensitive name.
 
-== Filters and traffic splitting
+== Filters and traffic splitting <filters>
 
 Weiche selects a backend by its `weight` within the matched rule. The default is
 `1`. A weight of `0` removes that backend from selection. The following filters
@@ -190,7 +190,7 @@ can modify the request or response.
 `RequestRedirect` and `URLRewrite` cannot be combined on the same rule or
 between a rule and its backend filters (`IncompatibleFilters`).
 
-== Timeouts
+== Timeouts <timeouts>
 
 `HTTPRoute` rules support GEP-2257 `timeouts.request` (total request budget) and
 `timeouts.backendRequest` (per-backend attempt budget) using `ms`, `s`, `m`, and
@@ -198,7 +198,7 @@ between a rule and its backend filters (`IncompatibleFilters`).
 are omitted, the proxy allows ten seconds for response headers. Configured
 deadlines also cover body streaming.
 
-== Retries
+== Retries <retries>
 
 An `HTTPRoute` rule can configure `retry` with `attempts` (additional retries,
 default `1`, `0` disables retries), `codes` (retryable backend HTTP status codes
@@ -213,7 +213,7 @@ Retrying a timeout after dispatch requires an idempotent method. Replay requires
 a complete captured upload of at most 32 KiB. Upgrades can only be retried
 before dispatch.
 
-== Upstream protocols (`appProtocol`)
+== Upstream protocols (`appProtocol`) <app-protocol>
 
 Weiche inspects `Service.spec.ports[].appProtocol` to select the upstream
 transport protocol:
@@ -240,7 +240,7 @@ matching `BackendTLSPolicy` (or declares a cleartext protocol while a
 `BackendTLSPolicy` targets it), the route reports `ResolvedRefs: False` with
 reason `UnsupportedProtocol`.
 
-== Example
+== Example <http-example>
 
 For a matching GET request to `/v2/orders`, Weiche sends `/orders` upstream. The
 rule sends 20% of matching requests to `api-v2` and 80% to `api-v1`. A 503

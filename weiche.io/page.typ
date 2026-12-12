@@ -128,7 +128,12 @@
         html.p(meta.intro)
       })
       contents()
-      html.article(body)
+      html.article({
+        show heading: it => html.elem("h" + str(it.level + 1), {
+          link(it.location(), it.body)
+        })
+        body
+      })
     },
   )
 }

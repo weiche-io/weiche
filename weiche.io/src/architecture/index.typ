@@ -213,7 +213,7 @@ Use #link("../operations/#diagnose")[route status and a request] to check a
 specific backend. Local revision numbers are meaningful only within a single
 proxy process.
 
-= Thread-per-core `io_uring` data plane
+= Thread-per-core `io_uring` data plane <workers>
 
 #dataplane-diagram
 
@@ -231,7 +231,7 @@ worker runs a thread-local `compio` `io_uring` runtime and keeps its own:
   verification) and per-route retry state for L7 traffic, alongside direct L4
   stream and UDP datagram relays.
 
-== HTTP/3 and cBPF Connection ID steering
+== HTTP/3 and cBPF Connection ID steering <steering>
 
 With HTTP/3 enabled, each worker owns a UDP socket in a shared `SO_REUSEPORT`
 group. With multiple workers Weiche tries to attach a single
