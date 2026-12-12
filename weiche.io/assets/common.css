@@ -13,6 +13,11 @@ body {
   font: 1rem/1.6 system-ui, sans-serif;
 }
 
+body > a[href="#main"]:not(:focus) {
+  position: absolute;
+  clip-path: inset(50%);
+}
+
 body > header,
 body > footer {
   display: flex;
@@ -50,6 +55,10 @@ nav {
 
 a[aria-current] {
   font-weight: 600;
+}
+
+main :target {
+  scroll-margin-top: 1rem;
 }
 
 main {
@@ -95,12 +104,27 @@ code {
   overflow-wrap: anywhere;
 }
 
+/* keep Helm keys and condition names readable when tables need to scroll. */
+td:first-child code {
+  overflow-wrap: normal;
+}
+
+td:last-child {
+  min-width: 13rem;
+}
+
+td:nth-child(2):not(:last-child) {
+  min-width: 8rem;
+}
+
 figure {
   margin: 1.5rem 0;
+  overflow-x: auto;
 }
 
 figure svg {
   display: block;
+  min-width: 46rem;
   width: 100% !important;
   height: auto !important;
 }
