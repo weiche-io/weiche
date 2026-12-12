@@ -18,7 +18,7 @@
   "../" * path.matches("/").len()
 }
 
-#let banner(root, path) = html.header({
+#let banner(root, path) = html.header(class: "site-bar", {
   html.a(href: root, aria-label: site.name + " home", {
     html.img(src: root + "weiche.svg", width: 34, height: 34, alt: "")
     site.name
@@ -30,11 +30,11 @@
       }
       html.a(href: root + item.path, ..current, item.label)
     }
-    html.a(href: site.repository)[GitHub]
+    html.a(class: "github", href: site.repository)[GitHub]
   })
 })
 
-#let footer(root, path: "", source-path: none) = html.footer({
+#let footer(root, path) = html.footer(class: "site-bar", {
   html.a(href: root, site.name)
   html.nav(aria-label: "Project links", {
     let source = if source-path == none {
@@ -53,11 +53,15 @@
   })
 })
 
-#let breadcrumbs(root, current) = html.nav(aria-label: "Breadcrumb", {
-  html.a(href: root, site.name)
-  html.span(aria-hidden: true, "/")
-  html.span(current)
-})
+#let breadcrumbs(root, current) = html.nav(
+  class: "breadcrumb",
+  aria-label: "Breadcrumb",
+  {
+    html.a(href: root, site.name)
+    html.span(aria-hidden: true, "/")
+    html.span(current)
+  },
+)
 
 #let contents() = context {
   let sections = query(heading.where(level: 1))
@@ -103,10 +107,10 @@
       root: root,
     ))
     html.body({
-      html.a(href: "#main")[Skip to content]
+      html.a(class: "skip", href: "#main")[Skip to content]
       banner(root, path)
       html.main(id: "main", body)
-      footer(root, path: path, source-path: source-path)
+      footer(root, path)
     })
   })
 }
