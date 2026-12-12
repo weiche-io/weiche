@@ -152,8 +152,7 @@
     backend endpoints using Linux io_uring.]
   html.nav(aria-label: "Project resources", {
     html.a(href: "guide/")[Run your first Gateway]
-    html.a(href: site.repository + "/tree/" + site.source-ref)[View the
-      #site.source-ref branch]
+    html.a(href: site.repository)[View source]
   })
 })
 

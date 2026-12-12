@@ -1,38 +1,22 @@
 #import "/page.typ": article
-#import "/meta.typ": site
 #import "meta.typ"
 
 #show: article.with(meta)
 
-#let blob = site.repository + "/blob/" + site.source-ref + "/"
+= Prerequisites <prerequisites>
 
-= Prepare a cluster <prerequisites>
-
-This walkthrough builds Weiche from the #link(
-  site.repository + "/tree/" + site.source-ref,
-)[`codex` branch] and sends an HTTP request through a local kind cluster. Use
-Docker, kind, kubectl, Helm and curl on a host whose Linux kernel permits
-`io_uring` in the proxy pods.
-
-```sh
-git clone --branch codex https://github.com/weiche-io/weiche.git
-cd weiche
-kind create cluster --name weiche
-docker build -t weiche:codex .
-kind load docker-image weiche:codex --name weiche
-```
-
-For an existing cluster, make the image available to every node and use its
-repository and tag in the Helm command. Check your kubectl context before
-installing cluster-wide resources.
+Use a Kubernetes cluster with Linux nodes that permit `io_uring` in proxy pods.
+You need `kubectl`, Helm and curl, plus permission to install cluster-wide
+resources. Check your kubectl context before you begin.
 
 = Install Gateway API CRDs <crds>
 
-Apply the #link(blob + "weiche-gtwapi/manifests/source.json")[Gateway API v1.7.0
-  standard channel] manifests included in the checkout.
+Weiche uses the Gateway API v1.7.0 standard channel. If these CRDs are already
+installed, continue with the Helm chart.
 
 ```sh
-kubectl apply --server-side -f weiche-gtwapi/manifests/standard-install.yaml
+kubectl apply --server-side \
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
 kubectl wait --for=condition=Established --timeout=90s \
   crd/gatewayclasses.gateway.networking.k8s.io
 ```
@@ -47,12 +31,15 @@ deploying on a shared cluster.
 
 ```sh
 kubectl create namespace edge-gateways
-helm install weiche ./charts/weiche \
+helm install weiche oci://ghcr.io/weiche-io/charts/weiche \
   --namespace weiche-system --create-namespace \
-  --set 'gatewayNamespaces={edge-gateways}' \
-  --set image.repository=weiche --set image.tag=codex
+  --set 'gatewayNamespaces={edge-gateways}'
 kubectl -n weiche-system rollout status deployment/weiche
 ```
+
+Helm selects the latest stable chart. The chart uses the matching Weiche image
+for the controller and proxies. To pin a release, add `--version` followed by
+the chart version.
 
 The chart defaults to an internal `ClusterIP` Service per Gateway. On a cluster
 with a load balancer controller, add `--set proxy.service.type=LoadBalancer` to
@@ -61,23 +48,32 @@ the install command to request external addresses.
 = Create a GatewayClass <gatewayclass>
 
 The platform administrator creates the cluster-scoped `GatewayClass` separately
-from Helm. The #link(blob + "test/gatewayclass.yaml")[example manifest] names it
-`weiche` and sets `spec.controllerName` to `weiche.io/gateway-controller`. The
-controller accepts every class with this controller name and no `parametersRef`.
+from Helm. Weiche accepts every class with
+`spec.controllerName: weiche.io/gateway-controller` and no `parametersRef`.
+Create a class named `weiche` for this example.
 
 ```sh
-kubectl apply -f test/gatewayclass.yaml
+kubectl apply -f - <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: weiche
+spec:
+  controllerName: weiche.io/gateway-controller
+YAML
 kubectl wait --for=condition=Accepted gatewayclass/weiche --timeout=90s
 ```
 
 = Expose your first service <first-route>
 
-Deploy the #link(blob + "test/k8s/echo.yaml")[echo backend] in `default`. It
-listens on port 8080 and returns the value of the `msg` query parameter at
-`/echo`.
+Deploy a small HTTP server in `default` and expose it on port 8080. The
+`/hostname` endpoint returns the name of the pod serving the request.
 
 ```sh
-kubectl -n default apply -f test/k8s/echo.yaml
+kubectl -n default create deployment echo \
+  --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+  -- /agnhost netexec --http-port=8080
+kubectl -n default expose deployment echo --port=8080
 kubectl -n default rollout status deployment/echo
 ```
 
@@ -136,13 +132,12 @@ kubectl -n edge-gateways port-forward service/public 8080:80
 ```
 
 Leave the port forward running. In a second terminal, send a request with the
-hostname from the route. The response body should be `hello`.
+hostname from the route. The response should contain a pod name starting with
+`echo-`.
 
 ```sh
-curl -fsS -H 'Host: echo.example.com' 'http://127.0.0.1:8080/echo?msg=hello'
+curl -fsS -H 'Host: echo.example.com' http://127.0.0.1:8080/hostname
 ```
 
 If the request fails, #link("../operations/#diagnose")[trace it from the Gateway
-  to the backend]. To finish the local walkthrough, stop the port forward with
-Ctrl+C and remove the disposable cluster with
-`kind delete cluster --name weiche`.
+  to the backend]. Stop the port forward with Ctrl+C when you finish.
