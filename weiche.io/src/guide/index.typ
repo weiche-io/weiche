@@ -5,93 +5,85 @@
 #show: article.with(meta)
 
 #let blob = site.repository + "/blob/" + site.source-ref + "/"
-#let tree = site.repository + "/tree/" + site.source-ref + "/"
 
-= Prerequisites <prerequisites>
+= Prepare a cluster <prerequisites>
 
-Linux nodes with `io_uring` support, `kubectl`, and `helm`.
+This walkthrough builds Weiche from the #link(
+  site.repository + "/tree/" + site.source-ref,
+)[`codex` branch] and sends an HTTP request through a local kind cluster. Use
+Docker, kind, kubectl, Helm and curl on a host whose Linux kernel permits
+`io_uring` in the proxy pods.
+
+```sh
+git clone --branch codex https://github.com/weiche-io/weiche.git
+cd weiche
+kind create cluster --name weiche
+docker build -t weiche:codex .
+kind load docker-image weiche:codex --name weiche
+```
+
+For an existing cluster, make the image available to every node and use its
+repository and tag in the Helm command. Check your kubectl context before
+installing cluster-wide resources.
 
 = Install Gateway API CRDs <crds>
 
-Weiche targets the #link(
-  blob + "weiche-gtwapi/manifests/source.json",
-)[Gateway API v1.7.0 standard channel]. Install the standard CRDs before
-deploying the controller:
+Apply the #link(blob + "weiche-gtwapi/manifests/source.json")[Gateway API v1.7.0
+  standard channel] manifests included in the checkout.
 
 ```sh
-kubectl apply --server-side \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+kubectl apply --server-side -f weiche-gtwapi/manifests/standard-install.yaml
+kubectl wait --for=condition=Established --timeout=90s \
+  crd/gatewayclasses.gateway.networking.k8s.io
 ```
 
 = Install Weiche <install>
 
-Create a platform-controlled namespace to host `Gateway` objects and their
-per-Gateway proxy workloads, then install the Helm chart:
+Install one Helm release per cluster. The controller runs in `weiche-system`.
+The `gatewayNamespaces` list authorizes it to provision proxies in
+`edge-gateways`. Create that namespace first and restrict who can run workloads
+there. Review the #link("../security/#permissions")[reader permissions] before
+deploying on a shared cluster.
 
 ```sh
 kubectl create namespace edge-gateways
-
-helm install weiche oci://ghcr.io/weiche-io/charts/weiche \
-  --version 0.4.0 \
+helm install weiche ./charts/weiche \
   --namespace weiche-system --create-namespace \
-  --set 'gatewayNamespaces={edge-gateways}'
+  --set 'gatewayNamespaces={edge-gateways}' \
+  --set image.repository=weiche --set image.tag=codex
+kubectl -n weiche-system rollout status deployment/weiche
 ```
 
-By default, provisioned Gateway `Service`s use `ClusterIP`. Pass
-`--set proxy.service.type=LoadBalancer` on clusters with a load balancer
-controller, or `--set proxy.http3.enabled=true` to serve HTTP/3 on terminating
-HTTPS listeners.
+The chart defaults to an internal `ClusterIP` Service per Gateway. On a cluster
+with a load balancer controller, add `--set proxy.service.type=LoadBalancer` to
+the install command to request external addresses.
 
-Confirm that the controller is running and has accepted the `weiche`
-`GatewayClass`:
+= Create a GatewayClass <gatewayclass>
+
+The platform administrator creates the cluster-scoped `GatewayClass` separately
+from Helm. The #link(blob + "test/gatewayclass.yaml")[example manifest] names it
+`weiche` and sets `spec.controllerName` to `weiche.io/gateway-controller`. The
+controller accepts every class with this controller name and no `parametersRef`.
 
 ```sh
-kubectl -n weiche-system rollout status deployment/weiche
-kubectl get gatewayclass weiche
+kubectl apply -f test/gatewayclass.yaml
+kubectl wait --for=condition=Accepted gatewayclass/weiche --timeout=90s
 ```
 
 = Expose your first service <first-route>
 
-Deploy a sample HTTP backend in the `default` namespace:
+Deploy the #link(blob + "test/k8s/echo.yaml")[echo backend] in `default`. It
+listens on port 8080 and returns the value of the `msg` query parameter at
+`/echo`.
 
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: echo
-  namespace: default
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: echo
-  template:
-    metadata:
-      labels:
-        app: echo
-    spec:
-      containers:
-        - name: echo
-          image: registry.k8s.io/e2e-test-images/agnhost:2.53
-          args: ["netexec", "--http-port=8080"]
-          ports:
-            - containerPort: 8080
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: echo
-  namespace: default
-spec:
-  selector:
-    app: echo
-  ports:
-    - port: 8080
-      targetPort: 8080
+```sh
+kubectl -n default apply -f test/k8s/echo.yaml
+kubectl -n default rollout status deployment/echo
 ```
 
-Create a `Gateway` in `edge-gateways` and an `HTTPRoute` in `default` that
-attaches to it:
+Save the following as `public.yaml`. The listener admits routes from `default`
+by matching the namespace label. The route references a Service in its own
+namespace, so it needs no `ReferenceGrant`.
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -107,7 +99,10 @@ spec:
       port: 80
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: default
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -118,30 +113,36 @@ spec:
   parentRefs:
     - name: public
       namespace: edge-gateways
+      sectionName: http
   hostnames:
     - echo.example.com
   rules:
-    - matches:
-        - path:
-            type: PathPrefix
-            value: /
-      backendRefs:
+    - backendRefs:
         - name: echo
           port: 8080
 ```
 
-Wait until the controller provisions the proxy `Deployment` and `Service` and
-marks the `Gateway` as `Programmed: True`:
+= Verify the route <verify>
+
+Wait for the listener, then check that the route's parent reports both
+`Accepted: True` and `ResolvedRefs: True`. A programmed listener can serve other
+routes even when this one has an invalid backend.
 
 ```sh
-kubectl -n edge-gateways wait --for=condition=Programmed gateway/public
-kubectl -n edge-gateways get gateway public
+kubectl apply -f public.yaml
+kubectl -n edge-gateways wait --for=condition=Programmed gateway/public --timeout=120s
+kubectl -n default describe httproute echo
+kubectl -n edge-gateways port-forward service/public 8080:80
 ```
 
-Test the route using `kubectl port-forward` (or directly against the assigned
-load balancer IP):
+Leave the port forward running. In a second terminal, send a request with the
+hostname from the route. The response body should be `hello`.
 
 ```sh
-kubectl -n edge-gateways port-forward deployment/public 8080:80 &
-curl -H 'Host: echo.example.com' http://127.0.0.1:8080/hostname
+curl -fsS -H 'Host: echo.example.com' 'http://127.0.0.1:8080/echo?msg=hello'
 ```
+
+If the request fails, #link("../operations/#diagnose")[trace it from the Gateway
+  to the backend]. To finish the local walkthrough, stop the port forward with
+Ctrl+C and remove the disposable cluster with
+`kind delete cluster --name weiche`.

@@ -4,7 +4,7 @@
   url: "https://weiche.io",
   description: "A Kubernetes gateway, built in Rust.",
   repository: "https://github.com/weiche-io/weiche",
-  source-ref: "master",
+  source-ref: "codex",
 )
 
 #let head(
