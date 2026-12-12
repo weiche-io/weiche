@@ -6,10 +6,33 @@
 
 #let blob = site.repository + "/blob/" + site.source-ref + "/"
 
+= Controller scope <scope>
+
+Install one release per cluster. The chart reserves the fixed
+`weiche-gateway-controller` ClusterRoleBinding. For redundancy increase
+`controller.replicas`. One replica holds the writer Lease at a time.
+
+Create one or more classes separately from Helm. A class can have any valid
+name. Set the Gateway's `spec.gatewayClassName` to that name and omit
+`spec.parametersRef` on the class.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: weiche
+spec:
+  controllerName: weiche.io/gateway-controller
+```
+
+All matching classes share the same proxy defaults and `gatewayNamespaces`. The
+latter controls provisioning. Use #link("../routing/#attachment")[listener
+  policy] to control route attachment.
+
 = Helm values <helm-values>
 
 The #link(blob + "charts/weiche/values.yaml")[Weiche Helm chart] installs the
-control plane, `GatewayClass`, RBAC, and platform proxy defaults.
+controller, RBAC, proxy settings and monitoring resources.
 
 == Image and release
 
@@ -31,25 +54,6 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [`[]`],
   [Pull secrets attached to controller and proxy pods. Must exist in every
     authorized Gateway namespace.],
-)
-
-== GatewayClass and namespaces
-
-#table(
-  columns: 3,
-  table.header([Key], [Default], [Description]),
-  [`gatewayClass.create`],
-  [`true`],
-  [Create the `GatewayClass` resource with the release.],
-
-  [`gatewayClass.name`],
-  [`""`],
-  [Name of the `GatewayClass`. Empty defaults to the release fullname (for
-    example `weiche`).],
-
-  [`gatewayClass.controllerName`],
-  [`weiche.io/gateway-controller`],
-  [Controller name matched on `GatewayClass.spec.controllerName`.],
 
   [`gatewayNamespaces`],
   [`[]`],
@@ -86,8 +90,8 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [Expose Prometheus `/metrics` on the controller pod. If `io_uring` is blocked,
     the controller logs a warning and continues without the metrics listener.],
 
-  [`controller.nodeSelector`, `tolerations`, `affinity`,
-    `topologySpreadConstraints`, `priorityClassName`],
+  [`controller.nodeSelector`, `controller.tolerations`, `controller.affinity`,
+    `controller.topologySpreadConstraints`, `controller.priorityClassName`],
   [Empty],
   [Standard Kubernetes pod scheduling controls.],
 
@@ -107,7 +111,7 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   table.header([Key], [Default], [Description]),
   [`proxy.replicas`],
   [`1`],
-  [Replica count for each provisioned Gateway proxy `Deployment`.],
+  [Desired replicas per Gateway. Weiche uses zero while no listener is usable.],
 
   [`proxy.bindAddress`], [`"::"`], [Local IP address bound by proxy listeners.],
   [`proxy.hostNetwork`],
@@ -130,8 +134,9 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 
   [`proxy.log.level`], [`info`], [Log filter passed via `RUST_LOG`.],
 
-  [`proxy.nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`,
-    `priorityClassName`],
+  [`proxy.nodeSelector`, `proxy.tolerations`, `proxy.affinity`,
+    `proxy.topologySpreadConstraints`,
+    `proxy.priorityClassName`],
   [Empty],
   [Standard Kubernetes pod scheduling controls (`kubernetes.io/os: linux` is
     always merged).],
@@ -142,9 +147,8 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
 
   [`proxy.extraEnv`],
   [`[]`],
-  [Extra env vars for proxy pods (for example `WEICHE_WORKERS`). Cannot override
-    chart-managed vars (`POD_UID`, `WEICHE_SNAPSHOT`,
-    `WEICHE_PROVISIONER_BINDING`, `WEICHE_HTTP3`, `WEICHE_HTTP3_PORT`).],
+  [Extra variables such as `WEICHE_WORKERS`. An explicit `RUST_LOG` here takes
+    precedence over `proxy.log.level`.],
 
   [`proxy.service.type`],
   [`ClusterIP`],
@@ -183,25 +187,60 @@ control plane, `GatewayClass`, RBAC, and platform proxy defaults.
   [Expose Prometheus `/metrics` on each proxy pod.],
 )
 
-Weiche creates each Gateway's ingress Service with the Gateway's name and
-namespace. Choose a Gateway name that is valid for a Kubernetes Service.
+= Gateway infrastructure and addresses <addresses>
+
+Use a Gateway name valid for a Kubernetes Service. Reserve it in the Gateway
+namespace for the #link("../architecture/#control-plane")[owned resources].
+`spec.infrastructure.labels` and `spec.infrastructure.annotations` propagate to
+these resources and the proxy pod template. Gateway metadata takes precedence
+over platform defaults for shared keys. Weiche reserves its ownership labels and
+the proxy configuration annotation. Omit `spec.infrastructure.parametersRef`.
+
+Leave `spec.addresses` empty for automatic assignment. For a static request, use
+IP literals with type `IPAddress`. The Service type determines how Weiche
+applies them.
+
+- `ClusterIP` and `NodePort` use `clusterIPs`. A dual-stack request can specify
+  one IPv4 and one IPv6 address, in `proxy.service.ipFamilies` order when
+  configured. `SingleStack` permits one address.
+- `LoadBalancer` accepts at most one requested IP in `loadBalancerIP`. The load
+  balancer controller determines assignment. Weiche reports the IPs and
+  hostnames in the Service's load balancer ingress status.
+
+Check `Gateway.status.addresses` for assigned addresses. A non-IP request type
+produces `UnsupportedAddress`. An invalid IP, incompatible family or rejected
+static allocation can produce `AddressNotUsable`.
+
+To accept source addresses from a trusted load balancer, set #link(
+  "../routing/#proxy-protocol",
+)[`weiche.io/proxy-protocol: "true"`] on `Gateway.metadata.annotations`. Use
+`proxy.service.annotations` for Service settings required by the provider.
 
 = Prometheus and Grafana <metrics>
 
-The chart enables controller metrics on port `9090` by default. Set
-`proxy.metrics.enabled` to expose `/metrics` on proxy pods. Each listener uses
-its own `metrics.port` value and requires `io_uring`. The default controller
-seccomp profile is `Unconfined`. If a custom profile blocks `io_uring`, the
-controller logs a warning and continues reconciling without the metrics
-listener.
+#table(
+  columns: 3,
+  table.header([Key], [Default], [Description]),
+  [`monitoring.podMonitor.enabled`],
+  [`true`],
+  [Create a PodMonitor when the CRD is present and at least one role exposes
+    metrics.],
 
-The chart creates a `PodMonitor` when the Prometheus Operator CRD is available.
-Set `monitoring.podMonitor.labels` to match your Prometheus
-`podMonitorSelector`. For standalone Prometheus, use the #link(
+  [`monitoring.podMonitor.labels`],
+  [`{}`],
+  [Match the Prometheus instance's `podMonitorSelector`.],
+
+  [`monitoring.dashboard.enabled`],
+  [`true`],
+  [Publish the Grafana dashboard ConfigMap in the release namespace.],
+)
+
+For standalone Prometheus, use the #link(
   blob + "charts/weiche/prometheus/weiche.yaml",
 )[Weiche scrape job] via `scrape_config_files` and set
-`monitoring.podMonitor.enabled` to `false`. Prometheus needs `list` and `watch`
-permissions on pods in the target namespaces.
+`monitoring.podMonitor.enabled` to `false` to avoid duplicate scrapes.
+Prometheus needs `list` and `watch` permissions on pods in the target
+namespaces. See #link("../operations/#metrics")[Operations] for example queries.
 
 The chart creates a ConfigMap labeled `grafana_dashboard: "1"` from the bundled
 #link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]. A Grafana
@@ -213,16 +252,18 @@ panels.
 
 = CLI and environment variables <cli>
 
-The `weiche` binary exposes three subcommands:
+The `weiche` binary accepts one subcommand with no positional arguments.
 
 - `weiche controller` — starts the Kubernetes Gateway API controller. Reads
   platform installation settings from `/etc/weiche/proxy.json` and requires
   `POD_UID` for leader election identity.
-- `weiche proxy <gateway-resource-name>` — starts the `io_uring` data plane for
-  a single Gateway.
-- `weiche ready` — kubelet exec readiness probe; prints the applied snapshot
-  digest from `/run/weiche/ready` and exits non-zero while listeners are
-  pending.
+- `weiche proxy` — reads Gateway identity, bind address, Service address policy,
+  provisioner binding, HTTP/3 settings and metrics port from
+  `/etc/weiche/proxy.json`. The Downward API supplies this file and
+  `/etc/weiche/pod-uid`. The proxy watches Kubernetes and compiles its Gateway
+  locally.
+- `weiche ready` — prints the local revision from `/run/weiche/ready`. The
+  kubelet probe exits nonzero when this file is absent.
 
 == Environment variables
 
@@ -238,28 +279,17 @@ The `weiche` binary exposes three subcommands:
   [Positive integer overriding the number of `compio` worker threads in
     `weiche proxy`.],
 
-  [`WEICHE_HTTP3`],
-  [`false`],
-  [Enable downstream HTTP/3 (`true`/`1` or `false`/`0`). Managed by
-    `proxy.http3.enabled`.],
-
-  [`WEICHE_HTTP3_PORT`],
-  [Listener port],
-  [Override UDP port advertised in `Alt-Svc`. Managed by
-    `proxy.http3.advertisedPort`.],
-
-  [`WEICHE_PROVISIONER_BINDING`],
-  [`weiche-gateway-provisioner`],
-  [Name of the `RoleBinding` checked every 15 seconds by proxy pods for
-    namespace authorization.],
+  [`WEICHE_METRICS_ADDR`],
+  [Unset in binary, `[::]:9090` in chart],
+  [Controller metrics socket. Unset or empty disables the listener. The proxy
+    reads its port from the projected settings.],
 
   [`POD_UID`],
-  [Required],
-  [Pod UID used as controller leader identity and proxy acknowledgement key in
-    `ConfigMap`.],
+  [Required for controller],
+  [Controller pod UID used as the leader election identity.],
 )
 
-== HTTP access logs
+= HTTP access logs <logs>
 
 The proxy emits one JSON info-level event on the `weiche::access` target for
 each parsed HTTP/1, HTTP/2, or HTTP/3 request:
@@ -283,7 +313,7 @@ each parsed HTTP/1, HTTP/2, or HTTP/3 request:
 ```
 
 `ServiceName` identifies the resolved Kubernetes Service as `namespace/name`.
-`ServiceAddr` and `ServiceURL` identify the endpoint used for the upstream
+`ServiceAddr` and `ServiceURL` identify the endpoint used for the last upstream
 attempt, even when the connection fails. A Service with no ready endpoints has a
 name and null endpoint fields. A local redirect or an unmatched route has null
 target fields.
@@ -297,7 +327,7 @@ at the default `info` level. Set `RUST_LOG=info,weiche::access=off` to keep
 operational logs only. Each producer thread has a bounded insomnilog queue. When
 it fills, new records are dropped and the backend reports the total at shutdown.
 
-== Built-in proxy runtime defaults
+= Built-in proxy runtime defaults <defaults>
 
 #table(
   columns: 2,
@@ -309,6 +339,8 @@ it fills, new records are dropped and the backend reports the total at shutdown.
   [TCP upstream connect timeout], [`10s`],
   [Default HTTP response header timeout], [`10s`],
   [TLS handshake timeout], [`10s`],
+  [Listener bind retry interval], [`250ms`],
+  [QUIC socket buffers], [`4 MiB` recv & send],
   [Connection drain / worker drain timeout], [`5s` / `6s`],
   [HTTP/1 max headers / max buffer size], [`100` / `32 KiB`],
   [HTTP/2 max concurrent streams], [`128`],
@@ -322,7 +354,7 @@ Weiche targets the *Gateway API v1.7.0 standard channel* and publishes the
 following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
 
 - *Core & Gateway*: `Gateway`, `GatewayPort8080`, `GatewayInfrastructure`,
-  `GatewayHTTPListenerIsolation`,
+  `GatewayStaticAddresses`, `GatewayHTTPListenerIsolation`,
   `GatewayHTTPSListenerDetectMisdirectedRequests`,
   `GatewayRouteHostnameIntersectionPrecedence`, `ReferenceGrant`.
 - *HTTPRoute*: `HTTPRoute`, `HTTPRouteNamedRouteRule`, `HTTPRouteParentRefPort`,
@@ -359,14 +391,15 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
   columns: 3,
   table.header([Scope / Condition], [Reasons], [Meaning]),
   [Gateway `Accepted`],
-  [`Accepted`, `ListenersNotValid`, `NamespaceNotAllowed`, `InvalidParameters`],
-  [Whether the Gateway is in an authorized namespace and its listeners are
-    valid.],
+  [`Accepted`, `ListenersNotValid`, `NamespaceNotAllowed`, `InvalidParameters`,
+    `UnsupportedAddress`],
+  [True for an eligible Gateway with at least one accepted listener.
+    `ListenersNotValid` can indicate partial success.],
 
   [Gateway `Programmed`],
-  [`Programmed`, `Pending`, `NoResources`],
-  [`True` only after the Gateway `Service` has an address and at least one ready
-    proxy pod acknowledges the current snapshot.],
+  [`Programmed`, `Pending`, `NoResources`, `AddressNotUsable`],
+  [An accepted Gateway needs a Service address and a ready, non-terminating
+    proxy endpoint acknowledging the current listener configuration.],
 
   [Listener `Accepted`],
   [`Accepted`, `Conflicted`, `ProtocolConflict`, `UnsupportedProtocol`,
