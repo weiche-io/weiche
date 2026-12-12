@@ -7,6 +7,7 @@
 #show: article.with(meta)
 
 #let dataplane-diagram = diagram(
+  "Each worker binds TCP and UDP sockets, receives updated routes from the local compiler and forwards traffic through its own connection pool or relay.",
   scene(width: 18, height: 10.6, {
     import "@preview/cetz:0.5.2"
     import cetz.draw: content, rect

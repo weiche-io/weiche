@@ -9,6 +9,7 @@
 )
 
 #let topology-diagram = diagram(
+  "The public Gateway routes HTTP and gRPC to application pods. The edge-l4 Gateway forwards TLS, TCP and UDP to data services.",
   scene(width: 18, height: 11.4, {
     import "@preview/cetz:0.5.2"
     import cetz.draw: content

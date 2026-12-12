@@ -6,15 +6,15 @@
 // contributors, derived from Docsy, Copyright 2018 Google LLC and Docsy
 // contributors. Licensed under the Apache License, Version 2.0.
 #let palette = (
-  panel: rgb("#ffffff"),
-  inset: rgb("#efede8"),
-  ink: rgb("#21201c"),
-  muted: rgb("#56534c"),
-  line: rgb("#d9d7d1"),
-  accent: rgb("#2b5f8c"),
-  accent-soft: rgb("#e9f1f7"),
-  copper: rgb("#9c5530"),
-  copper-soft: rgb("#f6ede7"),
+  panel: rgb("#f9fcff"),
+  inset: rgb("#eaf0f5"),
+  ink: rgb("#0f2942"),
+  muted: rgb("#465f73"),
+  line: rgb("#bdccd7"),
+  accent: rgb("#18577c"),
+  accent-soft: rgb("#e0eef8"),
+  copper: rgb("#b03c17"),
+  copper-soft: rgb("#fff0e9"),
 )
 
 #let r-group = 0.22
@@ -28,11 +28,8 @@
 #let t-body = 7pt
 #let t-sub = 6.2pt
 
-#let diagram(caption: none, body) = html.figure({
+#let diagram(description, body) = html.figure(aria-label: description, {
   canvas(body)
-  if caption != none {
-    html.figcaption(caption)
-  }
 })
 
 #let scene(width: 18, height: 8, body) = {
