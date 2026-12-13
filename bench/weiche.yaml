@@ -1,0 +1,18 @@
+image:
+  repository: localhost/weiche
+  pullPolicy: Never
+monitoring:
+  dashboard: {enabled: false}
+  podMonitor: {enabled: false}
+controller:
+  metrics: {enabled: false}
+  podLabels: {bench-role: controller}
+proxy:
+  podLabels: {bench-role: weiche}
+  log: {level: "info,weiche::access=off"}
+  extraEnv: [{name: WEICHE_WORKERS, value: "2"}]
+  resources:
+    requests: {cpu: 250m, memory: 64Mi}
+    limits: {cpu: "2", memory: 1Gi}
+  service:
+    ipFamilyPolicy: SingleStack

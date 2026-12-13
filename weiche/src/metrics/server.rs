@@ -1,12 +1,10 @@
 //! serve Prometheus scrapes over a dual-stack HTTP/1.1 listener.
-use super::super::{affinity, log, proxy::PlainIo};
+use super::super::{
+    affinity, log,
+    proxy::{Alarm, PlainIo},
+};
 use anyhow::Context as _;
 use bytes::Bytes;
-use compio::{
-    net::TcpListener,
-    runtime::{Runtime, spawn},
-    time::{Sleep, sleep},
-};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::{
@@ -29,8 +27,9 @@ use std::{
     sync::mpsc,
     task::{Context, Poll, ready},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use stellio::{Runtime, net::TcpListener, spawn, time::sleep};
 use tokio::sync::oneshot;
 
 /// Prometheus text exposition content type.
@@ -80,7 +79,9 @@ pub fn start(
                     affinity::pin(cpu)?;
                 }
                 // an unavailable io_uring driver disables the optional exporter.
-                let io = match Runtime::new() {
+                // metrics uses readiness only. reserve the minimum relay budget so
+                // its idle ring cannot consume the gateway's locked descriptor pages.
+                let io = match Runtime::with_capacity(1) {
                     Ok(io) => io,
                     Err(error)
                         if matches!(
@@ -99,22 +100,23 @@ pub fn start(
                         return Err(error).context("create metrics io_uring runtime");
                     }
                 };
-                let listener = io
-                    .enter(|| bind(addr))
+                let listener = bind(addr)
                     .with_context(|| format!("bind metrics listener on {addr}"))?;
                 Ok(Some((io, listener)))
             };
             match setup() {
-                Ok(Some((io, listener))) => {
+                Ok(Some((mut io, listener))) => {
                     let _ = bound.send(Ok(true));
                     log!(info, "serving prometheus metrics", address = addr.to_string());
-                    io.block_on(async {
+                    if let Err(error) = io.block_on(async {
                         tokio::select! {
                             biased;
                             _ = shutdown => {},
                             _ = serve(listener, render) => {},
                         }
-                    });
+                    }) {
+                        log!(warn, "metrics runtime stopped", error = error.to_string());
+                    }
                 }
                 Ok(None) => {
                     let _ = bound.send(Ok(false));
@@ -134,19 +136,18 @@ pub fn start(
     Ok(listening.then_some(guard))
 }
 
-/// accept scrapes on Compio and reuse the proxy's plain HTTP transport.
+/// accept scrapes on Stellio and reuse the proxy's plain HTTP transport.
 async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
     let render = Rc::new(render);
     loop {
-        let stream =
-            match listener.accept().await.and_then(|(stream, _)| PlainIo::new(stream)) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    log!(warn, "metrics accept failed", error = error.to_string());
-                    sleep(ACCEPT_RETRY).await;
-                    continue;
-                }
-            };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => PlainIo::new(stream),
+            Err(error) => {
+                log!(warn, "metrics accept failed", error = error.to_string());
+                sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
         spawn(serve_connection(stream, render.clone())).detach();
     }
 }
@@ -166,7 +167,7 @@ struct ReadState {
 /// distinguish an idle keep-alive read from an in-flight header or response.
 enum HeaderRead {
     Idle,
-    Reading(Sleep),
+    Reading(Alarm),
     Responding { bodyless: bool },
 }
 
@@ -187,7 +188,8 @@ impl Read for ScrapeIo<'_> {
         reads.tail[tail_len - end.len()..].copy_from_slice(end);
         // idle keep-alive reads wait for input before starting another deadline.
         if !received.is_empty() && matches!(reads.header, HeaderRead::Idle) {
-            reads.header = HeaderRead::Reading(sleep(HEADER_READ_TIMEOUT));
+            reads.header =
+                HeaderRead::Reading(Alarm::at(Instant::now() + HEADER_READ_TIMEOUT));
         }
         let len = received.len();
         // safety: the inner read initialized exactly the prefix reported by `filled`.
@@ -229,7 +231,7 @@ impl Write for ScrapeIo<'_> {
             let partial_header =
                 bodyless && reads.tail != *b"\n\r\n" && !reads.tail.ends_with(b"\n\n");
             reads.header = if partial_header {
-                HeaderRead::Reading(sleep(HEADER_READ_TIMEOUT))
+                HeaderRead::Reading(Alarm::at(Instant::now() + HEADER_READ_TIMEOUT))
             } else {
                 HeaderRead::Idle
             };
@@ -249,7 +251,7 @@ impl Write for ScrapeIo<'_> {
 async fn serve_connection(stream: PlainIo, render: Rc<impl Fn() -> String>) {
     // require the first request to arrive promptly on a newly accepted socket.
     let reads = RefCell::new(ReadState {
-        header: HeaderRead::Reading(sleep(HEADER_READ_TIMEOUT)),
+        header: HeaderRead::Reading(Alarm::at(Instant::now() + HEADER_READ_TIMEOUT)),
         tail: [0; 3],
     });
     let io = ScrapeIo { stream, reads: &reads };

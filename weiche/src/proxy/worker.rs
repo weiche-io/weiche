@@ -1,5 +1,5 @@
-//! reconcile a snapshot against the listeners owned by one compio runtime.
-use super::super::log;
+//! reconcile all listeners on the worker's Stellio issuer.
+use super::super::{log, traffic};
 use super::{
     super::{
         ir::{
@@ -14,7 +14,6 @@ use super::{
     net::{ListenerGroup, WorkerStatus, quic, tcp, udp},
     stopped,
 };
-use compio::runtime::time::sleep;
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use std::{
     cell::Cell,
@@ -24,6 +23,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+use stellio::time::sleep;
 use tokio::sync::watch;
 
 /// accept or datagram loop driven on the worker that owns its socket.
@@ -51,14 +51,14 @@ impl HttpListener {
     }
 }
 
-/// resources shared by listener tasks on one compio runtime.
+/// resources shared by listener tasks on one Stellio runtime.
 pub struct Worker {
     /// index in the reuseport group and worker status table.
     pub id: usize,
     /// immutable timeouts, worker count and HTTP/3 policy.
     pub runtime: Arc<RuntimeConfig>,
     /// current Gateway policy captured at TCP connection admission.
-    pub proxy_protocol: Cell<bool>,
+    pub proxy_protocol: Rc<Cell<bool>>,
     /// connection and flow budget shared with the other workers.
     pub admission: Arc<Admission>,
     /// datagram reservations and status reports for the group.
@@ -132,10 +132,9 @@ impl Listeners {
             &gateway.tls,
             update,
             |address, socket| {
-                let listener = tcp::listen(address, &worker.runtime.tcp, worker.id)?;
                 let (tx, rx) = watch::channel(socket.clone());
                 let probe = tcp::PROXY_HEADER_TIMEOUT;
-                Ok((tx, tcp::serve(worker, listener, rx, probe, tcp::passthrough)))
+                Ok((tx, tcp::serve(worker, address, rx, probe, tcp::passthrough)?))
             },
             |address, error| {
                 log!(
@@ -155,21 +154,15 @@ impl Listeners {
                 let (route, rx) = watch::channel(next.route.clone());
                 let task = match transport {
                     Transport::Tcp => {
-                        let listener =
-                            tcp::listen(address, &worker.runtime.tcp, worker.id)?;
                         let probe = tcp::SERVER_FIRST_PROBE;
-                        tcp::serve(worker, listener, rx, probe, tcp::forward)
+                        tcp::serve(worker, address, rx, probe, tcp::forward)?
                     }
                     Transport::Udp => {
                         let listener =
                             worker.group.bind_udp(address, worker.id, &worker.runtime)?;
-                        udp::serve(
-                            listener,
-                            rx,
-                            worker.admission.clone(),
-                            worker.runtime.udp.idle_timeout,
-                        )
-                        .boxed_local()
+                        let admission = worker.admission.clone();
+                        let idle = worker.runtime.udp.idle_timeout;
+                        udp::serve(listener, rx, admission, idle).boxed_local()
                     }
                 };
                 Ok((
@@ -322,14 +315,28 @@ pub async fn run(
     metrics: Arc<WorkerMetrics>,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    // record the resident ring after setup so fallback is visible on every worker.
+    let issuer = stellio::issuer();
+    let pressure = issuer.pressure();
+    log!(
+        info,
+        "starting proxy worker",
+        runtime = "stellio",
+        worker = id,
+        relay = traffic::strategy(pressure.strategy),
+        fallback = pressure.fallback,
+        capacity = pressure.capacity
+    );
     let retry_interval = runtime.listener_retry_interval;
+    let drain = runtime.worker_drain_timeout;
+    let incoming = group.steering.start(id, stop.clone());
     let snapshot = config.borrow_and_update().clone();
     let service = ProxyService::new(snapshot, &runtime, metrics)?;
     let server = Server::new(service, &runtime);
     let worker = Rc::new(Worker {
         id,
         runtime,
-        proxy_protocol: Cell::default(),
+        proxy_protocol: Rc::default(),
         admission,
         group,
         server,
@@ -349,5 +356,7 @@ pub async fn run(
         }
     }
     listeners.drain(&worker).await;
+    // remote admissions have their own source worker enforcing cancellation.
+    let _ = stellio::time::timeout(drain, incoming).await;
     Ok(())
 }

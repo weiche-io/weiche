@@ -1,12 +1,22 @@
 //! dispatch the controller, proxy, readiness probe and timing export commands.
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("weiche supports only Linux");
+
+mod affinity;
+mod control;
+mod ir;
+mod logging;
+mod metrics;
+mod proxy;
+mod traffic;
+
+use self::{
+    control::ProxySettings,
+    proxy::{Placement, config::RuntimeConfig},
+};
 use anyhow::{Context, bail};
 use mimalloc::MiMalloc;
-use weiche::{
-    affinity,
-    control::{self, ProxySettings},
-    log, logging,
-    proxy::{self, Placement, config::RuntimeConfig},
-};
 
 /// serve worker-local allocations through mimalloc's per-thread heaps.
 #[global_allocator]
@@ -14,7 +24,7 @@ static ALLOCATOR: MiMalloc = MiMalloc;
 
 /// configure logging and start the requested process role.
 fn main() -> anyhow::Result<()> {
-    // compio-quic also enables ring. select AWS-LC before kube or backend TLS starts.
+    // select AWS-LC before kube or backend TLS starts.
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install the TLS provider at startup");
@@ -34,19 +44,32 @@ fn main() -> anyhow::Result<()> {
             let cpu = placement.worker_cpu(0);
             affinity::pin(cpu)?;
             let _logs = logging::init(Some(placement.background_cpu()))?;
-            let io = proxy::runtime().context("create proxy runtime")?;
+            let mut io = proxy::runtime(&runtime, 0).context("create proxy runtime")?;
             log!(
                 info,
                 "starting data plane",
                 workers = runtime.workers.get(),
                 cpu = cpu,
                 background_cpu = placement.background_cpu(),
-                driver = format!("{:?}", io.driver_type())
+                runtime = "stellio"
             );
-            io.block_on(proxy::run(settings, runtime, placement))
+            io.block_on(proxy::run(settings, runtime, placement))?
         }
         [role] if role == "ready" => proxy::ready(),
-        [role] if role == "trace" => weiche::traffic::export(),
-        _ => bail!("usage: weiche controller | proxy | ready | trace"),
+        [role] if role == "trace" => traffic::export(),
+        [role] if role == "research" => traffic::research(),
+        _ => bail!("usage: weiche controller | proxy | ready | trace | research"),
     }
+}
+
+/// wait for Kubernetes termination or a foreground interrupt.
+async fn shutdown() -> anyhow::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = terminate.recv() => {},
+        _ = interrupt.recv() => {},
+    }
+    Ok(())
 }

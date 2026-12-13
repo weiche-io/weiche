@@ -1,5 +1,5 @@
 //! validate decoded HTTP/3 field sections and enforce the declared upload length.
-use compio::quic::h3::error::Code;
+use h3::error::Code;
 use http::{HeaderMap, header};
 use std::io;
 

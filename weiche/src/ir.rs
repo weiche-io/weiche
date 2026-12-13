@@ -16,8 +16,7 @@ pub use route::{
     RouteHost, Timeouts, hostname_matches,
 };
 pub use snapshot::{
-    Binding, ForwardingPolicy, GatewaySnapshot, Listener, PublishedSnapshot, Revision,
-    SocketRoutes,
+    Binding, GatewaySnapshot, Listener, PublishedSnapshot, Revision, SocketRoutes,
 };
 pub use tls::{BackendTls, ServerTls, SubjectAltName};
 pub use transport::{

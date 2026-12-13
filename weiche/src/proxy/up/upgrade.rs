@@ -137,7 +137,7 @@ impl Tunnel {
         restore(headers, &self.protocols);
     }
 
-    /// copy both directions with half-closes using poll-trait adapters on the compio worker.
+    /// copy both directions with half-closes using poll-trait adapters on the Stellio worker.
     pub async fn relay(self) -> anyhow::Result<()> {
         let (down, up) = futures::try_join!(self.downstream, self.upstream)?;
         tokio::io::copy_bidirectional(&mut TokioIo::new(down), &mut TokioIo::new(up))

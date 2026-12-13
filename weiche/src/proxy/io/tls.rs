@@ -1,14 +1,7 @@
-//! adapt rustls plaintext to hyper while compio owns the ciphertext in flight.
+//! adapt rustls plaintext to Hyper on the same Stellio socket as the handshake.
 use super::transport::Transport;
-
-use compio::{
-    BufResult,
-    driver::{SharedFd, ToSharedFd, op::ShutdownSocket},
-    runtime::{Submit, submit},
-    tls::rustls::{self, Connection},
-};
 use hyper::rt::{Read, ReadBufCursor, Write as HyperWrite};
-use socket2::Socket;
+use rustls::Connection;
 use std::{
     future::poll_fn,
     io::{self, BufRead, IoSlice, Write},
@@ -23,16 +16,14 @@ pub fn tls_error(error: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-/// worker-local TLS stream with immediate h2 reads and writes and io_uring fallback.
+/// worker-local TLS stream with nonblocking I/O and io_uring readiness.
 pub struct TlsIo {
-    /// buffered ciphertext and the underlying compio socket.
+    /// buffered ciphertext and the underlying socket.
     transport: Transport,
     /// rustls session owning decrypted application data.
     conn: Connection,
     /// whether close_notify has been queued.
     closing: bool,
-    /// in-flight shutdown of the socket write half.
-    shutdown: Option<Submit<ShutdownSocket<SharedFd<Socket>>>>,
     /// whether the write half has finished shutting down.
     closed: bool,
     /// terminal record error preserved across subsequent reads.
@@ -46,7 +37,6 @@ impl TlsIo {
             transport,
             conn,
             closing: false,
-            shutdown: None,
             closed: false,
             read_error: None,
         };
@@ -66,8 +56,6 @@ impl TlsIo {
         let sent = poll_fn(|cx| stream.poll_output(cx, false)).await;
         result?;
         sent?;
-        // let multiplexed h2 streams consume ready data and flush it in the same poll.
-        stream.transport.try_immediate_io = stream.negotiated_alpn() == Some(b"h2");
         Ok(stream)
     }
 
@@ -214,21 +202,12 @@ impl HyperWrite for TlsIo {
             self.closing = true;
         }
         ready!(self.poll_output(cx, false))?;
-        let this = &mut *self;
-        let shutdown = this.shutdown.get_or_insert_with(|| {
-            submit(ShutdownSocket::new(
-                this.transport.socket.to_shared_fd(),
-                Shutdown::Write,
-            ))
-        });
-        let BufResult(result, _) = ready!(Pin::new(shutdown).poll(cx));
-        this.shutdown = None;
-        if let Err(error) = result
+        if let Err(error) = self.transport.socket.get_ref().shutdown(Shutdown::Write)
             && error.kind() != io::ErrorKind::NotConnected
         {
             return Poll::Ready(Err(error));
         }
-        this.closed = true;
+        self.closed = true;
         Poll::Ready(Ok(()))
     }
 }

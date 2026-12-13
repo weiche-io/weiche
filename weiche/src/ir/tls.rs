@@ -2,12 +2,12 @@
 mod san;
 use super::Protocol;
 use anyhow::ensure;
-use compio::tls::rustls::{
+use ring::digest::{self, SHA256};
+use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, DnsName, PrivateKeyDer, pem::PemObject},
     sign::{CertifiedKey, SingleCertAndKey},
 };
-use ring::digest::{self, SHA256};
 pub use san::SubjectAltName;
 use serde::{Deserialize, Serialize, Serializer};
 use std::{

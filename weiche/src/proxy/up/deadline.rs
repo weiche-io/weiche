@@ -1,6 +1,5 @@
 //! absolute deadlines shared by admission, dispatch and body streaming.
 use super::super::super::ir::Timeouts;
-use compio::runtime::{self, time::sleep_until};
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
     cell::RefCell,
@@ -10,6 +9,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use stellio::{self as runtime, time::sleep_until};
 
 /// the request deadline survives retries while each attempt gets a fresh backend budget.
 #[derive(Clone, Copy)]
@@ -83,7 +83,7 @@ pub enum TimedBody<B, G = ()> {
         /// absolute limit used when a frame and its timer become ready together.
         end: Instant,
         /// cancellable task that wakes the consumer on expiry.
-        alarm: runtime::JoinHandle<()>,
+        alarm: runtime::Task<()>,
     },
     /// final data, trailers, EOF or an error have been delivered.
     Done,

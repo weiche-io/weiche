@@ -1,5 +1,6 @@
-//! upstream HTTP client handshakes and connections on the owning compio runtime.
+//! upstream HTTP client handshakes and connections on the owning Stellio runtime.
 use super::super::super::log;
+use super::super::driver::Driver;
 use super::{
     super::{
         super::ir::Protocol,
@@ -14,17 +15,17 @@ use super::{
     pool::ConnectionPool,
 };
 use anyhow::ensure;
-use compio::{runtime, tls::rustls::pki_types::ServerName};
-use cyper_core::{CompioExecutor, CompioTimer};
 use futures::TryFutureExt;
 use hyper::client::conn::{http1, http2};
+use rustls::pki_types::ServerName;
+use stellio as runtime;
 
 /// request sender paired with its worker-local connection driver.
 pub struct Connected<S = http1::SendRequest<TimedBody<RequestBody>>> {
     /// hyper handle for dispatching requests.
     pub sender: S,
     /// cancelling a lease also cancels its driver on the owning runtime.
-    _driver: runtime::JoinHandle<()>,
+    _driver: runtime::Task<()>,
 }
 
 impl ConnectionPool {
@@ -51,8 +52,8 @@ impl ConnectionPool {
         &self,
         endpoint: &EndpointKey,
     ) -> anyhow::Result<Connected<http2::SendRequest<Upload>>> {
-        let (sender, connection) = http2::Builder::new(CompioExecutor)
-            .timer(CompioTimer)
+        let (sender, connection) = http2::Builder::new(Driver)
+            .timer(Driver)
             .max_send_buf_size(self.max_buffer)
             .max_header_list_size(self.max_buffer as u32)
             .handshake(open(endpoint, &self.tcp).await?)
@@ -73,7 +74,7 @@ impl ConnectionPool {
 /// open TCP and negotiate backend TLS when configured.
 async fn open(endpoint: &EndpointKey, tcp: &TcpConfig) -> anyhow::Result<Io> {
     let stream = tcp::connect(endpoint.address, tcp).await?;
-    let Some(tls) = &endpoint.tls else { return Ok(Io::plain(stream)?) };
+    let Some(tls) = &endpoint.tls else { return Ok(Io::plain(stream)) };
     let name = ServerName::DnsName(tls.hostname.clone());
     let stream = TlsIo::connect(stream, name, tls.config()).await?;
     // the HTTP/2 client sends its preface immediately and requires h2 on TLS connections.

@@ -1,15 +1,14 @@
-//! adapt compio sockets for worker-local HTTP and TLS connections.
+//! adapt Stellio sockets for worker-local HTTP and TLS connections.
 mod handshake;
-mod plain;
+mod socket;
 mod tls;
 mod transport;
 
 pub use handshake::AcceptedTls;
-pub use plain::PlainIo;
+pub use socket::PlainIo;
 pub use tls::TlsIo;
 
 use super::super::traffic::{Flow, Protocol};
-use compio::net::TcpStream;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use send_wrapper::SendWrapper;
 use std::{
@@ -17,6 +16,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
+use stellio::net::TcpStream;
 
 /// worker-local HTTP transport covering plain TCP and io_uring TLS connections.
 pub struct Io(
@@ -25,7 +25,7 @@ pub struct Io(
 );
 
 /// hyper erases upgraded transports behind a Send bound. all polling and destruction
-/// stays on the owning compio worker, enforced by the wrapper's thread check.
+/// stays on the owning Stellio worker, enforced by the wrapper's thread check.
 enum Transport {
     /// cleartext socket adapter.
     Plain(PlainIo),
@@ -34,16 +34,16 @@ enum Transport {
 }
 
 impl Io {
-    /// build an uninitialized, readiness-cached plain HTTP socket.
-    pub fn plain(stream: TcpStream) -> io::Result<Self> {
-        Ok(Self(SendWrapper::new(Transport::Plain(PlainIo::new(stream)?))))
+    /// build a plain HTTP transport over an established socket.
+    pub fn plain(stream: TcpStream) -> Self {
+        Self(SendWrapper::new(Transport::Plain(PlainIo::new(stream))))
     }
 
-    /// sample only client-facing HTTP sockets, including upgraded transports.
-    pub fn downstream(stream: TcpStream) -> io::Result<Self> {
-        let mut plain = PlainIo::new(stream)?;
-        plain.trace = Flow::open(Protocol::Http);
-        Ok(Self(SendWrapper::new(Transport::Plain(plain))))
+    /// keep upstream connections and metrics sockets outside downstream sampling.
+    pub fn downstream(stream: TcpStream) -> Self {
+        let mut socket = PlainIo::new(stream);
+        socket.trace = Flow::open(Protocol::Http);
+        Self(SendWrapper::new(Transport::Plain(socket)))
     }
 
     /// wrap a completed io_uring TLS transport.

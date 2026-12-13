@@ -142,7 +142,7 @@ impl Drop for RequestGuard {
 
 /// shared proxy metrics registry aggregated only on Prometheus scrapes.
 pub struct ProxyMetrics {
-    /// one cache-line-aligned shard per compio worker.
+    /// one cache-line-aligned shard per Stellio worker.
     workers: Box<[Arc<WorkerMetrics>]>,
     /// last applied gateway snapshot revision.
     snapshot_revision: AtomicU64,
@@ -196,6 +196,7 @@ impl ProxyMetrics {
         active_conns: usize,
         conn_limit: usize,
         rejected_conns: u64,
+        directory: &super::proxy::net::steering::Directory,
     ) -> String {
         let mut out = String::with_capacity(4096);
         let mut in_flight: i64 = 0;
@@ -322,6 +323,7 @@ impl ProxyMetrics {
         let _ = writeln!(out, "# HELP weiche_ready Whether the proxy is ready to serve.");
         let _ = writeln!(out, "# TYPE weiche_ready gauge");
         let _ = writeln!(out, "weiche_ready {}", self.ready.load(Ordering::Relaxed));
+        super::traffic::render_issuers(&mut out, directory);
         super::traffic::render(&mut out);
         out
     }

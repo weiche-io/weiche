@@ -8,4 +8,3 @@ SHELL     := bash
 include mk/log.mk
 include weiche.io/Makefile
 include mk/conformance.mk
-include test/k8s/k8s.mk

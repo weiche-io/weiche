@@ -4,10 +4,8 @@ use super::{
     fields::{self, ContentLength},
 };
 use bytes::{Buf, Bytes};
-use compio::quic::{
-    RecvStream,
-    h3::{error::Code, server::RequestStream},
-};
+use h3::{error::Code, server::RequestStream};
+use h3_quinn::RecvStream;
 use hyper::body::{Body, Frame};
 use std::{
     io,

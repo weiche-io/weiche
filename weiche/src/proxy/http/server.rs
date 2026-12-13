@@ -1,5 +1,6 @@
 //! serve downstream HTTP/1 and HTTP/2 connections on their owning runtime.
 use super::super::super::log;
+use super::super::driver::Driver;
 use super::super::{
     super::ir::{Binding, Listener, ServerTls},
     admission::Permit,
@@ -11,16 +12,12 @@ use super::super::{
     worker::{HttpListener, Task, Worker},
 };
 use super::{ProxyService, RequestBody, access::Access, timing::MeasuredBody};
-use compio::{
-    net::TcpStream,
-    runtime::{self, time::timeout},
-};
-use cyper_core::{CompioExecutor, CompioTimer};
 use futures::{FutureExt, stream};
 use http::Method;
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::server::conn::auto::Builder;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
+use stellio::{self as runtime, net::TcpStream, time::timeout};
 use tokio::sync::watch;
 
 /// downstream HTTP/1 and HTTP/2 server configured for one worker.
@@ -30,20 +27,20 @@ pub struct Server {
     /// strict HTTP/1 server for a TLS connection negotiated with ALPN.
     http1: http1::Builder,
     /// cleartext protocol detection and HTTP/2 configuration.
-    builder: Builder<CompioExecutor>,
+    builder: Builder<Driver>,
 }
 
 impl Server {
     /// configure protocol limits on cleartext and ALPN-selected servers.
     pub fn new(service: ProxyService, config: &RuntimeConfig) -> Self {
-        let mut builder = Builder::new(CompioExecutor);
+        let mut builder = Builder::new(Driver);
         builder
             .http1()
             .max_headers(config.http_max_headers)
             .max_buf_size(config.http_max_buffer);
         builder
             .http2()
-            .timer(CompioTimer)
+            .timer(Driver)
             .max_concurrent_streams(config.http2_max_concurrent_streams)
             .max_send_buf_size(config.http_max_buffer)
             .max_header_list_size(config.http_max_buffer as u32);
@@ -71,8 +68,8 @@ impl Worker {
             let (connections, _) = watch::channel(false);
             // hyper connections run independently so upgraded tunnels can finish draining.
             tcp::accept(
-                &worker,
-                socket,
+                &worker.admission,
+                &socket,
                 &mut rx,
                 &mut stream::empty::<()>(),
                 |accepted, certs, permit, _| {
@@ -101,7 +98,7 @@ impl Worker {
         self: Rc<Self>,
         listener: Rc<Binding>,
         certs: Rc<[Arc<ServerTls>]>,
-        (mut stream, peer): (TcpStream, SocketAddr),
+        (stream, peer): (TcpStream, SocketAddr),
         proxy_protocol: bool,
         permit: Permit,
         mut shutdown: watch::Receiver<bool>,
@@ -120,7 +117,7 @@ impl Worker {
         }
         let peer = tokio::select! {
             _ = shutdown.changed() => return,
-            result = tcp::client_addr(&mut stream, peer, proxy_protocol, tcp::PROXY_HEADER_TIMEOUT) => match result {
+            result = tcp::client_addr(&stream, peer, proxy_protocol, tcp::PROXY_HEADER_TIMEOUT) => match result {
                 Ok(peer) => peer,
                 Err(_) => return,
             },
@@ -143,17 +140,7 @@ impl Worker {
             let h2 = stream.negotiated_alpn() == Some(b"h2");
             (Io::tls(stream), Some(h2), Some(selected))
         } else {
-            let Ok(stream) = Io::downstream(stream).inspect_err(|error| {
-                log!(
-                    warn,
-                    "failed to prepare HTTP socket",
-                    peer = peer.to_string(),
-                    error = error.to_string()
-                );
-            }) else {
-                return;
-            };
-            (stream, None, None)
+            (Io::downstream(stream), None, None)
         };
         drop(certs);
         let drain = self.runtime.connection_drain_timeout;

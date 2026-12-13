@@ -1,8 +1,8 @@
 //! coordinate UDP socket ownership across workers and protocol changes.
 use super::super::super::log;
 use super::{super::config::SocketBuffers, bind_socket, cid};
-use compio::net::UdpSocket;
 use socket2::{Protocol, Socket, Type};
+use std::net::UdpSocket;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io,
@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// live groups indexed by address, shared across all compio runtimes.
+/// live groups indexed by address, shared across all workers.
 #[derive(Clone, Default)]
 pub struct Groups(
     /// address registry locked across group creation and retirement.
@@ -68,7 +68,7 @@ impl Group {
         Ok(Self { mode, sockets })
     }
 
-    /// claim the slot only after attaching a descriptor to the worker runtime.
+    /// claim the slot only after duplicating the bound descriptor.
     fn acquire(&mut self, id: usize, mode: DatagramMode) -> io::Result<UdpSocket> {
         let slot = self.sockets.get_mut(id).ok_or(io::ErrorKind::InvalidInput)?;
         if self.mode != mode || slot.busy {
@@ -77,7 +77,7 @@ impl Group {
                 "previous udp listener is draining",
             ));
         }
-        let socket = UdpSocket::from_std(slot.socket.try_clone()?.into())?;
+        let socket = slot.socket.try_clone()?.into();
         slot.busy = true;
         Ok(socket)
     }

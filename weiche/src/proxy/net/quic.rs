@@ -1,6 +1,7 @@
 //! maintain one QUIC endpoint per terminating HTTPS socket on each worker.
-//! compio drives UDP I/O, packet dispatch and per-connection timers for quinn-proto.
+//! Stellio drives Quinn packet I/O, connection tasks and timers.
 use super::super::super::log;
+use super::super::driver::{Driver, datagrams};
 use super::super::{
     super::ir::{Binding, ServerTls},
     admission::Permit,
@@ -8,24 +9,18 @@ use super::super::{
     stopped,
     worker::{HttpListener, Task, Worker},
 };
-use super::{cid, group, h3};
-use compio::{
-    quic::{
-        Connecting, Endpoint, EndpointConfig, ServerBuilder, ServerConfig,
-        TransportConfig,
-    },
-    runtime::{
-        self,
-        time::{timeout, timeout_at},
-    },
-    tls::rustls::{
-        self,
-        server::{ClientHello, ResolvesServerCert},
-        sign::CertifiedKey,
-    },
-};
+use super::{cid, h3};
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use quinn::{
+    Connecting, Endpoint, EndpointConfig, ServerConfig, TransportConfig,
+    crypto::rustls::{HandshakeData, QuicServerConfig},
+};
+use rustls::{
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+};
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Instant};
+use stellio::time::{timeout, timeout_at};
 use tokio::sync::watch;
 
 /// immutable listener table used to resolve both the certificate and the HTTP/3 listener.
@@ -33,19 +28,18 @@ use tokio::sync::watch;
 struct Certificates(Vec<Arc<ServerTls>>);
 
 impl Certificates {
-    /// pair the HTTP/3 server builder with the certificate table used for its handshakes.
+    /// pair the HTTP/3 server configuration with the certificate table used for its handshakes.
     fn configure(
         certs: &[Arc<ServerTls>],
-    ) -> (Arc<Self>, ServerBuilder<rustls::ServerConfig>) {
+    ) -> io::Result<(Arc<Self>, Arc<QuicServerConfig>)> {
         let keys = Arc::new(Self(certs.to_vec()));
-        let tls = rustls::ServerConfig::builder_with_protocol_versions(&[
+        let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[
             &rustls::version::TLS13,
         ])
         .with_no_client_auth()
         .with_cert_resolver(keys.clone());
-        let builder = ServerBuilder::new_with_rustls_server_config(tls)
-            .with_alpn_protocols(&["h3"]);
-        (keys, builder)
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        Ok((keys, Arc::new(QuicServerConfig::try_from(tls).map_err(io::Error::other)?)))
     }
 }
 
@@ -84,9 +78,9 @@ impl Listener {
         let (socket, reader) =
             worker.group.bind_quic(address, worker.id, quic.buffers)?;
         let mut updates = http.certs.subscribe();
-        let (keys, builder) = Certificates::configure(&updates.borrow_and_update());
+        let (keys, crypto) = Certificates::configure(&updates.borrow_and_update())?;
         let binding = http.binding.clone();
-        let mut config = builder.build();
+        let mut config = ServerConfig::with_crypto(crypto);
         let mut transport = TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(quic.max_concurrent_bidi_streams.into())
@@ -101,7 +95,12 @@ impl Listener {
             endpoint.cid_generator(move || Box::new(cid::Generator(worker)));
         }
         // the reuseport group owns the bound socket and routes its CIDs to this worker.
-        let endpoint = Endpoint::new(socket, endpoint, Some(config.clone()), None)?;
+        let endpoint = Endpoint::new_with_abstract_socket(
+            endpoint,
+            Some(config.clone()),
+            datagrams(socket, reader)?,
+            Arc::new(Driver),
+        )?;
         let (stop, shutdown) = watch::channel(false);
         let service = worker.server.service.clone();
         service.set_http3(
@@ -109,7 +108,7 @@ impl Listener {
             Some(quic.advertised_port.map_or(binding.port, |port| port.get())),
         );
         let incoming = Acceptor { endpoint, config, keys, updates };
-        let task = serve(incoming, worker.clone(), binding.clone(), shutdown, reader);
+        let task = serve(incoming, worker.clone(), binding.clone(), shutdown);
         Ok((Self { binding, service, _stop: stop }, task.boxed_local()))
     }
 }
@@ -132,7 +131,6 @@ async fn serve(
     worker: Rc<Worker>,
     binding: Rc<Binding>,
     shutdown: watch::Receiver<bool>,
-    reader: group::Reader,
 ) -> io::Result<()> {
     let Acceptor { endpoint, mut config, mut keys, mut updates } = acceptor;
     let stopping = stopped(shutdown.clone());
@@ -144,17 +142,17 @@ async fn serve(
             _ = &mut stopping => break,
             changed = updates.changed() => {
                 if changed.is_err() { break; }
-                let (next, builder) = Certificates::configure(&updates.borrow_and_update());
+                let (next, crypto) = Certificates::configure(&updates.borrow_and_update())?;
                 keys = next;
-                config.crypto = builder.build().crypto;
+                config.crypto = crypto;
                 endpoint.set_server_config(Some(config.clone()));
             }
             Some(()) = connections.next(), if !connections.is_empty() => {},
-            incoming = endpoint.wait_incoming() => {
+            incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
                 if let Some(permit) = worker.admission.acquire() {
                     // the first packet may predate a reload. pin the resolver used by this handshake.
-                    match incoming.accept_with(config.clone()) {
+                    match incoming.accept_with(Arc::new(config.clone())) {
                         Ok(connecting) => connections.push(connection(connecting, keys.clone(), &worker, &binding, permit, shutdown.clone())),
                         Err(error) => log!(debug, "quic accept failed", error = error.to_string()),
                     }
@@ -170,19 +168,9 @@ async fn serve(
         timeout_at(deadline, async { while connections.next().await.is_some() {} }).await;
     drop(connections);
     endpoint.close(0x100u32.into(), b"listener removed");
-    let mut closing = Box::pin(async move {
-        let result = endpoint.shutdown().await;
-        drop(reader);
-        result
-    });
-    match timeout_at(deadline, &mut closing).await {
-        Ok(result) => result,
-        Err(_) => {
-            // keep the UDP slot reserved until the driver actually releases it.
-            runtime::spawn(closing).detach();
-            Ok(())
-        }
-    }
+    // the socket itself holds the reservation until Quinn and its polls retire.
+    let _ = timeout_at(deadline, endpoint.wait_idle()).await;
+    Ok(())
 }
 
 /// hold admission through QUIC negotiation, HTTP/3 setup and the session's drain.
@@ -197,9 +185,12 @@ async fn connection(
     let config = &worker.runtime;
     let mut stopping = std::pin::pin!(stopped(shutdown));
     let handshake = async {
-        // wait for the handshake before serving any 0-RTT data accepted by the builder.
-        let mut transport = connecting.await?;
-        let hello = transport.handshake_data()?;
+        let transport = connecting.await?;
+        // only a completed rustls handshake can select a listener for this session.
+        let hello = transport
+            .handshake_data()
+            .and_then(|data| data.downcast::<HandshakeData>().ok())
+            .ok_or_else(|| io::Error::other("missing QUIC TLS handshake"))?;
         // a resumed connection must still select a listener from its handshake configuration.
         let selected = ServerTls::for_sni(&keys.0, hello.server_name.as_deref())
             .ok_or_else(|| io::Error::other("SNI does not match a listener hostname"))?

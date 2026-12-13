@@ -20,7 +20,17 @@
         in
         {
           default = pkgs.mkShell {
-            packages = [ (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml) ];
+            packages = [
+              (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+              pkgs.llvmPackages.clang-unwrapped
+            ];
+            buildInputs = with pkgs; [
+              libbpf
+              elfutils
+              zlib
+            ];
+            # clang's BPF target needs explicit headers for the host architecture.
+            CPATH = "${pkgs.libbpf}/include:${pkgs.linuxHeaders}/include";
           };
         }
       );
