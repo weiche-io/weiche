@@ -1,7 +1,10 @@
 //! accept Gateway TCP connections and relay streams with bidirectional half-close.
 mod protocol;
 
-use super::super::super::log;
+use super::super::super::{
+    log,
+    traffic::{Event, Flow, Protocol},
+};
 use super::super::{
     super::ir::{StreamRoute, TlsSocket},
     admission::Permit,
@@ -11,8 +14,8 @@ use super::super::{
 pub use super::listen_tcp as listen;
 use compio::{
     BufResult,
-    buf::{IntoInner, IoBufExt},
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy},
+    buf::{IntoInner, IoBuf, IoBufExt, IoBufMut},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy},
     net::{TcpListener, TcpStream},
     runtime::time::timeout,
     tls::rustls::pki_types::DnsName,
@@ -125,7 +128,7 @@ pub async fn forward(
     config: &RuntimeConfig,
 ) -> io::Result<()> {
     let Some(address) = routes.borrow().select() else { return Ok(()) };
-    relay(client, address, &config.tcp, Vec::new()).await
+    relay(client, address, &config.tcp, Vec::new(), Flow::open(Protocol::Tcp)).await
 }
 
 /// open a backend stream with the same TCP policy for raw and HTTP connections.
@@ -137,12 +140,50 @@ pub async fn connect(address: SocketAddr, tcp: &TcpConfig) -> io::Result<TcpStre
     Ok(stream)
 }
 
+/// observe only the downstream Compio half so each byte is counted once.
+struct Observed<'a, T>(&'a mut T, &'a Flow);
+
+impl<T: AsyncRead> AsyncRead for Observed<'_, T> {
+    /// include the original reads used to parse a fragmented ClientHello.
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        let result = self.0.read(buf).await;
+        if let Ok(n) = result.0 {
+            self.1.read(n);
+        }
+        result
+    }
+}
+
+impl<T: AsyncWrite> AsyncWrite for Observed<'_, T> {
+    /// count only the bytes accepted by this write, including short writes.
+    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        let result = self.0.write(buf).await;
+        if let Ok(n) = result.0
+            && n != 0
+        {
+            self.1.record(Event::Down, n);
+        }
+        result
+    }
+    /// preserve the copy helper's flush behavior.
+    async fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().await
+    }
+    /// report the downstream FIN after a successful half-close.
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.0.shutdown().await?;
+        self.1.record(Event::DownEof, 0);
+        Ok(())
+    }
+}
+
 /// send any consumed prefix verbatim before relaying both halves of the stream.
 async fn relay(
     client: TcpStream,
     address: SocketAddr,
     tcp: &TcpConfig,
     prefix: Vec<u8>,
+    trace: Flow,
 ) -> io::Result<()> {
     client.set_nodelay(tcp.nodelay)?;
     let mut upstream = connect(address, tcp).await?;
@@ -152,7 +193,13 @@ async fn relay(
     let (mut cr, mut cw) = client.split();
     let (mut ur, mut uw) = upstream.split();
     // compio copy flushes and shuts down its writer at EOF while the reverse copy continues.
-    futures::try_join!(copy(&mut cr, &mut uw), copy(&mut ur, &mut cw))?;
+    if trace.sampled() {
+        let mut reader = Observed(&mut cr, &trace);
+        let mut writer = Observed(&mut cw, &trace);
+        futures::try_join!(copy(&mut reader, &mut uw), copy(&mut ur, &mut writer))?;
+    } else {
+        futures::try_join!(copy(&mut cr, &mut uw), copy(&mut ur, &mut cw))?;
+    }
     Ok(())
 }
 
@@ -165,14 +212,16 @@ pub async fn passthrough(
     routes: watch::Receiver<Arc<TlsSocket>>,
     config: &RuntimeConfig,
 ) -> io::Result<()> {
-    let (prefix, host) = timeout(config.tls_handshake_timeout, client_hello(&mut client))
+    let trace = Flow::open(Protocol::Passthrough);
+    let mut reader = Observed(&mut client, &trace);
+    let (prefix, host) = timeout(config.tls_handshake_timeout, client_hello(&mut reader))
         .await
         .map_err(|_| io::ErrorKind::TimedOut)??;
     if routes.has_changed().is_err() {
         return Ok(());
     }
     let Some(address) = routes.borrow().select(&host) else { return Ok(()) };
-    relay(client, address, &config.tcp, prefix).await
+    relay(client, address, &config.tcp, prefix, trace).await
 }
 
 /// assemble the first handshake across records while retaining every byte for replay.

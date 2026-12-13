@@ -1,4 +1,5 @@
 //! proxy UDP datagrams with a connected upstream socket per downstream peer.
+use super::super::super::traffic::{Event, Flow as Trace, Protocol};
 use super::{
     super::{
         super::ir::StreamRoute,
@@ -39,6 +40,8 @@ pub async fn serve(
 
 /// upstream socket and idle accounting for one downstream peer.
 struct Flow {
+    /// sampled once for this peer's lifetime, independent of its address.
+    trace: Trace,
     /// selected backend for this flow.
     target: SocketAddr,
     /// connected socket for sending and receiving backend datagrams.
@@ -60,7 +63,13 @@ impl Flow {
         let upstream = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
         upstream.connect(target).await?;
         let active = Cell::new(Instant::now());
-        Ok(Self { target, upstream, active, _permit: permit })
+        Ok(Self {
+            trace: Trace::open(Protocol::Udp),
+            target,
+            upstream,
+            active,
+            _permit: permit,
+        })
     }
     /// receive independently of the client's next packet, including multi-datagram replies.
     async fn replies(
@@ -85,9 +94,10 @@ impl Flow {
             let Ok(len) = received else { break };
             packet.truncate(len);
             let BufResult(sent, mut packet) = socket.send_to(packet, peer).await;
-            if sent.is_err() {
+            let Ok(bytes) = sent else {
                 break;
-            }
+            };
+            self.trace.record(Event::Down, bytes);
             self.active.set(Instant::now());
             packet.clear();
             receiving.set(self.upstream.recv(packet));
@@ -153,6 +163,8 @@ async fn forward(
                     Err(_) => false,
                 }
             {
+                // zero-length UDP packets remain data events, never EOF.
+                flow.trace.record(Event::Up, len);
                 let BufResult(sent, buf) = flow.upstream.send(packet).await;
                 if sent.is_ok() {
                     flow.active.set(Instant::now());
