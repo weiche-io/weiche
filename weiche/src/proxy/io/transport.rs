@@ -1,4 +1,5 @@
 //! move owned ciphertext buffers between rustls and the worker's compio socket.
+use super::super::super::traffic::{Event, Flow};
 use compio::{
     BufResult,
     driver::op::{RecvFlags, SendFlags},
@@ -48,6 +49,8 @@ impl ArcWake for SendWake {
 
 /// keep one receive and one send in flight with buffers owned until completion.
 pub struct Transport {
+    /// record downstream ciphertext at the socket boundary, including handshakes.
+    pub trace: Flow,
     /// socket shared with outstanding compio operations.
     pub socket: Rc<TcpStream>,
     /// received records and the next unread byte.
@@ -70,6 +73,7 @@ impl Transport {
     /// wrap the configured socket and reserve its reusable receive buffer.
     pub fn new(socket: TcpStream) -> Self {
         Self {
+            trace: Flow::default(),
             socket: Rc::new(socket),
             input: Cursor::new(Vec::with_capacity(64 * 1024)),
             try_immediate_io: false,
@@ -100,6 +104,7 @@ impl Transport {
                         )? {
                             // safety: recv initialized the first n bytes of the empty buffer.
                             unsafe { buf.set_len(n) };
+                            self.trace.read(n);
                             self.input.set_position(0);
                             return Poll::Ready(Ok(()));
                         }
@@ -112,6 +117,9 @@ impl Transport {
             };
             let BufResult(result, buf) = ready!(recv.as_mut().poll(cx));
             self.recv = None;
+            if let Ok(n) = result {
+                self.trace.read(n);
+            }
             self.input = Cursor::new(buf);
             match result {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -142,6 +150,7 @@ impl Transport {
         match immediate(socket.send_with_flags(&self.output, flags.bits() as _)) {
             Ok(Some(0)) => Err(self.fail_send(io::ErrorKind::WriteZero.into())),
             Ok(Some(n)) => {
+                self.trace.record(Event::Down, n);
                 self.output.drain(..n);
                 Ok(())
             }
@@ -189,6 +198,7 @@ impl Transport {
             if let Err(error) = result {
                 return Poll::Ready(Err(self.fail_send(error)));
             }
+            self.trace.record(Event::Down, buf.len());
             buf.clear();
             self.output = buf;
         }

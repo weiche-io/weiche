@@ -1,4 +1,5 @@
 //! plain HTTP socket transport with uninitialized reads and readiness caching.
+use super::super::super::traffic::{Event, Flow};
 use compio::{
     BufResult,
     buf::IntoInner,
@@ -21,6 +22,8 @@ use std::{
 
 /// worker-local nonblocking TCP stream for hyper without zero-fill or thread checks.
 pub struct PlainIo {
+    /// empty for backend sockets and metrics listeners.
+    pub trace: Flow,
     /// nonblocking socket registered with this worker.
     socket: SharedFd<Socket>,
     /// pending poll for read readiness.
@@ -39,6 +42,7 @@ impl PlainIo {
         // into_poll_fd switches the descriptor to nonblocking mode once.
         let socket = stream.into_poll_fd()?.into_inner();
         Ok(Self {
+            trace: Flow::default(),
             socket,
             read_wait: None,
             write_wait: None,
@@ -100,6 +104,7 @@ impl Read for PlainIo {
             |socket| socket.recv(unsafe { buf.as_mut() }),
         ))?;
         unsafe { buf.advance(n) };
+        this.trace.read(n);
         // a short read drains the Linux TCP receive queue; clear readiness to skip a blind EAGAIN.
         if n > 0 && n < cap {
             this.read_ready = false;
@@ -130,6 +135,9 @@ impl Write for PlainIo {
         if n > 0 && n < buf.len() {
             this.write_ready = false;
         }
+        if n != 0 {
+            this.trace.record(Event::Down, n);
+        }
         Poll::Ready(Ok(n))
     }
 
@@ -156,6 +164,9 @@ impl Write for PlainIo {
         if n > 0 && n < total {
             this.write_ready = false;
         }
+        if n != 0 {
+            this.trace.record(Event::Down, n);
+        }
         Poll::Ready(Ok(n))
     }
 
@@ -179,6 +190,7 @@ impl Write for PlainIo {
             result => result,
         };
         if result.is_ok() {
+            self.trace.record(Event::DownEof, 0);
             self.write_wait = None;
         }
         Poll::Ready(result)

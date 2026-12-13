@@ -2837,12 +2837,13 @@ dependencies = [
 
 [[package]]
 name = "weiche"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "bytes",
  "chrono",
  "compio",
+ "crossbeam-queue",
  "cyper-core",
  "fastrand",
  "form_urlencoded",

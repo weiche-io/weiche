@@ -1,0 +1,285 @@
+//! optional, payload-free downstream timing. only the background thread owns files.
+mod config;
+mod storage;
+pub use config::Config;
+
+use crossbeam_queue::ArrayQueue;
+use std::{
+    env,
+    fmt::Write,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
+    thread::{self, JoinHandle},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// one recorder for the lifetime of the proxy process. controllers never initialize it.
+static RECORDER: OnceLock<Recorder> = OnceLock::new();
+
+/// closed vocabulary shared by the writer and the offline decoder.
+macro_rules! codes {
+    ($name:ident, $($variant:ident => $text:literal),+) => {
+        #[doc = concat!("stable v1 ",stringify!($name)," codes, in wire order.")]
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        pub enum $name {
+            $(#[doc=$text] $variant,)+
+        }
+        impl $name {
+            /// reject unknown codes rather than silently mislabel measurements.
+            fn decode(code: u8) -> io::Result<&'static str> {
+                [$($text),+].get(code as usize).copied().ok_or_else(|| io::ErrorKind::InvalidData.into())
+            }
+        }
+    }
+}
+
+codes!(Protocol, Tcp=>"tcp", Passthrough=>"tls_passthrough", Http=>"http",
+    Https=>"https", Udp=>"udp", H3=>"h3");
+codes!(Event, Open=>"open", Up=>"up", Down=>"down", UpEof=>"up_eof",
+    DownEof=>"down_eof", Close=>"close", Request=>"request", Response=>"response");
+
+/// live capture settings and bounded handoff from all Compio workers.
+struct Recorder {
+    /// monotonic origin shared across workers.
+    start: Instant,
+    /// requested settings shared only by the Gateway watch and storage thread.
+    requested: Mutex<Option<Config>>,
+    /// zero disables sampling, a fresh generation fences existing flows on each change.
+    active: AtomicU64,
+    /// published by the writer before activating each capture interval.
+    every: AtomicU32,
+    /// process-local identifier allocator, independent of network addresses.
+    next: AtomicU64,
+    /// tag queued rows to keep late completions out of a later capture interval.
+    queue: ArrayQueue<(u64, [u8; 32])>,
+    /// records rejected by a full queue or lost on a storage error.
+    dropped: AtomicU64,
+    /// complete rows accepted by the filesystem.
+    written: AtomicU64,
+    /// failed filesystem operations.
+    errors: AtomicU64,
+    /// stop accepting events and drain the tail on proxy shutdown.
+    stop: AtomicBool,
+}
+
+/// sampled state shared across the halves of a connection or HTTP/3 session.
+struct Selected {
+    /// destination queue, always valid for the lifetime of the process.
+    recorder: &'static Recorder,
+    /// interval that admitted this flow. never resume a partially observed flow.
+    generation: u64,
+    /// opaque identifier local to this run.
+    id: u64,
+    /// allocate sequence numbers before enqueueing so gaps remain visible.
+    seq: AtomicU64,
+    /// downstream protocol, without address, listener or route names.
+    protocol: Protocol,
+}
+
+impl Selected {
+    /// timestamp a successful transfer without inspecting its payload.
+    fn record(&self, event: Event, bytes: usize) {
+        let r = self.recorder;
+        // disabling capture also revokes long-lived streams and UDP peers.
+        if r.active.load(Acquire) != self.generation {
+            return;
+        }
+        let mut row = [0; 32];
+        row[..8].copy_from_slice(&(r.start.elapsed().as_nanos() as u64).to_le_bytes());
+        row[8..16].copy_from_slice(&self.id.to_le_bytes());
+        row[16..24].copy_from_slice(&self.seq.fetch_add(1, Relaxed).to_le_bytes());
+        row[24..28].copy_from_slice(&(bytes as u32).to_le_bytes());
+        row[28] = self.protocol as u8;
+        row[29] = event as u8;
+        if r.queue.push((self.generation, row)).is_err() {
+            r.dropped.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+impl Drop for Selected {
+    /// cancellation and errors close a flow even without a clean EOF.
+    fn drop(&mut self) {
+        self.record(Event::Close, 0);
+    }
+}
+
+/// an empty handle adds no allocation, clock read or queue operation.
+#[derive(Clone, Default)]
+pub struct Flow(Option<Arc<Selected>>);
+
+impl Flow {
+    /// select once at admission, before either direction starts.
+    pub fn open(protocol: Protocol) -> Self {
+        let Some(r) = RECORDER.get() else { return Self::default() };
+        let generation = r.active.load(Acquire);
+        if generation == 0 || fastrand::u32(..r.every.load(Relaxed)) != 0 {
+            return Self::default();
+        }
+        let selected = Arc::new(Selected {
+            recorder: r,
+            generation,
+            id: r.next.fetch_add(1, Relaxed),
+            seq: AtomicU64::new(0),
+            protocol,
+        });
+        selected.record(Event::Open, 0);
+        Self(Some(selected))
+    }
+
+    /// preserve the original copy path for unsampled TCP connections.
+    pub fn sampled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// record a direction or lifecycle marker, including zero-byte datagrams.
+    pub fn record(&self, event: Event, bytes: usize) {
+        if let Some(s) = &self.0 {
+            s.record(event, bytes);
+        }
+    }
+
+    /// a zero-byte stream read signals an upload half-close.
+    pub fn read(&self, bytes: usize) {
+        self.record(if bytes == 0 { Event::UpEof } else { Event::Up }, bytes);
+    }
+}
+
+/// expose aggregate health without introducing per-connection labels.
+pub fn render(out: &mut String) {
+    if let Some(r) = RECORDER.get() {
+        let _ = writeln!(
+            out,
+            "# HELP weiche_traffic_active Whether a sampling interval is active."
+        );
+        let _ = writeln!(out, "# TYPE weiche_traffic_active gauge");
+        let _ = writeln!(
+            out,
+            "weiche_traffic_active {}",
+            u8::from(r.active.load(Acquire) != 0)
+        );
+        for (name, counter, help) in [
+            ("events_written", &r.written, "Timing events written before rotation."),
+            (
+                "events_dropped",
+                &r.dropped,
+                "Timing events lost to queue pressure or storage failure.",
+            ),
+            ("storage_errors", &r.errors, "Failed timing storage operations."),
+        ] {
+            let _ = writeln!(out, "# HELP weiche_traffic_{name}_total {help}");
+            let _ = writeln!(
+                out,
+                "# TYPE weiche_traffic_{name}_total counter\nweiche_traffic_{name}_total {}",
+                counter.load(Relaxed)
+            );
+        }
+    }
+}
+
+/// the operator may relocate storage. a directory alone never enables capture.
+fn directory() -> PathBuf {
+    env::var_os("WEICHE_TRAFFIC_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/weiche-traffic"))
+}
+
+/// supervise one lazy writer across Gateway updates and worker shutdown.
+pub struct Capture {
+    /// keep storage off the worker CPUs when possible.
+    cpu: usize,
+    /// a single writer serializes rotations across rapid enable and disable changes.
+    writer: OnceLock<JoinHandle<()>>,
+}
+
+impl Capture {
+    /// the disabled path needs no queue, file or background thread.
+    pub fn new(cpu: usize) -> Self {
+        Self { cpu, writer: OnceLock::new() }
+    }
+
+    /// called serially by the Gateway watch, independently of listener revisions.
+    pub fn apply(&self, next: Option<Config>) -> io::Result<()> {
+        if next.is_none() && RECORDER.get().is_none() {
+            return Ok(());
+        }
+        let r = RECORDER.get_or_init(|| Recorder {
+            start: Instant::now(),
+            requested: Mutex::new(None),
+            active: AtomicU64::new(0),
+            every: AtomicU32::new(1),
+            next: AtomicU64::new(1),
+            queue: ArrayQueue::new(16384),
+            dropped: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+        });
+        let mut current = r.requested.lock().unwrap();
+        // an unrelated route update must not split flows or rotate a file.
+        if *current == next {
+            return Ok(());
+        }
+        if self.writer.get().is_none() {
+            let cpu = self.cpu;
+            let epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_micros() as u64;
+            let writer = thread::Builder::new().name("weiche-traffic".into()).spawn(
+                move || {
+                    let _ = super::affinity::pin(cpu);
+                    super::logging::prepare_thread();
+                    storage::run(r, directory(), epoch);
+                },
+            )?;
+            self.writer.set(writer).unwrap();
+        }
+        r.active.store(0, Release);
+        *current = next;
+        self.writer.get().unwrap().thread().unpark();
+        Ok(())
+    }
+}
+
+impl Drop for Capture {
+    /// allow a bounded drain without letting a stalled volume block proxy exit.
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.get() else { return };
+        let r = RECORDER.get().unwrap();
+        // synchronize with the writer publishing a new generation during shutdown.
+        let mut current = r.requested.lock().unwrap();
+        *current = None;
+        r.stop.store(true, Release);
+        r.active.store(0, Release);
+        drop(current);
+        writer.thread().unpark();
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        while !writer.is_finished() && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        super::log!(
+            info,
+            "traffic recorder stopped",
+            written = r.written.load(Relaxed),
+            dropped = r.dropped.load(Relaxed),
+            errors = r.errors.load(Relaxed),
+            drained = writer.is_finished()
+        );
+    }
+}
+
+/// export the retained window without installing a shell or opening a listener.
+pub fn export() -> anyhow::Result<()> {
+    storage::export(&directory())?;
+    Ok(())
+}

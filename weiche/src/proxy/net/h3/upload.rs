@@ -1,5 +1,8 @@
 //! poll the HTTP/3 receive stream on demand for the upstream request body.
-use super::fields::{self, ContentLength};
+use super::{
+    Event, Flow,
+    fields::{self, ContentLength},
+};
 use bytes::{Buf, Bytes};
 use compio::quic::{
     RecvStream,
@@ -15,6 +18,8 @@ use tokio::sync::oneshot;
 
 /// receive half of a request that still has frames to deliver.
 struct Receiving {
+    /// share the connection id across the independently owned upload and reply.
+    trace: Flow,
     /// owns the peer's stream until completion or body cancellation.
     stream: RequestStream<RecvStream, Bytes>,
     /// present during DATA, then cleared while waiting for trailers and FIN.
@@ -31,6 +36,7 @@ impl Receiving {
         if let Some(mut chunk) = chunk {
             let size = chunk.remaining();
             length.consume(size)?;
+            self.trace.record(Event::Up, size);
             return Poll::Ready(Ok(Some(chunk.copy_to_bytes(size))));
         }
         length.finish()?;
@@ -50,9 +56,10 @@ impl Upload {
     pub fn new(
         stream: RequestStream<RecvStream, Bytes>,
         length: ContentLength,
+        trace: Flow,
     ) -> (Self, oneshot::Receiver<()>) {
         let (reject, malformed) = oneshot::channel();
-        let receiving = Receiving { stream, data: Some(length), reject };
+        let receiving = Receiving { trace, stream, data: Some(length), reject };
         (Self { receiving: Some(Box::new(receiving)) }, malformed)
     }
 }
