@@ -1,7 +1,7 @@
 #let order = 50
 #let title = "Reference"
-#let description = "Helm values, CLI subcommands, Gateway API support and status conditions."
+#let description = "Look up Weiche Helm defaults, Gateway addresses, monitoring options, CLI inputs, access log fields and Gateway API conditions."
 #let breadcrumb = [Reference]
 #let heading = [Reference]
-#let intro = [Configuration values, CLI entry points and Gateway API status
-  conditions.]
+#let intro = [Find installation settings, runtime limits and the status
+  conditions Weiche reports.]

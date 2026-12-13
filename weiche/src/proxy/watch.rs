@@ -24,8 +24,8 @@ use tokio::sync::watch;
 /// readiness marker containing the last applied local revision.
 const READY: &str = "/run/weiche/ready";
 
-/// annotation opting all TCP listeners on a Gateway into PROXY protocol v1 and v2.
-/// enabled listeners must be reachable only by trusted proxies.
+/// annotation accepting optional PROXY protocol v1 and v2 headers on a Gateway.
+/// enabled TCP listeners must be reachable only by trusted peers.
 const PROXY_PROTOCOL: &str = "weiche.io/proxy-protocol";
 
 /// kubelet exec probe, including the applied local revision for diagnostics.

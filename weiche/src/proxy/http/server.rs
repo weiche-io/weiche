@@ -120,7 +120,7 @@ impl Worker {
         }
         let peer = tokio::select! {
             _ = shutdown.changed() => return,
-            result = tcp::client_addr(&mut stream, peer, proxy_protocol) => match result {
+            result = tcp::client_addr(&mut stream, peer, proxy_protocol, tcp::PROXY_HEADER_TIMEOUT) => match result {
                 Ok(peer) => peer,
                 Err(_) => return,
             },

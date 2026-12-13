@@ -1,8 +1,44 @@
 #import "/page.typ": article
-#import "/meta.typ": site
 #import "meta.typ"
 
 #show: article.with(meta)
+
+= Attach routes across namespaces <attachment>
+
+A Gateway chooses a class with `spec.gatewayClassName`. Its namespace must be in
+the installation's #link("../reference/#scope")[provisioning scope]. A route can
+live alongside its backend in a different namespace. Two independent decisions
+determine whether traffic reaches that backend.
+
++ The route names the Gateway in `parentRefs`. Set `namespace` for a remote
+  Gateway. If you specify both `sectionName` and `port`, the listener must match
+  both. Its `allowedRoutes` must admit the route kind and namespace. The default
+  admits the same namespace. Use `from: Selector` to match namespace labels or
+  `from: All` to allow every namespace.
++ A backend in another namespace needs a `ReferenceGrant` there. For example,
+  this grant lets HTTPRoutes in `apps` use the `orders` Service in `data`. The
+  route's backend reference must include `namespace: data` and the Service port
+  number.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: allow-orders
+  namespace: data
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: apps
+  to:
+    - group: ""
+      kind: Service
+      name: orders
+```
+
+Check `Accepted` for attachment and `ResolvedRefs` for backend resolution under
+the route's `status.parents`.
 
 = Listeners and protocols <listeners>
 
@@ -27,7 +63,36 @@ Multiple `HTTP`, `HTTPS`, or `TLS` passthrough listeners can share the same port
 as long as they use the same protocol and distinct hostnames. Raw `TCP` and
 `UDP` listeners cannot share a port with another listener of the same transport.
 
-== HTTPS termination and SNI isolation
+== HTTPS termination and SNI isolation <https>
+
+The HTTP and gRPC examples below use this Gateway. Create the `example-com` TLS
+Secret in `edge-gateways` with a certificate covering both `api.example.com` and
+`grpc.example.com`.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: edge-gateways
+spec:
+  gatewayClassName: weiche
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.example.com"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: example-com
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: apps
+```
 
 Terminating `HTTPS` listeners negotiate HTTP/2 (`h2`) and HTTP/1.1 (`http/1.1`)
 over TLS. Each listener references a single core `kubernetes.io/tls` `Secret`
@@ -42,7 +107,7 @@ HTTP `421 Misdirected Request` so the client opens a fresh connection for that
 hostname. Two hostnames covered by the same wildcard listener can share a
 connection. Requests whose authority matches no listener receive HTTP `404`.
 
-== Opt-in HTTP/3
+== Opt-in HTTP/3 <http3>
 
 Enabling `proxy.http3.enabled: true` in Helm binds a QUIC v1 (`h3`) UDP listener
 alongside every terminating `HTTPS` listener and adds matching UDP ports to the
@@ -54,27 +119,60 @@ If a `Gateway` also defines an explicit `UDP` listener on the same port as an
 `HTTPS` listener, the explicit `UDP` listener takes precedence over HTTP/3 on
 that port.
 
+= Optional PROXY protocol <proxy-protocol>
+
+When a trusted load balancer sends PROXY v1 or v2, set the following annotation
+on the Gateway itself. First restrict access to #link(
+  "../security/#trust",
+)[trusted peers] on every TCP listener. Any peer that can reach an annotated
+Gateway can supply a source address.
+
+```yaml
+metadata:
+  annotations:
+    weiche.io/proxy-protocol: "true"
+```
+
+The setting applies to new HTTP, HTTPS, TLS passthrough and raw TCP connections.
+Weiche consumes the header before processing the application stream. For HTTP, a
+TCP4 or TCP6 source becomes `ClientAddr` in the access log. Weiche appends the
+effective client IP to the upstream `X-Forwarded-For` chain. Direct connections
+without a header keep their socket peer and application bytes. The same peer
+address is used for v1 `UNKNOWN` and v2 `LOCAL`.
+
+After a complete signature, a malformed or timed-out header closes the
+connection. The header deadline is five seconds. On raw TCP, Weiche waits up to
+250 ms for the first byte so a backend can send a greeting first. UDP and HTTP/3
+bypass this setting.
+
 = HTTPRoute <http>
 
 `HTTPRoute` attaches to `HTTP` and `HTTPS` listeners. Hostname intersections
 follow Gateway API precedence (exact hostnames before wildcards, then longest
 wildcard suffix).
 
-== Matching
+== Matching <matching>
 
-Each rule supports any combination of match predicates:
+A rule matches when any entry in `matches` succeeds. All predicates within that
+entry must match. For a given hostname, Weiche prefers exact paths, then the
+longest matching segment prefix, then regexes. A method match, more header
+predicates and more query predicates break ties in that order.
 
 - *Path*: `PathPrefix` (default `/`), `Exact`, or `RegularExpression` (Rust
-  regex syntax, validated by the controller before snapshot publication).
-- *Method*: `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`,
-  `TRACE`, `PATCH`.
+  regex syntax, checked when compiling the rule). A prefix of `/api` matches
+  `/api/orders` and excludes `/apiv2`.
+- *Method* — match methods such as `GET` or `POST`. The proxy returns `501` for
+  `CONNECT` before route selection.
 - *Headers* and *query parameters*: `Exact` or `RegularExpression`. When a match
-  lists duplicate header or query parameter names, the first entry wins.
+  lists duplicate header or query parameter names, the first entry wins. Weiche
+  compares header names case-insensitively. It decodes query parameters and uses
+  the first value for each case-sensitive name.
 
-== Filters and traffic splitting
+== Filters and traffic splitting <filters>
 
-Rules and individual `backendRefs` support weighted load balancing (`weight`,
-default `1`; `weight: 0` disables a backend) and the following filters:
+Weiche selects a backend by its `weight` within the matched rule. The default is
+`1`. A weight of `0` removes that backend from selection. The following filters
+can modify the request or response.
 
 - `RequestHeaderModifier` (`set`, `add`, `remove`) — supported on rules and
   individual `backendRefs`.
@@ -92,22 +190,30 @@ default `1`; `weight: 0` disables a backend) and the following filters:
 `RequestRedirect` and `URLRewrite` cannot be combined on the same rule or
 between a rule and its backend filters (`IncompatibleFilters`).
 
-== Timeouts
+== Timeouts <timeouts>
 
 `HTTPRoute` rules support GEP-2257 `timeouts.request` (total request budget) and
 `timeouts.backendRequest` (per-backend attempt budget) using `ms`, `s`, `m`, and
-`h` units. A value of `0s` disables the corresponding timeout. When omitted, the
-proxy enforces a default 10-second response-header timeout.
+`h` units. A value of `0s` disables the corresponding timeout. When both fields
+are omitted, the proxy allows ten seconds for response headers. Configured
+deadlines also cover body streaming.
 
-== Retries
+== Retries <retries>
 
 An `HTTPRoute` rule can configure `retry` with `attempts` (additional retries,
-default `1`, `0` disables retries), `codes` (retryable backend HTTP status
-codes), and `backoff` (fixed delay between attempts, default `25ms`). Each
-attempt gets a fresh `timeouts.backendRequest` budget within the overall
-`timeouts.request` deadline; bodies up to 32 KiB can be replayed after dispatch.
+default `1`, `0` disables retries), `codes` (retryable backend HTTP status codes
+in the range 400–599), and `backoff` (fixed delay, default `25ms`). Each retry
+selects an endpoint of the same weighted Service. Each attempt gets a fresh
+`timeouts.backendRequest` budget. Backoff and all attempts share the overall
+`timeouts.request` deadline.
 
-== Upstream protocols (`appProtocol`)
+An undispatched request can be retried for any method. After dispatch, a listed
+response code or an upstream HTTP/2 `REFUSED_STREAM` can trigger a retry.
+Retrying a timeout after dispatch requires an idempotent method. Replay requires
+a complete captured upload of at most 32 KiB. Upgrades can only be retried
+before dispatch.
+
+== Upstream protocols (`appProtocol`) <app-protocol>
 
 Weiche inspects `Service.spec.ports[].appProtocol` to select the upstream
 transport protocol:
@@ -115,7 +221,10 @@ transport protocol:
 #table(
   columns: 3,
   table.header([`appProtocol`], [Upstream transport], [BackendTLSPolicy]),
-  [Omitted, `http`, `kubernetes.io/http`], [HTTP/1.1], [Optional],
+  [Omitted, `http`, `kubernetes.io/http`],
+  [HTTP/1.1 with TLS when a policy applies],
+  [Optional],
+
   [`https`], [HTTP/1.1 over TLS], [Required],
   [`kubernetes.io/h2c`],
   [Cleartext HTTP/2 (prior knowledge)],
@@ -131,7 +240,11 @@ matching `BackendTLSPolicy` (or declares a cleartext protocol while a
 `BackendTLSPolicy` targets it), the route reports `ResolvedRefs: False` with
 reason `UnsupportedProtocol`.
 
-== Example
+== Example <http-example>
+
+For a matching GET request to `/v2/orders`, Weiche sends `/orders` upstream. The
+rule sends 20% of matching requests to `api-v2` and 80% to `api-v1`. A 503
+permits one retry against the selected Service.
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -152,6 +265,7 @@ spec:
         - path:
             type: PathPrefix
             value: /v2
+          method: GET
           headers:
             - name: x-canary
               value: "true"
@@ -169,6 +283,10 @@ spec:
       timeouts:
         request: 15s
         backendRequest: 5s
+      retry:
+        attempts: 1
+        codes: [503]
+        backoff: 25ms
       backendRefs:
         - name: api-v2
           port: 8080
@@ -183,6 +301,12 @@ spec:
 `GRPCRoute` attaches to `HTTP` and `HTTPS` listeners and forwards matched calls
 to upstream Kubernetes `Service`s over HTTP/2 (either cleartext `h2c` or HTTP/2
 over TLS when paired with a `BackendTLSPolicy`).
+
+Weiche recognizes native gRPC as an HTTP/2 or HTTP/3 POST with content type
+`application/grpc`, optionally with a codec suffix such as `+proto`. A host with
+a matching GRPCRoute hostname uses the gRPC routing table for these requests. An
+unmatched RPC returns `grpc-status: 12`. Hosts with only HTTPRoutes use HTTP
+matching.
 
 - Match by gRPC `method.service` and/or `method.method` using `Exact` or
   `RegularExpression`, plus request `headers`.
@@ -238,7 +362,10 @@ spec:
         mode: Passthrough
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: security
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: TLSRoute
@@ -264,14 +391,79 @@ route takes precedence.
 = TCPRoute and UDPRoute <l4>
 
 `TCPRoute` and `UDPRoute` attach to raw `TCP` and `UDP` listeners respectively.
-Listeners for these protocols must omit `hostname` and `tls`, and each route
-specifies a single rule with weighted `backendRefs`.
+Listeners for these protocols must omit `hostname` and `tls`. Each route
+specifies a single rule with weighted `backendRefs`. If multiple routes compete
+for the same socket, Weiche keeps the oldest eligible route. Set `protocol: UDP`
+on the Service port for a UDP backend.
 
 - *`TCPRoute`*: accepts TCP connections and proxies them bidirectionally to
   ready endpoints of the selected backend `Service`.
 - *`UDPRoute`*: relays UDP datagrams to weighted backend endpoints and tracks
   per-client return flows so backend replies return to the originating client.
   Idle UDP flows expire after 30 seconds.
+
+The following Gateway exposes DNS over both transports on port 53. The
+`resolver` Service in `data` needs two named ports, one TCP and one UDP, both
+numbered 53. Each route selects its listener by name.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: dns
+  namespace: edge-gateways
+spec:
+  gatewayClassName: weiche
+  listeners:
+    - name: dns-tcp
+      protocol: TCP
+      port: 53
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+    - name: dns-udp
+      protocol: UDP
+      port: 53
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata:
+  name: dns
+  namespace: data
+spec:
+  parentRefs:
+    - name: dns
+      namespace: edge-gateways
+      sectionName: dns-tcp
+  rules:
+    - backendRefs:
+        - name: resolver
+          port: 53
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata:
+  name: dns
+  namespace: data
+spec:
+  parentRefs:
+    - name: dns
+      namespace: edge-gateways
+      sectionName: dns-udp
+  rules:
+    - backendRefs:
+        - name: resolver
+          port: 53
+```
 
 = Upstream TLS with BackendTLSPolicy <backend-tls>
 
@@ -293,6 +485,10 @@ certificate verification when Weiche connects to an upstream `Service`.
   match takes precedence over a Service-wide policy, followed by the oldest
   policy and then lexical name. Overridden policies report `Accepted: False`
   (`Conflicted`).
+
+This example assumes that port 8080 on `api-v2` is named `https` and speaks TLS.
+Weiche sends the Service DNS name as SNI and checks the SPIFFE URI in the leaf
+certificate against the configured identity.
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1

@@ -5,10 +5,11 @@
   palette, pill-node, route-group, scene, svc-pods, t-sub,
 )
 #show: page.with(
-  title: site.name + " — A Kubernetes gateway, built in Rust",
+  title: site.name + " — Kubernetes Gateway API in Rust",
 )
 
 #let topology-diagram = diagram(
+  "The public Gateway routes HTTP and gRPC to application pods. The edge-l4 Gateway forwards TLS, TCP and UDP to data services.",
   scene(width: 18, height: 11.4, {
     import "@preview/cetz:0.5.2"
     import cetz.draw: content
@@ -145,89 +146,75 @@
   }),
 )
 
-#html.header({
-  html.h1(id: "title")[#site.name]
-  html.p[A Kubernetes gateway built in Rust with io_uring.]
+#html.header(id: "overview", class: "hero", {
+  html.small[Kubernetes Gateway API]
+  html.h1(id: "title")[One proxy per#html.br()Gateway#html.span[.]]
+  html.p[Weiche routes HTTP, gRPC, TLS, TCP and UDP directly to your pods
+    through a Rust data plane built on Linux io_uring.]
   html.nav(aria-label: "Project resources", {
-    html.a(href: "guide/")[Get started]
-    html.a(href: site.repository)[View source]
+    html.a(class: "primary", href: "guide/")[Get started]
+    html.a(href: "architecture/")[How it works]
   })
-})
-
-#html.section(aria-labelledby: "features", {
-  html.h2(id: "features")[Highlights]
-  html.ul({
-    for (name, detail) in (
-      (
-        "Thread-per-core io_uring data plane",
-        "Each worker owns a thread-local compio io_uring loop on SO_REUSEPORT sockets. Routing tables and upstream connection pools stay worker-local, keeping the hot path free of cross-thread locks.",
-      ),
-      (
-        "HTTP/1.1, HTTP/2, HTTP/3 and L4",
-        "Terminates HTTPS with SNI listener isolation, serves opt-in HTTP/3 over QUIC with cBPF worker steering, and forwards gRPC, WebSocket, TLS passthrough, TCP and UDP traffic.",
-      ),
-      (
-        "Simple by design",
-        "One static Rust binary, isolated per-Gateway proxies, live TLS reloads and plain Gateway API resources.",
-      ),
-    ) {
-      html.li({
-        html.h3(name)
-        html.p(detail)
-      })
-    }
-  })
+  html.img(src: "gateway.svg", width: 600, height: 440, alt: "")
 })
 
 #html.section(aria-labelledby: "topology", {
-  html.h2(id: "topology")[How it fits together]
+  html.small[Traffic flow]
+  html.h2(id: "topology")[From client to pod]
+  html.p[One controller manages both Gateways in `edge-gateways`. The
+    application and data teams attach routes from their own namespaces.]
   topology-diagram
 })
 
 #html.section(aria-labelledby: "routes", {
-  html.h2(id: "routes")[Gateway API resources]
+  html.small[Protocols]
+  html.h2(id: "routes")[Choose a route]
   html.ul({
-    for (name, detail, doc) in (
+    for (name, detail, anchor) in (
       (
         "HTTPRoute",
-        "Match by hostname, path, method, headers and query params; apply redirects, rewrites, CORS, timeouts and WebSocket or h2c upstreams.",
-        "httproute",
+        "Match requests, rewrite paths and split traffic. Set timeouts and retries for individual rules.",
+        "http",
       ),
       (
         "GRPCRoute",
-        "Route gRPC traffic by service, method and headers to weighted HTTP/2 backends.",
-        "grpcroute",
+        "Match gRPC services, methods and headers, then forward calls over HTTP/2.",
+        "grpc",
       ),
       (
         "TLSRoute",
-        "Forward TLS sessions directly to weighted TCP backends using SNI passthrough.",
-        "tlsroute",
+        "Select a backend by SNI and pass the encrypted connection through to it.",
+        "tls",
       ),
       (
-        "TCPRoute",
-        "Forward raw TCP connections to weighted Kubernetes Service endpoints.",
-        "tcproute",
-      ),
-      (
-        "UDPRoute",
-        "Relay UDP datagrams to weighted backends while tracking per-client replies.",
-        "udproute",
-      ),
-      (
-        "BackendTLSPolicy",
-        "Verify upstream TLS certificates against a ConfigMap CA bundle or system trust roots.",
-        "backendtlspolicy",
+        "TCPRoute and UDPRoute",
+        "Forward raw streams or datagrams to weighted Service backends.",
+        "l4",
       ),
     ) {
       html.li({
-        html.h3(html.a(
-          href: "https://gateway-api.sigs.k8s.io/reference/api-types/"
-            + doc
-            + "/",
-          name,
-        ))
+        html.h3(html.a(href: "routing/#" + anchor, name))
         html.p(detail)
       })
     }
+  })
+  html.p[For HTTPS termination and optional HTTP/3, configure the #link(
+      "routing/#listeners",
+    )[Gateway listeners]. To verify upstream certificates against DNS names or
+    URI identities, attach a #link("routing/#backend-tls")[BackendTLSPolicy] to
+    the Service.]
+})
+
+#html.section(aria-labelledby: "operate", {
+  html.small[Operations]
+  html.h2(id: "operate")[Run Weiche on your cluster]
+  html.ul(class: "resources", {
+    html.li[Choose #link("reference/#addresses")[Service addresses] and review
+      #link("security/#permissions")[proxy permissions].]
+    html.li[See how each proxy #link("architecture/#configuration")[compiles
+        routes] and reloads certificates across its workers.]
+    html.li[#link("operations/#diagnose")[Diagnose failed requests] and #link(
+        "operations/#metrics",
+      )[monitor traffic with Prometheus].]
   })
 })

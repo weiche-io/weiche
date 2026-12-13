@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 440" fill="none"
+     stroke-linejoin="round" stroke-linecap="round">
+  <style>
+    :root {
+      --line: #183952; --paper: #fcfbf7; --side: #e5ebec; --shade: #c6d4dc;
+      --trace: #f95725; --guide: #96a9b6; --dark: #12334d; --top: #fffefa;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --line: #bfd5e6; --paper: #0c1926; --side: #233f57; --shade: #16344b;
+        --trace: #ff8451; --guide: #53738f; --dark: #112637; --top: #193248;
+      }
+    }
+    .wire { stroke: var(--line); stroke-width: 1.65 }
+    .signal { stroke: var(--trace); stroke-width: 4 }
+    .guide { stroke: var(--guide); stroke-width: 1.1 }
+  </style>
+  <defs>
+    <pattern id="dots" width="28" height="14" patternUnits="userSpaceOnUse">
+      <path d="M1 1h.01M15 8h.01" stroke="var(--guide)" stroke-width="2"/>
+    </pattern>
+    <radialGradient id="fade">
+      <stop offset=".46" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="vignette"><rect width="600" height="440" fill="url(#fade)"/></mask>
+    <pattern id="hatch" width="5" height="8" patternUnits="userSpaceOnUse">
+      <path d="M6 -1L-1 9" stroke="var(--guide)" stroke-width=".9"/>
+    </pattern>
+    <path id="cross" class="guide" d="M-5 0H5M0 -5V5"/>
+    <g id="pad" class="wire">
+      <ellipse rx="9" ry="5" fill="var(--paper)"/>
+      <ellipse rx="3.5" ry="2" stroke="none" fill="var(--trace)"/>
+    </g>
+    <g id="pod" class="wire">
+      <path d="M-25 -14L0 -27L25 -14V14L0 27L-25 14Z" fill="var(--top)"/>
+      <path d="M-25 -14L0 -1V27L-25 14Z" fill="var(--side)"/>
+      <path d="M25 -14L0 -1V27L25 14Z" fill="var(--shade)"/>
+      <path d="M-10 -14L0 -19L10 -14L0 -9Z" fill="var(--trace)" stroke="none"/>
+    </g>
+    <g id="plate" class="wire">
+      <path d="M-148 0V21L0 95L148 21V0Z" fill="var(--shade)"/>
+      <path d="M-148 0V21L0 95V74Z" fill="var(--side)"/>
+      <path d="M-148 0L0 -74L148 0L0 74Z" fill="var(--top)"/>
+      <path d="M42 65V57M48 62V54M54 59V51M60 56V48M66 53V45M72 50V42M78 47V39M84 44V36M90 41V33"/>
+      <path d="M-125 22l6 3M-112 28.5l6 3M-99 35l6 3" stroke-width="3.5" stroke="var(--trace)"/>
+    </g>
+  </defs>
+  <rect width="600" height="440" fill="url(#dots)" mask="url(#vignette)"/>
+  <use href="#cross" x="70" y="72"/><use href="#cross" x="530" y="72"/>
+  <use href="#cross" x="70" y="368"/><use href="#cross" x="530" y="368"/>
+  <g transform="translate(300 210)">
+    <!-- projection lines and the proxy footprint -->
+    <path class="guide" stroke-dasharray="4 5" d="M-248 -124L248 124M-248 124L248 -124M0 -182V198"/>
+    <path fill="url(#hatch)" d="M-150 86L0 11L150 86L0 161Z"/>
+    <g class="wire">
+      <path d="M-266 -48l132 66M-266 8l132 66"/>
+      <path d="M-266 90l28 14q12 6 24 0l94 -47"/>
+    </g>
+    <path class="signal" d="M-266 -20l140 70"/>
+    <use href="#pad" x="-266" y="-48"/><use href="#pad" x="-266" y="-20"/>
+    <use href="#pad" x="-266" y="8"/><use href="#pad" x="-266" y="90"/>
+    <g class="wire">
+      <path d="M52 -30l126 -63q12 -6 24 0l24 12M86 97l72 -36q12 -6 24 0l39 19"/>
+    </g>
+    <path class="signal" d="M90 43l98 -49q10 -5 20 0l40 20"/>
+    <use href="#pod" x="236" y="-96"/><use href="#pod" x="252" y="-7"/>
+    <use href="#pod" x="236" y="72"/>
+    <use href="#plate" y="51"/>
+    <path class="wire" fill="var(--dark)" d="M-132 27L0 -39L132 27V53L0 119L-132 53Z"/>
+    <path class="signal" d="M-132 42L0 108L132 42"/>
+    <use href="#plate" y="4"/>
+    <path class="guide" stroke-dasharray="4 4" d="M-148 1V-58M148 1V-58M0 74V15"/>
+    <use href="#plate" y="-71"/>
+    <g transform="translate(0 -71)">
+      <path class="guide" d="M-124 0L0 -62L124 0L0 62Z"/>
+      <!-- the switch mark projected onto the upper face -->
+      <g transform="matrix(1.24 .62 -1.24 .62 0 -62)" stroke="var(--line)" stroke-width="9" stroke-linecap="butt">
+        <path d="M14 50A36 36 0 0 1 77.5776 26.8596M77.5776 73.1404A36 36 0 0 1 22.4224 73.1404"/>
+        <path stroke="var(--trace)" d="M8 60H28C46 60 50 40 68 40H92"/>
+        <path fill="var(--line)" stroke="none" d="M57.4 55H92V65H46.3Z"/>
+      </g>
+    </g>
+  </g>
+</svg>

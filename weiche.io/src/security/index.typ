@@ -4,6 +4,39 @@
 
 #show: article.with(meta)
 
+= Gateway namespaces and reader permissions <permissions>
+
+Choose platform-controlled namespaces for `gatewayNamespaces`. This list limits
+where the controller can create proxy workloads. The chart gives the controller
+and provisioned proxy ServiceAccounts cluster-wide `list` and `watch` access to
+Gateway API inputs, namespaces, Services, EndpointSlices, ConfigMaps and
+Secrets.
+
+The watch for Secrets filters on `type=kubernetes.io/tls`. That filter is part
+of the application. The Kubernetes reader role allows listing Secrets of any
+type. Restrict who can create pods, use proxy ServiceAccounts, or modify proxy
+workloads in these namespaces. Treat access to these accounts as access to
+cluster-wide Secret data.
+
+Each Gateway's Role also lets its proxy patch the same-name readiness ConfigMap
+and read the installation's provisioner RoleBinding. The proxy checks that
+binding at startup and every 15 seconds. A missing binding, a mismatched role or
+a forbidden read causes it to stop serving.
+
+= Route and client trust <trust>
+
+Use `allowedRoutes` on each listener to select the namespaces that can attach
+routes. A cross-namespace backend or certificate reference requires a
+`ReferenceGrant` in the target namespace. These rules govern which resources
+Weiche uses when compiling a Gateway. The #link(
+  "../routing/#attachment",
+)[routing examples] show both decisions.
+
+Enable #link("../routing/#proxy-protocol")[PROXY protocol] only when all TCP
+paths to the Gateway are restricted to trusted peers. A sender that can connect
+directly can supply a client address in a PROXY header. This includes
+connections to pod IPs and internal Services.
+
 = Reporting a vulnerability <reporting>
 
 Please do not report security vulnerabilities in plaintext public issues or pull

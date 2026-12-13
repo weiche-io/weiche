@@ -1,6 +1,7 @@
 #let order = 10
 #let title = "Get started"
-#let description = "Install Gateway API CRDs and the Weiche Helm chart, and expose your first Service."
+#let description = "Install Weiche with Helm, create a GatewayClass and test a cross-namespace HTTPRoute on Kubernetes."
 #let breadcrumb = [Guide]
 #let heading = [Get started with Weiche]
-#let intro = [Install Gateway API CRDs, deploy Weiche, and expose a Service.]
+#let intro = [Route your first HTTP request through a Gateway to a Kubernetes
+  Service.]
