@@ -171,6 +171,7 @@ pub async fn run(
     policy: RuntimeConfig,
     placement: Placement,
 ) -> anyhow::Result<()> {
+    let _traffic = super::traffic::start(placement.background_cpu())?;
     let policy = Arc::new(policy);
     let (writer, reader) = config::channel(GatewaySnapshot::default());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());

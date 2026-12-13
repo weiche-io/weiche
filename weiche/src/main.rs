@@ -1,4 +1,4 @@
-//! dispatch the controller, proxy and readiness probe commands.
+//! dispatch the controller, proxy, readiness probe and timing export commands.
 use anyhow::{Context, bail};
 use mimalloc::MiMalloc;
 use weiche::{
@@ -46,6 +46,7 @@ fn main() -> anyhow::Result<()> {
             io.block_on(proxy::run(settings, runtime, placement))
         }
         [role] if role == "ready" => proxy::ready(),
-        _ => bail!("usage: weiche controller | proxy | ready"),
+        [role] if role == "trace" => weiche::traffic::export(),
+        _ => bail!("usage: weiche controller | proxy | ready | trace"),
     }
 }
