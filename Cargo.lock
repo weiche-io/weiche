@@ -2843,6 +2843,7 @@ dependencies = [
  "bytes",
  "chrono",
  "compio",
+ "crossbeam-queue",
  "cyper-core",
  "fastrand",
  "form_urlencoded",

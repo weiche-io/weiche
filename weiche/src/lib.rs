@@ -9,6 +9,7 @@ pub mod ir;
 pub mod logging;
 pub mod metrics;
 pub mod proxy;
+pub mod traffic;
 
 /// wait for Kubernetes termination or a foreground interrupt.
 pub async fn shutdown() -> anyhow::Result<()> {
