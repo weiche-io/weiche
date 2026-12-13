@@ -9,13 +9,36 @@
 {{- if $metrics.enabled -}}
 {{- $annotations = merge (dict) $annotations (dict "prometheus.io/scrape" "true" "prometheus.io/port" (printf "%d" (int $metrics.port)) "prometheus.io/path" "/metrics") -}}
 {{- end -}}
+{{- $trace := merge (dict) ($p.trafficTrace | default dict) (dict "enabled" false) -}}
+{{- /* A string such as "false" is truthy and could enable collection by accident. */ -}}
+{{- if not (kindIs "bool" $trace.enabled) -}}
+{{- fail "proxy.trafficTrace.enabled must be a boolean" -}}
+{{- end -}}
 {{- $env := $p.extraEnv | default (list) -}}
 {{- $hasRustLog := false -}}
 {{- range $p.extraEnv -}}
+{{- if hasPrefix "WEICHE_TRAFFIC_" .name -}}
+{{- fail "configure recording through proxy.trafficTrace, not proxy.extraEnv" -}}
+{{- end -}}
 {{- if eq .name "RUST_LOG" -}}{{- $hasRustLog = true -}}{{- end -}}
 {{- end -}}
 {{- if and $p.log.level (not $hasRustLog) -}}
 {{- $env = prepend $env (dict "name" "RUST_LOG" "value" $p.log.level) -}}
+{{- end -}}
+{{- if $trace.enabled -}}
+{{- /* Reject invalid budgets before an unusable proxy template reaches a gateway. */ -}}
+{{- range $key, $max := dict "sampleEvery" 4294967295 "segmentMiB" 1024 "segments" 256 -}}
+{{- $value := index $trace $key -}}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $value))) (lt (int $value) 1) (gt (int $value) (int $max)) -}}
+{{- fail (printf "proxy.trafficTrace.%s must be between 1 and %d" $key (int $max)) -}}
+{{- end -}}
+{{- end -}}
+{{- /* Each replica owns its rotation window even on a shared claim. */ -}}
+{{- $env = append $env (dict "name" "WEICHE_TRAFFIC_POD_UID" "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.uid"))) -}}
+{{- $env = append $env (dict "name" "WEICHE_TRAFFIC_DIR" "value" "/var/lib/weiche-traffic/$(WEICHE_TRAFFIC_POD_UID)") -}}
+{{- $env = append $env (dict "name" "WEICHE_TRAFFIC_SAMPLE_EVERY" "value" (toString $trace.sampleEvery)) -}}
+{{- $env = append $env (dict "name" "WEICHE_TRAFFIC_SEGMENT_MIB" "value" (toString $trace.segmentMiB)) -}}
+{{- $env = append $env (dict "name" "WEICHE_TRAFFIC_SEGMENTS" "value" (toString $trace.segments)) -}}
 {{- end -}}
 metadata:
   labels: {{ $p.podLabels | toJson }}
@@ -33,10 +56,18 @@ spec:
   {{- with $p.dnsPolicy }}
   dnsPolicy: {{ . | quote }}
   {{- end }}
+  {{- end }}
+  {{- if or (not $p.hostNetwork) $trace.enabled }}
   securityContext:
+    {{- if $trace.enabled }}
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    {{- end }}
+    {{- if not $p.hostNetwork }}
     sysctls:
       - name: net.ipv4.ip_unprivileged_port_start
         value: "0"
+    {{- end }}
   {{- end }}
   {{- with $p.tolerations }}
   tolerations: {{ . | toJson }}
@@ -53,6 +84,16 @@ spec:
   volumes:
     - name: run
       emptyDir: {medium: Memory}
+    {{- if $trace.enabled }}
+    - name: traffic
+      {{- if $trace.existingClaim }}
+      persistentVolumeClaim:
+        claimName: {{ $trace.existingClaim | quote }}
+      {{- else }}
+      emptyDir:
+        sizeLimit: {{ printf "%dMi" (add 1 (mul $trace.segmentMiB $trace.segments)) }}
+      {{- end }}
+    {{- end }}
     - name: settings
       downwardAPI:
         items:
@@ -77,6 +118,9 @@ spec:
       resources: {{ $p.resources | toJson }}
       volumeMounts:
         - {name: run, mountPath: /run/weiche}
+        {{- if $trace.enabled }}
+        - {name: traffic, mountPath: /var/lib/weiche-traffic}
+        {{- end }}
         - {name: settings, mountPath: /etc/weiche, readOnly: true}
       readinessProbe:
         exec: {command: ["/usr/local/bin/weiche", "ready"]}

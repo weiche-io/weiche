@@ -84,3 +84,12 @@ proxy:
   metrics:
     enabled: false
     port: 9090
+  # Sample complete downstream flows for offline timing analysis.
+  trafficTrace:
+    enabled: false
+    # Each flow has probability 1/sampleEvery. Set 1 for a short full capture.
+    sampleEvery: 100
+    segmentMiB: 16
+    segments: 8
+    # Empty uses disk-backed emptyDir. A claim must exist in each gateway namespace.
+    existingClaim: ""
