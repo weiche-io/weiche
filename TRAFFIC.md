@@ -1,45 +1,58 @@
 # Downstream traffic timing
 
-Capture is off by default. Use a proxy image built with the `weiche trace`
-command. Merge these values into the release configuration to enable it.
+Capture is off by default. Set the following annotations on the Gateway
+itself. Only the first annotation is required. The other three show the
+defaults.
 
 ```yaml
-proxy:
-  trafficTrace:
-    enabled: true
-    sampleEvery: 100
-    segmentMiB: 16
-    segments: 8
-    existingClaim: ""
-  metrics:
-    enabled: true
+metadata:
+  annotations:
+    weiche.io/traffic-trace: "true"
+    weiche.io/traffic-trace-sample-every: "100"
+    weiche.io/traffic-trace-segment-mib: "16"
+    weiche.io/traffic-trace-segments: "8"
 ```
 
-The chart configures every managed gateway proxy. Changing the pod template
-rolls the proxies. Export any temporary data before disabling capture or
-changing these settings. Proxy metrics are optional.
+Use a proxy image built with Gateway capture support. All replicas of this
+Gateway watch its metadata and apply changes independently without a pod
+rollout. No Helm setting is required. To enable a short full-flow capture
+and later stop it, run the following commands separately.
 
-Each downstream connection or UDP peer flow is selected independently with
-probability `1 / sampleEvery`. Selection covers both directions until close.
-Use `sampleEvery: 1` for short experiments that need real concurrency and
-bursts. A 1% flow sample preserves individual timings but loses most
-interactions between flows. A busy flow can dominate the retained window.
+```sh
+kubectl -n "$namespace" annotate gateway "$gateway" --overwrite \
+  weiche.io/traffic-trace=true weiche.io/traffic-trace-sample-every=1
+
+kubectl -n "$namespace" annotate gateway "$gateway" \
+  weiche.io/traffic-trace- weiche.io/traffic-trace-sample-every-
+```
+
+Only the exact string `"true"` enables capture. Setting `"false"` or removing
+the switch stops it. Invalid numeric options disable capture and produce a
+warning. They do not stop forwarding. Valid ranges are 1–4294967295 for
+`sample-every`, 1–1024 for `segment-mib` and 1–256 for `segments`.
+
+Each new downstream connection or UDP peer flow has probability
+`1 / sample-every` of being selected. A 1% sample preserves individual
+timings but misses most interactions between flows. Use 1 to measure
+concurrency and bursts. Changing the policy ends the previous interval,
+including ongoing flows. Existing connections keep forwarding and stay
+outside the next interval. Identical settings leave the interval intact.
 
 ## Storage and export
 
-The writer keeps up to `segments` files of at most `segmentMiB` MiB each,
+The writer keeps up to `segments` files of at most `segment-mib` MiB each,
 including the active file. A 32-byte header starts each file. Each event
 takes 32 bytes. The default 128 MiB budget holds roughly four million
-events per pod. Retention time depends on event rate. Watch the counters
-during capture and export before the oldest needed events rotate away.
+events per replica. Reducing the budget can immediately prune older or
+oversized files. Retention time depends on event rate.
 
-The default disk-backed emptyDir survives a container restart and disappears
-when the pod is removed. For longer retention set `existingClaim` to a
-dedicated writable PVC in every gateway namespace. Provision it for UID
-and group 65532 and concurrent access by all replicas, including rolling
-updates. Each pod owns a directory under `/var/lib/weiche-traffic` named by
-its UID. Archive or delete retired pod directories separately. The rotation
-budget applies to each directory independently.
+Stopping capture drains the queue and leaves the files available for
+export. By default the proxy writes to `/var/lib/weiche-traffic` in its
+writable container layer. Export before a container restart or pod
+replacement. With a read-only root filesystem, mount a dedicated writable
+directory for UID 65532. Operators can override the path through
+`WEICHE_TRAFFIC_DIR`. Use a separate directory per replica. Gateway
+annotations cannot choose file paths or attach volumes.
 
 Export a live proxy's retained window to a local file. Repeat for each pod.
 
@@ -56,18 +69,12 @@ containing `traffic-*.wct` files, run the same binary locally on Linux.
 WEICHE_TRAFFIC_DIR=/path/to/one-pod weiche trace > window.jsonl
 ```
 
-Outside Helm, a nonempty `WEICHE_TRAFFIC_DIR` opts the proxy into capture.
-Reserve the directory for one writer. The writer prunes matching segment
-names on rotation. `WEICHE_TRAFFIC_SAMPLE_EVERY` (1–4294967295),
-`WEICHE_TRAFFIC_SEGMENT_MIB` (1–1024) and `WEICHE_TRAFFIC_SEGMENTS` (1–256)
-use the chart defaults.
-
 ## Interpreting a window
 
-Each JSON line contains a version (`v`), process ID token (`run`), Unix
+Each JSON line contains a version (`v`), capture interval token (`run`), Unix
 start time in microseconds (`start_us`), monotonic offset in nanoseconds
 (`t_ns`), connection identifier (`flow`), event number (`seq`), `protocol`,
-`event`, `bytes` and `sample_every`. The token is generated at startup.
+`event`, `bytes` and `sample_every`. Each new interval gets its own token.
 Group by `(run, flow)` and deduplicate by `seq`. For complete flows require
 `open` at sequence zero, contiguous numbers and a final `close`. A close
 also covers cancellation and errors. Use `t_ns` across flows in the same
@@ -92,7 +99,8 @@ sizes and timings can still reveal activity patterns.
 
 Compio workers enqueue events into a bounded queue. The background thread
 batches writes and retries after storage errors. Capture is best effort.
-Monitor `weiche_traffic_events_written_total`,
+After the first opt-in, `weiche_traffic_active` indicates whether the proxy
+is sampling. Monitor `weiche_traffic_events_written_total`,
 `weiche_traffic_events_dropped_total` and
 `weiche_traffic_storage_errors_total` on the proxy metrics endpoint. Rotation
 is normal expiry and does not increment the drop counter. Exclude intervals
