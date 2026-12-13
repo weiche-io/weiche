@@ -1,6 +1,7 @@
 //! optional, payload-free downstream timing. only the background thread owns files.
 mod storage;
 
+use anyhow::Context;
 use crossbeam_queue::ArrayQueue;
 use std::{
     env,
@@ -142,11 +143,16 @@ impl Flow {
 /// expose aggregate health without introducing per-connection labels.
 pub fn render(out: &mut String) {
     if let Some(r) = RECORDER.get() {
-        for (name, counter) in [
-            ("events_written", &r.written),
-            ("events_dropped", &r.dropped),
-            ("storage_errors", &r.errors),
+        for (name, counter, help) in [
+            ("events_written", &r.written, "Timing events written before rotation."),
+            (
+                "events_dropped",
+                &r.dropped,
+                "Timing events lost to queue pressure or storage failure.",
+            ),
+            ("storage_errors", &r.errors, "Failed timing storage operations."),
         ] {
+            let _ = writeln!(out, "# HELP weiche_traffic_{name}_total {help}");
             let _ = writeln!(
                 out,
                 "# TYPE weiche_traffic_{name}_total counter\nweiche_traffic_{name}_total {}",
@@ -159,7 +165,10 @@ pub fn render(out: &mut String) {
 /// positive, bounded startup limits from the platform-controlled pod template.
 fn limit(key: &str, default: u32, max: u32) -> anyhow::Result<u32> {
     let Some(raw) = env::var_os(key) else { return Ok(default) };
-    let value = raw.to_string_lossy().parse::<u32>()?;
+    let value = raw
+        .to_string_lossy()
+        .parse::<u32>()
+        .with_context(|| format!("invalid integer for {key}"))?;
     // zero sampling divisors panic and excess retention can exhaust the pod.
     anyhow::ensure!((1..=max).contains(&value), "{key} must be in 1..={max}");
     Ok(value)

@@ -102,7 +102,23 @@ pub fn run(r: &Recorder, dir: PathBuf, count: usize, size: usize, epoch: u64) {
     header[8..16].copy_from_slice(&fastrand::u64(..).to_le_bytes());
     header[16..24].copy_from_slice(&epoch.to_le_bytes());
     header[24..28].copy_from_slice(&r.every.to_le_bytes());
-    let mut window = None;
+    // create an empty, exportable directory even before the first sample arrives.
+    // log the first failure in an outage. keep counting while the volume is down.
+    let mut unavailable = false;
+    let mut report = |error: Option<&io::Error>| {
+        if let Some(error) = error {
+            r.errors.fetch_add(1, Relaxed);
+            if !unavailable {
+                super::super::log!(
+                    warn,
+                    "traffic storage unavailable",
+                    error = error.to_string()
+                );
+            }
+        }
+        unavailable = error.is_some();
+    };
+    let mut window = Window::open(&dir).inspect_err(|e| report(Some(e))).ok();
     let mut batch = Vec::with_capacity(BATCH);
     loop {
         batch.clear();
@@ -125,19 +141,14 @@ pub fn run(r: &Recorder, dir: PathBuf, count: usize, size: usize, epoch: u64) {
             window.as_mut().unwrap().append(&dir, count, size, &header, &batch)
         })();
         let events = (batch.len() / 32) as u64;
+        report(result.as_ref().err());
         match result {
             Ok(()) => {
                 r.written.fetch_add(events, Relaxed);
             }
-            Err(error) => {
+            Err(_) => {
                 window = None;
                 r.dropped.fetch_add(events, Relaxed);
-                r.errors.fetch_add(1, Relaxed);
-                super::super::log!(
-                    warn,
-                    "traffic storage unavailable",
-                    error = error.to_string()
-                );
                 if !r.stop.load(Acquire) {
                     thread::park_timeout(Duration::from_secs(1));
                 }
