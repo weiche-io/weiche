@@ -143,7 +143,7 @@ impl Worker {
             let h2 = stream.negotiated_alpn() == Some(b"h2");
             (Io::tls(stream), Some(h2), Some(selected))
         } else {
-            let Ok(stream) = Io::plain(stream).inspect_err(|error| {
+            let Ok(stream) = Io::downstream(stream).inspect_err(|error| {
                 log!(
                     warn,
                     "failed to prepare HTTP socket",

@@ -8,6 +8,7 @@ pub use handshake::AcceptedTls;
 pub use plain::PlainIo;
 pub use tls::TlsIo;
 
+use super::super::traffic::{Flow, Protocol};
 use compio::net::TcpStream;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use send_wrapper::SendWrapper;
@@ -36,6 +37,13 @@ impl Io {
     /// build an uninitialized, readiness-cached plain HTTP socket.
     pub fn plain(stream: TcpStream) -> io::Result<Self> {
         Ok(Self(SendWrapper::new(Transport::Plain(PlainIo::new(stream)?))))
+    }
+
+    /// sample only client-facing HTTP sockets, including upgraded transports.
+    pub fn downstream(stream: TcpStream) -> io::Result<Self> {
+        let mut plain = PlainIo::new(stream)?;
+        plain.trace = Flow::open(Protocol::Http);
+        Ok(Self(SendWrapper::new(Transport::Plain(plain))))
     }
 
     /// wrap a completed io_uring TLS transport.

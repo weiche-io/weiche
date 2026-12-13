@@ -1,4 +1,5 @@
 //! keep the ClientHello and any trailing records on the socket used for the handshake.
+use super::super::super::traffic::{Flow, Protocol};
 use super::{
     tls::{TlsIo, tls_error},
     transport::Transport,
@@ -35,6 +36,7 @@ impl AcceptedTls {
     /// read a ClientHello over io_uring before choosing a server configuration.
     pub async fn accept(stream: TcpStream) -> io::Result<Self> {
         let mut transport = Transport::new(stream);
+        transport.trace = Flow::open(Protocol::Https);
         let mut acceptor = Acceptor::default();
         loop {
             poll_fn(|cx| transport.poll_input(cx)).await?;
