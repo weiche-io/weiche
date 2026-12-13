@@ -171,7 +171,7 @@ pub async fn run(
     policy: RuntimeConfig,
     placement: Placement,
 ) -> anyhow::Result<()> {
-    let _traffic = super::traffic::start(placement.background_cpu())?;
+    let traffic = Arc::new(super::traffic::Capture::new(placement.background_cpu()));
     let policy = Arc::new(policy);
     let (writer, reader) = config::channel(GatewaySnapshot::default());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
@@ -193,6 +193,7 @@ pub async fn run(
             )
         },
     )?;
+    let watch_traffic = traffic.clone();
     let watch_stop = shutdown.clone();
     let watch_affinity = placement.allowed.clone();
     threads.spawn("weiche-proxy-watch".into(), move || {
@@ -205,7 +206,14 @@ pub async fn run(
             .enable_all()
             .build()
             .context("create control-plane Tokio runtime")?
-            .block_on(watch::run(settings, writer, state, watch_metrics, watch_stop))
+            .block_on(watch::run(
+                settings,
+                writer,
+                state,
+                watch_metrics,
+                watch_stop,
+                watch_traffic,
+            ))
     })?;
 
     let listeners = Arc::new(listeners);

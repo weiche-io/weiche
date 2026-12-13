@@ -15,10 +15,12 @@ RUN mkdir -p weiche/src \
 COPY weiche/src ./weiche/src
 RUN rust_target="$(rustc -vV | sed -n 's/^host: //p')" \
     && RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release --target "$rust_target" -p weiche \
-    && cp "target/$rust_target/release/weiche" /weiche
+    && cp "target/$rust_target/release/weiche" /weiche \
+    && mkdir -m 0700 /traffic
 
 FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /weiche /usr/local/bin/weiche
+COPY --from=builder --chown=65532:65532 /traffic/ /var/lib/weiche-traffic/
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/weiche"]

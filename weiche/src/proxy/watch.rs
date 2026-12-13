@@ -5,6 +5,7 @@ use super::{
         control::{GatewayWatch, Plan, ProxySettings, requested_addresses},
         ir::{GatewaySnapshot, Transport},
         metrics::ProxyMetrics,
+        traffic::{Capture, Config},
     },
     config,
     net::{WorkerGroupState, WorkerStatus},
@@ -101,6 +102,7 @@ pub async fn run(
     mut workers: watch::Receiver<WorkerGroupState>,
     metrics: Arc<ProxyMetrics>,
     stop: watch::Receiver<bool>,
+    traffic: Arc<Capture>,
 ) -> anyhow::Result<()> {
     pending()?;
     let client = Client::try_default().await?;
@@ -140,6 +142,7 @@ pub async fn run(
         if reload {
             changes.mark_unchanged();
             let mut snapshot = GatewaySnapshot::default();
+            let mut capture = None;
             if let Some(gateway) = stores.gateways.get(&gateway_ref)
                 // the pod belongs to one Gateway instance, even across same-name recreation.
                 && gateway.uid().as_deref() == Some(&settings.gateway_uid)
@@ -149,6 +152,16 @@ pub async fn run(
                 let mut plan = Plan::new(gateway, true);
                 if plan.eligible() {
                     snapshot = plan.compile(&stores, settings.bind_address);
+                    capture = Config::parse(plan.gateway.annotations()).unwrap_or_else(
+                        |error| {
+                            log!(
+                                warn,
+                                "ignoring invalid traffic trace settings",
+                                error = error.to_string()
+                            );
+                            None
+                        },
+                    );
                     // only an explicit opt-in lets peers supply their own connection identity.
                     snapshot.proxy_protocol = plan
                         .gateway
@@ -156,6 +169,11 @@ pub async fn run(
                         .get(PROXY_PROTOCOL)
                         .is_some_and(|value| value == "true");
                 }
+            }
+            // metadata-only changes can leave the compiled listener revision unchanged.
+            // revoke capture if the Gateway is gone or no longer belongs to this pod.
+            if let Err(error) = traffic.apply(capture) {
+                log!(warn, "could not start traffic capture", error = error.to_string());
             }
             if snapshot.is_empty() {
                 desired = None;

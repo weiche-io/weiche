@@ -1,12 +1,12 @@
 //! fixed 32-byte little-endian headers and records. one directory per pod.
-use super::{Event, Protocol, Recorder};
+use super::{Config, Event, Protocol, Recorder};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::Ordering::{Acquire, Relaxed},
+    sync::atomic::Ordering::{Acquire, Relaxed, Release},
     thread,
     time::Duration,
 };
@@ -53,9 +53,22 @@ struct Window {
 
 impl Window {
     /// recover retention state after restart or a transient volume error.
-    fn open(dir: &Path) -> io::Result<Self> {
+    fn open(dir: &Path, config: Config) -> io::Result<Self> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        Ok(Self { entries: segments(dir)?, remaining: 0, file: None })
+        // a smaller live budget must also cover files from previous intervals.
+        let mut entries = VecDeque::new();
+        for index in segments(dir)? {
+            let path = dir.join(name(index));
+            if fs::metadata(&path)?.len() > config.bytes as u64 {
+                fs::remove_file(path)?;
+            } else {
+                entries.push_back(index);
+            }
+        }
+        while entries.len() > config.count {
+            fs::remove_file(dir.join(name(entries.pop_front().unwrap())))?;
+        }
+        Ok(Self { entries, remaining: 0, file: None })
     }
 
     /// evict before creating the next file. never overwrite an active inode.
@@ -95,13 +108,35 @@ impl Window {
     }
 }
 
+/// finish one capture before publishing the next. never hold the policy lock over I/O.
+pub fn run(r: &Recorder, dir: PathBuf, epoch: u64) {
+    let mut generation = 0;
+    loop {
+        let current = r.requested.lock().unwrap();
+        if r.stop.load(Acquire) {
+            return;
+        }
+        let Some(config) = *current else {
+            drop(current);
+            thread::park();
+            continue;
+        };
+        generation += 1;
+        r.every.store(config.every, Relaxed);
+        r.active.store(generation, Release);
+        drop(current);
+        drain(r, &dir, config, epoch, generation);
+    }
+}
+
 /// drain the lock-free queue in batches and back off on a broken volume.
-pub fn run(r: &Recorder, dir: PathBuf, count: usize, size: usize, epoch: u64) {
+fn drain(r: &Recorder, dir: &Path, config: Config, epoch: u64, generation: u64) {
+    let Config { every, count, bytes: size } = config;
     let mut header = [0; 32];
     header[..8].copy_from_slice(MAGIC);
     header[8..16].copy_from_slice(&fastrand::u64(..).to_le_bytes());
     header[16..24].copy_from_slice(&epoch.to_le_bytes());
-    header[24..28].copy_from_slice(&r.every.to_le_bytes());
+    header[24..28].copy_from_slice(&every.to_le_bytes());
     // create an empty, exportable directory even before the first sample arrives.
     // log the first failure in an outage. keep counting while the volume is down.
     let mut unavailable = false;
@@ -118,17 +153,23 @@ pub fn run(r: &Recorder, dir: PathBuf, count: usize, size: usize, epoch: u64) {
         }
         unavailable = error.is_some();
     };
-    let mut window = Window::open(&dir).inspect_err(|e| report(Some(e))).ok();
+    let mut window = Window::open(dir, config).inspect_err(|e| report(Some(e))).ok();
     let mut batch = Vec::with_capacity(BATCH);
     loop {
         batch.clear();
         while batch.len() < BATCH
-            && let Some(row) = r.queue.pop()
+            && let Some((owner, row)) = r.queue.pop()
         {
-            batch.extend_from_slice(&row);
+            // a producer may have been preempted between observing the old policy
+            // and enqueueing a row. never attach that row to another run.
+            if owner == generation {
+                batch.extend_from_slice(&row);
+            } else {
+                r.dropped.fetch_add(1, Relaxed);
+            }
         }
         if batch.is_empty() {
-            if r.stop.load(Acquire) && r.queue.is_empty() {
+            if r.active.load(Acquire) != generation && r.queue.is_empty() {
                 break;
             }
             thread::park_timeout(Duration::from_millis(10));
@@ -136,9 +177,9 @@ pub fn run(r: &Recorder, dir: PathBuf, count: usize, size: usize, epoch: u64) {
         }
         let result = (|| {
             if window.is_none() {
-                window = Some(Window::open(&dir)?);
+                window = Some(Window::open(dir, config)?);
             }
-            window.as_mut().unwrap().append(&dir, count, size, &header, &batch)
+            window.as_mut().unwrap().append(dir, count, size, &header, &batch)
         })();
         let events = (batch.len() / 32) as u64;
         report(result.as_ref().err());
@@ -149,7 +190,7 @@ pub fn run(r: &Recorder, dir: PathBuf, count: usize, size: usize, epoch: u64) {
             Err(_) => {
                 window = None;
                 r.dropped.fetch_add(events, Relaxed);
-                if !r.stop.load(Acquire) {
+                if r.active.load(Acquire) == generation {
                     thread::park_timeout(Duration::from_secs(1));
                 }
             }
