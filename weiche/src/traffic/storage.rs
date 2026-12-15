@@ -1,9 +1,8 @@
 //! fixed 32-byte little-endian headers and records. one directory per pod.
 use super::{Config, Event, Protocol, Recorder};
 use std::{
-    collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::Ordering::{Acquire, Relaxed, Release},
@@ -21,8 +20,13 @@ fn name(index: u64) -> String {
     format!("traffic-{index:020}.wct")
 }
 
+/// keep each research log next to its v1 timing file.
+fn sidecar(dir: &Path, index: u64) -> PathBuf {
+    dir.join(name(index)).with_extension("wcr")
+}
+
 /// enumerate only regular files in this recorder's reserved namespace.
-fn segments(dir: &Path) -> io::Result<VecDeque<u64>> {
+fn segments(dir: &Path) -> io::Result<Vec<u64>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -38,73 +42,40 @@ fn segments(dir: &Path) -> io::Result<VecDeque<u64>> {
         }
     }
     entries.sort_unstable();
-    Ok(entries.into())
+    Ok(entries)
 }
 
-/// retained file indices and the current append-only segment.
-struct Window {
-    /// includes the current file until rotation.
-    entries: VecDeque<u64>,
-    /// bytes available for complete event records.
-    remaining: usize,
-    /// one writer exclusively owns the current file.
-    file: Option<File>,
+/// one append-only pair per uninterrupted capture interval. create a new
+/// pair on recovery so a torn record cannot desynchronize subsequent rows.
+struct Journal {
+    events: File,
+    metrics: File,
 }
 
-impl Window {
-    /// recover retention state after restart or a transient volume error.
-    fn open(dir: &Path, config: Config) -> io::Result<Self> {
+impl Journal {
+    /// exclusive creation protects earlier samples, including a partial pair
+    /// from a crash or a previous writer that ran out of space.
+    fn open(dir: &Path, header: &[u8; 32]) -> io::Result<Self> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        // a smaller live budget must also cover files from previous intervals.
-        let mut entries = VecDeque::new();
-        for index in segments(dir)? {
-            let path = dir.join(name(index));
-            if fs::metadata(&path)?.len() > config.bytes as u64 {
-                fs::remove_file(path)?;
-            } else {
-                entries.push_back(index);
+        let last = segments(dir)?.last().copied().unwrap_or(0);
+        let mut create = OpenOptions::new();
+        create.write(true).create_new(true).mode(0o600);
+        for index in last.saturating_add(1)..=u64::MAX {
+            if sidecar(dir, index).try_exists()? {
+                continue;
             }
+            let mut events = create.open(dir.join(name(index)))?;
+            events.write_all(header)?;
+            let metrics = create.open(sidecar(dir, index))?;
+            return Ok(Self { events, metrics });
         }
-        while entries.len() > config.count {
-            fs::remove_file(dir.join(name(entries.pop_front().unwrap())))?;
-        }
-        Ok(Self { entries, remaining: 0, file: None })
+        Err(io::Error::other("traffic file index exhausted"))
     }
 
-    /// evict before creating the next file. never overwrite an active inode.
-    fn append(
-        &mut self,
-        dir: &Path,
-        count: usize,
-        size: usize,
-        header: &[u8; 32],
-        data: &[u8],
-    ) -> io::Result<()> {
-        if self.remaining < data.len() {
-            self.file = None;
-            let index = self
-                .entries
-                .back()
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("traffic segment index exhausted"))?;
-            while self.entries.len() >= count {
-                fs::remove_file(dir.join(name(self.entries.pop_front().unwrap())))?;
-            }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(dir.join(name(index)))?;
-            file.write_all(header)?;
-            self.file = Some(file);
-            self.entries.push_back(index);
-            self.remaining = size - header.len();
-        }
-        self.file.as_mut().unwrap().write_all(data)?;
-        self.remaining -= data.len();
-        Ok(())
+    /// the bounded queues absorb transient storage stalls off the issuer.
+    fn append(&mut self, data: &[u8], research: &[u8]) -> io::Result<()> {
+        self.events.write_all(data)?;
+        self.metrics.write_all(research)
     }
 }
 
@@ -131,7 +102,7 @@ pub fn run(r: &Recorder, dir: PathBuf, epoch: u64) {
 
 /// drain the lock-free queue in batches and back off on a broken volume.
 fn drain(r: &Recorder, dir: &Path, config: Config, epoch: u64, generation: u64) {
-    let Config { every, count, bytes: size } = config;
+    let every = config.every;
     let mut header = [0; 32];
     header[..8].copy_from_slice(MAGIC);
     header[8..16].copy_from_slice(&fastrand::u64(..).to_le_bytes());
@@ -153,33 +124,52 @@ fn drain(r: &Recorder, dir: &Path, config: Config, epoch: u64, generation: u64) 
         }
         unavailable = error.is_some();
     };
-    let mut window = Window::open(dir, config).inspect_err(|e| report(Some(e))).ok();
+    let mut journal = Journal::open(dir, &header).inspect_err(|e| report(Some(e))).ok();
+    let run = format!("{:016x}", word(&header, 8));
+    let mut meter = super::research::Meter::new(r);
+    let mut measurements = Vec::with_capacity(BATCH);
+    let mut profiles = std::collections::HashMap::new();
     let mut batch = Vec::with_capacity(BATCH);
     loop {
         batch.clear();
+        measurements.clear();
         while batch.len() < BATCH
             && let Some((owner, row)) = r.queue.pop()
         {
             // a producer may have been preempted between observing the old policy
             // and enqueueing a row. never attach that row to another run.
             if owner == generation {
+                meter.count(&row);
                 batch.extend_from_slice(&row);
             } else {
                 r.dropped.fetch_add(1, Relaxed);
             }
         }
-        if batch.is_empty() {
-            if r.active.load(Acquire) != generation && r.queue.is_empty() {
-                break;
+        let mut points = 0;
+        while measurements.len() < BATCH
+            && let Some((owner, point)) = r.points.pop()
+        {
+            // avoid relabelling old observations during a hot policy change.
+            if owner == generation {
+                point.write(&run, r, epoch, &mut profiles, &mut measurements);
+                points += 1;
+            } else {
+                r.missed.fetch_add(1, Relaxed);
             }
+        }
+        let last = r.active.load(Acquire) != generation
+            && r.queue.is_empty()
+            && r.points.is_empty();
+        meter.flush(r, &run, epoch, last, &mut measurements);
+        if batch.is_empty() && measurements.is_empty() {
             thread::park_timeout(Duration::from_millis(10));
             continue;
         }
         let result = (|| {
-            if window.is_none() {
-                window = Some(Window::open(dir, config)?);
+            if journal.is_none() {
+                journal = Some(Journal::open(dir, &header)?);
             }
-            window.as_mut().unwrap().append(dir, count, size, &header, &batch)
+            journal.as_mut().unwrap().append(&batch, &measurements)
         })();
         let events = (batch.len() / 32) as u64;
         report(result.as_ref().err());
@@ -188,12 +178,16 @@ fn drain(r: &Recorder, dir: &Path, config: Config, epoch: u64, generation: u64) 
                 r.written.fetch_add(events, Relaxed);
             }
             Err(_) => {
-                window = None;
+                journal = None;
                 r.dropped.fetch_add(events, Relaxed);
+                r.missed.fetch_add(points, Relaxed);
                 if r.active.load(Acquire) == generation {
                     thread::park_timeout(Duration::from_secs(1));
                 }
             }
+        }
+        if last {
+            break;
         }
     }
 }
@@ -203,7 +197,7 @@ fn word(row: &[u8; 32], offset: usize) -> u64 {
     u64::from_le_bytes(row[offset..offset + 8].try_into().unwrap())
 }
 
-/// export each file's current complete prefix. rotation may retire a listed
+/// export each file's current complete prefix. an external archive may move a listed
 /// segment before it opens. an already open file remains readable after unlink.
 pub fn export(dir: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
@@ -246,6 +240,36 @@ pub fn export(dir: &Path) -> io::Result<()> {
                 out,
                 r#"{{"v":1,"run":"{run:016x}","start_us":{start_us},"t_ns":{t},"flow":{flow},"seq":{seq},"protocol":"{protocol}","event":"{event}","bytes":{bytes},"sample_every":{sample_every}}}"#
             )?;
+        }
+    }
+    out.flush()
+}
+
+/// copy only complete JSON lines from the size seen at open. a live writer
+/// can grow the file or disappear between directory listing and open.
+pub fn export_research(dir: &Path) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    for index in segments(dir)? {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(sidecar(dir, index))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        let mut reader = BufReader::new(file.take(len));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            // never report a partial line as a successful measurement.
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            out.write_all(&line)?;
         }
     }
     out.flush()

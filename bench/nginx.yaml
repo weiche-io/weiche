@@ -1,0 +1,15 @@
+nginxGateway:
+  labels: {bench-role: nginx-controller}
+  metrics: {enable: false}
+nginx:
+  replicas: 1
+  service: {type: ClusterIP}
+  config:
+    workerProcesses: 2
+    logging:
+      accessLog: {disable: true}
+    metrics: {disable: true}
+  container:
+    resources:
+      requests: {cpu: 250m, memory: 64Mi}
+      limits: {cpu: "2", memory: 1Gi}

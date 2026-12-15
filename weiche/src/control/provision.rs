@@ -163,24 +163,23 @@ pub async fn reconcile(
     apply!(target.deployment(settings, replicas)?);
     let Some(ips) = requested_ips else { return Ok(()) };
     let ports = plan.ports(options.http3);
-    if !ports.is_empty() {
-        if let Err(error) = applied
+    if !ports.is_empty()
+        && let Err(error) = applied
             .ensure(client, &target, target.service(ports, &options.service, &ips))
             .await
+    {
+        // kubernetes rejects out-of-range or already-allocated static clusterIPs with 422.
+        if !ips.is_empty()
+            && matches!(
+                error.downcast_ref::<kube::Error>(),
+                Some(kube::Error::Api(status)) if status.code == 422
+            )
         {
-            // kubernetes rejects out-of-range or already-allocated static clusterIPs with 422.
-            if !ips.is_empty()
-                && matches!(
-                    error.downcast_ref::<kube::Error>(),
-                    Some(kube::Error::Api(status)) if status.code == 422
-                )
-            {
-                plan.issue_reason = Some("AddressNotUsable");
-                plan.issue = Some(error.to_string());
-                return Ok(());
-            }
-            return Err(error);
+            plan.issue_reason = Some("AddressNotUsable");
+            plan.issue = Some(error.to_string());
+            return Ok(());
         }
+        return Err(error);
     }
     let Some(service) = existing_service else { return Ok(()) };
     plan.addresses = if options.service.addresses.typ == ServiceType::LoadBalancer {

@@ -7,7 +7,6 @@ use super::{
     },
     BoundUdp,
 };
-use compio::{BufResult, net::UdpSocket, runtime::time::timeout};
 use futures::{
     StreamExt,
     future::{AbortHandle, abortable},
@@ -22,9 +21,19 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use stellio::{net::UdpSocket, time::timeout, yield_now};
 use tokio::sync::watch;
 /// receive buffer capacity for a full datagram.
 const MAX_PACKET: usize = 65535;
+
+/// cap consecutive immediate operations so a hot socket cannot starve the issuer.
+async fn cooperate(budget: &mut usize) {
+    *budget += 1;
+    if *budget == 32 {
+        *budget = 0;
+        yield_now().await;
+    }
+}
 
 /// drive the peer flows until the listener can close.
 pub async fn serve(
@@ -33,8 +42,11 @@ pub async fn serve(
     admission: Arc<Admission>,
     idle: Duration,
 ) -> io::Result<()> {
-    let result = forward(&listener.socket, routes, admission, idle).await;
-    listener.close().await?;
+    let socket = UdpSocket::from_std(listener.socket)?;
+    let result = forward(&socket, routes, admission, idle).await;
+    // a replacement QUIC group must not overlap a cancelled receive.
+    socket.close().await;
+    drop(listener.reader);
     result
 }
 
@@ -54,14 +66,14 @@ struct Flow {
 
 impl Flow {
     /// bind in the backend address family and connect the flow.
-    async fn connect(target: SocketAddr, permit: Permit) -> io::Result<Self> {
+    fn connect(target: SocketAddr, permit: Permit) -> io::Result<Self> {
         let ip = if target.is_ipv4() {
             Ipv4Addr::UNSPECIFIED.into()
         } else {
             Ipv6Addr::UNSPECIFIED.into()
         };
-        let upstream = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
-        upstream.connect(target).await?;
+        let upstream = UdpSocket::bind(SocketAddr::new(ip, 0))?;
+        upstream.connect(target)?;
         let active = Cell::new(Instant::now());
         Ok(Self {
             trace: Trace::open(Protocol::Udp),
@@ -78,29 +90,26 @@ impl Flow {
         peer: SocketAddr,
         idle: Duration,
     ) -> SocketAddr {
-        let mut receiving =
-            std::pin::pin!(self.upstream.recv(Vec::with_capacity(MAX_PACKET)));
+        let mut packet = vec![0; MAX_PACKET];
+        let mut budget = 0;
         loop {
+            cooperate(&mut budget).await;
             let remaining = idle.saturating_sub(self.active.get().elapsed());
             if remaining.is_zero() {
                 break;
             }
-            // the pending compio operation owns its buffer across idle checks.
-            let Ok(BufResult(received, mut packet)) =
-                timeout(remaining, &mut receiving).await
-            else {
-                continue;
+            let len = match timeout(remaining, self.upstream.recv(&mut packet)).await {
+                Ok(Ok(len)) => len,
+                Ok(Err(_)) => break,
+                // downstream traffic may have extended the idle deadline.
+                Err(_) => continue,
             };
-            let Ok(len) = received else { break };
-            packet.truncate(len);
-            let BufResult(sent, mut packet) = socket.send_to(packet, peer).await;
-            let Ok(bytes) = sent else {
+            // a zero-length datagram is a valid reply.
+            let Ok(bytes) = socket.send_to(&packet[..len], peer).await else {
                 break;
             };
             self.trace.record(Event::Down, bytes);
             self.active.set(Instant::now());
-            packet.clear();
-            receiving.set(self.upstream.recv(packet));
         }
         peer
     }
@@ -115,9 +124,11 @@ async fn forward(
 ) -> io::Result<()> {
     let mut flows = HashMap::<SocketAddr, (Rc<Flow>, AbortHandle)>::new();
     let mut replies = FuturesUnordered::new();
-    let mut receiving = std::pin::pin!(socket.recv_from(Vec::with_capacity(MAX_PACKET)));
+    let mut packet = vec![0; MAX_PACKET];
+    let mut budget = 0;
     loop {
-        let BufResult(received, mut packet) = tokio::select! {
+        cooperate(&mut budget).await;
+        let (len, peer) = tokio::select! {
             biased;
             changed = routes.changed() => {
                 if changed.is_err() { return Ok(()) }
@@ -136,17 +147,15 @@ async fn forward(
                 }
                 continue;
             }
-            packet = &mut receiving => packet,
+            packet = socket.recv_from(&mut packet) => packet?,
         };
-        let (len, peer) = received?;
-        packet.truncate(len);
         // invalid backends drop their weighted share of every peer's packets.
         // packets admitted to an established flow keep its upstream socket.
         let target = routes.borrow().select();
         if let Some(target) = target {
             if let std::collections::hash_map::Entry::Vacant(entry) = flows.entry(peer)
                 && let Some(permit) = admission.acquire()
-                && let Ok(flow) = Flow::connect(target, permit).await
+                && let Ok(flow) = Flow::connect(target, permit)
             {
                 let flow = Rc::new(flow);
                 let (reply, abort) = abortable(flow.clone().replies(socket, peer, idle));
@@ -156,7 +165,7 @@ async fn forward(
             if let Some((flow, _)) = flows.get(&peer)
                 && match routes.has_changed() {
                     Ok(false) => true,
-                    // connecting a new flow can yield while the route changes.
+                    // the watch thread can revoke a target during admission.
                     Ok(true) => {
                         routes.borrow().targets().any(|target| target == flow.target)
                     }
@@ -165,14 +174,10 @@ async fn forward(
             {
                 // zero-length UDP packets remain data events, never EOF.
                 flow.trace.record(Event::Up, len);
-                let BufResult(sent, buf) = flow.upstream.send(packet).await;
-                if sent.is_ok() {
+                if flow.upstream.send(&packet[..len]).await.is_ok() {
                     flow.active.set(Instant::now());
                 }
-                packet = buf;
             }
         }
-        packet.clear();
-        receiving.set(socket.recv_from(packet));
     }
 }

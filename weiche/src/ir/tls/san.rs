@@ -1,5 +1,5 @@
 //! verify the backend's certificate chain and one of its configured leaf identities.
-use compio::tls::rustls::{
+use rustls::{
     CertificateError, DigitallySignedStruct, Error, OtherError, RootCertStore,
     SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},

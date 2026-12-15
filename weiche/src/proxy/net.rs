@@ -3,6 +3,7 @@ mod cid;
 mod group;
 pub mod h3;
 pub mod quic;
+pub mod steering;
 pub mod tcp;
 pub mod udp;
 
@@ -11,10 +12,11 @@ use super::{
     super::ir::{Revision, Transport},
     config::{RuntimeConfig, SocketBuffers, TcpConfig},
 };
-use compio::net::{TcpListener, UdpSocket};
 use group::DatagramMode;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::net::UdpSocket;
 use std::{collections::BTreeSet, io, net::SocketAddr};
+use stellio::net::TcpListener;
 use tokio::sync::watch;
 
 /// sockets successfully applied at one worker revision.
@@ -30,6 +32,8 @@ pub type WorkerGroupState = Vec<WorkerStatus>;
 
 /// publish consistent binding reports for the worker group.
 pub struct ListenerGroup {
+    /// shared TCP history and bounded dispatch queues for the gateway.
+    pub steering: std::sync::Arc<steering::Directory>,
     /// ordered UDP bindings when HTTP/3 shares a worker group with raw UDP.
     datagrams: group::Groups,
     /// number of slots to publish with the first changed worker report.
@@ -41,7 +45,15 @@ impl ListenerGroup {
     /// start an empty watch and reserve one report index for each configured worker.
     pub fn new(count: usize) -> (Self, watch::Receiver<WorkerGroupState>) {
         let (state, reports) = watch::channel(Vec::new());
-        (Self { datagrams: group::Groups::default(), count, state }, reports)
+        (
+            Self {
+                steering: std::sync::Arc::new(steering::Directory::new(count)),
+                datagrams: group::Groups::default(),
+                count,
+                state,
+            },
+            reports,
+        )
     }
 
     /// reserve a raw UDP socket in the ordered group when HTTP/3 can share its address.
@@ -63,10 +75,7 @@ impl ListenerGroup {
             Ok(BoundUdp { socket, reader: Some(reader) })
         } else {
             let socket = bind_socket(address, Type::DGRAM, Protocol::UDP, buffers, id)?;
-            Ok(BoundUdp {
-                socket: UdpSocket::from_std(socket.into())?,
-                reader: None,
-            })
+            Ok(BoundUdp { socket: socket.into(), reader: None })
         }
     }
 
@@ -103,15 +112,6 @@ impl ListenerGroup {
 pub struct BoundUdp {
     socket: UdpSocket,
     reader: Option<group::Reader>,
-}
-
-impl BoundUdp {
-    /// wait for outstanding I/O to release the socket before retiring its slot.
-    async fn close(self) -> io::Result<()> {
-        let result = self.socket.close().await;
-        drop(self.reader);
-        result
-    }
 }
 
 /// grow a buffer and request a fresh socket if the cap would shrink its default.

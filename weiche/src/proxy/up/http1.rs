@@ -5,12 +5,12 @@ use super::{
     deadline::TimedBody,
     pool::{ConnectionPool, Endpoint, Slot},
 };
-use compio::runtime;
 use hyper::client::conn::http1::SendRequest;
 use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+use stellio as runtime;
 
 /// a transport and its exclusive connection slot.
 struct Connection {

@@ -1,19 +1,5 @@
 //! detect and consume an optional PROXY header without reading application bytes.
 use super::PROXY_HEADER_TIMEOUT;
-use compio::{
-    BufResult,
-    buf::{IntoInner, IoBufExt},
-    driver::{
-        ToSharedFd,
-        op::{Interest, PollOnce},
-    },
-    io::AsyncReadExt,
-    net::TcpStream,
-    runtime::{
-        submit,
-        time::{timeout, timeout_at},
-    },
-};
 use std::{
     io,
     mem::DropGuard,
@@ -21,6 +7,7 @@ use std::{
     os::fd::AsRawFd,
     time::{Duration, Instant},
 };
+use stellio::{net::TcpStream, time::timeout_at};
 
 /// identifying bytes before the v1 address family.
 const V1_SIGNATURE: &[u8] = b"PROXY ";
@@ -36,17 +23,17 @@ fn invalid() -> io::Error {
 
 /// keep the socket peer when no complete PROXY signature is found.
 pub async fn read(
-    stream: &mut TcpStream,
+    stream: &TcpStream,
     peer: SocketAddr,
     first_byte_timeout: Duration,
 ) -> io::Result<SocketAddr> {
     let deadline = Instant::now() + PROXY_HEADER_TIMEOUT;
-    let Ok(BufResult(count, mut bytes)) =
-        timeout(first_byte_timeout, stream.peek([0; V2_SIGNATURE.len()])).await
-    else {
+    let probe = Instant::now() + first_byte_timeout;
+    let mut bytes = [0; V2_SIGNATURE.len()];
+    let Ok(result) = timeout_at(probe, stream.peek(&mut bytes)).await else {
         return Ok(peer);
     };
-    let mut used = count?;
+    let mut used = result?;
     let signature = match bytes[..used].first() {
         Some(b'P') => V1_SIGNATURE,
         Some(b'\r') => V2_SIGNATURE,
@@ -57,18 +44,14 @@ pub async fn read(
         // peek leaves the old bytes readable. wait for one more byte or EOF.
         // restore the watermark before the application reads from the socket.
         set_low_water(stream, used as libc::c_int + 1)?;
-        let _restore = DropGuard::new(&*stream, |stream| {
+        let _restore = DropGuard::new(stream, |stream| {
             let _ = set_low_water(stream, 1);
         });
-        let readable = PollOnce::new(stream.to_shared_fd(), Interest::Readable);
-        let Ok(BufResult(result, _)) = timeout_at(deadline, submit(readable)).await
-        else {
+        let Ok(result) = timeout_at(deadline, stream.readable()).await else {
             return Ok(peer);
         };
         result?;
-        let BufResult(count, peeked) = stream.peek(bytes).await;
-        bytes = peeked;
-        let count = count?;
+        let count = stream.peek(&mut bytes).await?;
         // a readable socket without additional bytes has reached EOF.
         if count <= used {
             return Ok(peer);
@@ -82,12 +65,11 @@ pub async fn read(
     match signature {
         V1_SIGNATURE => timeout_at(deadline, read_v1(stream, peer)).await,
         _ => timeout_at(deadline, read_v2(stream, peer)).await,
-    }
-    .map_err(|_| io::ErrorKind::TimedOut)?
+    }?
 }
 
 /// set the Linux TCP receive watermark used by readiness polling.
-fn set_low_water(stream: &TcpStream, size: libc::c_int) -> io::Result<()> {
+fn set_low_water(stream: &impl AsRawFd, size: libc::c_int) -> io::Result<()> {
     // safety: stream owns the live fd and the argument is a full socket option int.
     let result = unsafe {
         libc::setsockopt(
@@ -102,14 +84,12 @@ fn set_low_water(stream: &TcpStream, size: libc::c_int) -> io::Result<()> {
 }
 
 /// peek for CRLF so bytes following a v1 header remain on the socket.
-async fn read_v1(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketAddr> {
+async fn read_v1(stream: &TcpStream, peer: SocketAddr) -> io::Result<SocketAddr> {
     let mut line = [0; V1_MAX];
     let mut used = 0;
     // a header without CRLF within the protocol's length limit is malformed.
     while used < line.len() {
-        let BufResult(result, peeked) = stream.peek(line.slice(used..)).await;
-        line = peeked.into_inner();
-        let count = result?;
+        let count = stream.peek(&mut line[used..]).await?;
         // an EOF before the line terminator would leave the header incomplete.
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -117,9 +97,7 @@ async fn read_v1(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketA
         let available = used + count;
         let newline = line[used..available].iter().position(|&byte| byte == b'\n');
         let end = newline.map_or(available, |offset| used + offset + 1);
-        let BufResult(result, consumed) = stream.read_exact(line.slice(used..end)).await;
-        result?;
-        line = consumed.into_inner();
+        stream.read_exact(&mut line[used..end]).await?;
         if newline.is_some() {
             return parse_v1(&line[..end], peer).ok_or_else(invalid);
         }
@@ -162,10 +140,10 @@ fn parse_port(raw: &[u8]) -> Option<u16> {
 }
 
 /// read the v2 address block and discard any remaining header bytes.
-async fn read_v2(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketAddr> {
-    let BufResult(result, [.., command, family, high, low]) =
-        stream.read_exact([0; 16]).await;
-    result?;
+async fn read_v2(stream: &TcpStream, peer: SocketAddr) -> io::Result<SocketAddr> {
+    let mut header = [0; 16];
+    stream.read_exact(&mut header).await?;
+    let [.., command, family, high, low] = header;
     // the LOCAL command and recognized non-TCP families use the socket peer.
     let address_size = match (command, family) {
         (0x20, _) | (0x21, 0x00) => 0,
@@ -181,14 +159,14 @@ async fn read_v2(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketA
     }
     let (source, consumed) = match (command, family) {
         (0x21, 0x11) => {
-            let BufResult(result, [ip @ .., _, _, _, _, high, low, _, _]) =
-                stream.read_exact([0; 12]).await;
-            result?;
+            let mut address = [0; 12];
+            stream.read_exact(&mut address).await?;
+            let [ip @ .., _, _, _, _, high, low, _, _] = address;
             (SocketAddr::from((ip, u16::from_be_bytes([high, low]))), 12)
         }
         (0x21, 0x21) => {
-            let BufResult(result, address) = stream.read_exact([0; 36]).await;
-            result?;
+            let mut address = [0; 36];
+            stream.read_exact(&mut address).await?;
             let ip = Ipv6Addr::from(std::array::from_fn(|index| address[index]));
             let port = u16::from_be_bytes([address[32], address[33]]);
             (SocketAddr::from((ip, port)), 36)
@@ -200,10 +178,7 @@ async fn read_v2(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<SocketA
     let mut scratch = vec![0; remaining.min(1024)];
     while remaining != 0 {
         let count = remaining.min(scratch.len());
-        let BufResult(result, discarded) =
-            stream.read_exact(scratch.slice(..count)).await;
-        result?;
-        scratch = discarded.into_inner();
+        stream.read_exact(&mut scratch[..count]).await?;
         remaining -= count;
     }
     Ok(source)

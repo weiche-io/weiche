@@ -1,27 +1,25 @@
 //! accept Gateway TCP connections and relay streams with bidirectional half-close.
 mod protocol;
+use super::steering::Ingress;
 
 use super::super::super::{
     log,
-    traffic::{Event, Flow, Protocol},
+    traffic::{Flow, Protocol},
 };
 use super::super::{
     super::ir::{StreamRoute, TlsSocket},
-    admission::Permit,
+    admission::{Admission, Permit},
     config::{RuntimeConfig, TcpConfig},
     worker::{Task, Worker},
 };
 pub use super::listen_tcp as listen;
-use compio::{
-    BufResult,
-    buf::{IntoInner, IoBuf, IoBufExt, IoBufMut},
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy},
-    net::{TcpListener, TcpStream},
-    runtime::time::timeout,
-    tls::rustls::pki_types::DnsName,
-};
 use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
+use rustls::pki_types::DnsName;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
+use stellio::{
+    net::{TcpListener, TcpStream},
+    time,
+};
 use tokio::sync::watch;
 
 /// bound the time a PROXY header can hold a downstream admission permit.
@@ -31,7 +29,7 @@ pub const SERVER_FIRST_PROBE: Duration = Duration::from_millis(250);
 
 /// prepare a downstream TCP stream and return its effective client address.
 pub async fn client_addr(
-    stream: &mut TcpStream,
+    stream: &TcpStream,
     peer: SocketAddr,
     proxy_protocol: bool,
     first_byte_timeout: Duration,
@@ -51,58 +49,82 @@ pub async fn client_addr(
         })
 }
 
-/// serve a stream socket and keep the worker resources alive in its accept loop.
+/// bind and drive the accept loop on this worker.
 pub fn serve<T: 'static>(
-    worker: &Rc<Worker>,
-    socket: TcpListener,
+    worker: &Worker,
+    address: SocketAddr,
     mut routes: watch::Receiver<T>,
     first_byte_timeout: Duration,
-    forward: impl AsyncFn(TcpStream, watch::Receiver<T>, &RuntimeConfig) -> io::Result<()>
+    forward: impl AsyncFn(
+        Ingress,
+        TcpStream,
+        watch::Receiver<T>,
+        &RuntimeConfig,
+    ) -> io::Result<()>
     + 'static,
-) -> Task {
-    let worker = worker.clone();
-    async move {
+) -> io::Result<Task> {
+    let socket = listen(address, &worker.runtime.tcp, worker.id)?;
+    let config = worker.runtime.clone();
+    let admission = worker.admission.clone();
+    let protocol_enabled = worker.proxy_protocol.clone();
+    let directory = worker.group.steering.clone();
+    let id = worker.id;
+    Ok(async move {
         let mut connections = FuturesUnordered::new();
+        let forward = Rc::new(forward);
         let result = accept(
-            &worker,
-            socket,
+            &admission,
+            &socket,
             &mut routes,
             &mut connections,
-            |(mut client, peer), routes, permit, tasks| {
+            |(client, peer), routes, permit, tasks| {
                 let routes = routes.clone();
-                let forward = &forward;
-                let config = &worker.runtime;
-                let proxy_protocol = worker.proxy_protocol.get();
-                tasks.push(async move {
-                    let _permit = permit;
-                    if client_addr(&mut client, peer, proxy_protocol, first_byte_timeout)
-                        .await
-                        .is_ok()
-                    {
-                        let _ = forward(client, routes, config).await;
+                let config = config.clone();
+                let forward = forward.clone();
+                let enabled = protocol_enabled.get();
+                let directory = directory.clone();
+                let accepted = std::time::Instant::now();
+                tasks.push(stellio::spawn(async move {
+                    let Ok(_) =
+                        client_addr(&client, peer, enabled, first_byte_timeout).await
+                    else {
+                        return;
+                    };
+                    let ingress = Ingress { directory, id, permit, accepted };
+                    if let Err(error) = forward(ingress, client, routes, &config).await {
+                        log!(
+                            debug,
+                            "stream relay failed",
+                            peer = peer.to_string(),
+                            error = error.to_string()
+                        );
                     }
-                });
+                }));
             },
         )
         .await;
-        let _ = timeout(worker.runtime.connection_drain_timeout, async {
+        drop(socket);
+        // dropping the remaining task handles after the deadline cancels
+        // handshakes and relays, releasing their global admission permits.
+        let _ = time::timeout(config.connection_drain_timeout, async {
             while connections.next().await.is_some() {}
         })
         .await;
         result
     }
-    .boxed_local()
+    .boxed_local())
 }
 
-/// keep the same compio accept pending across route changes and connection completions.
+/// retain the same accept future across route changes and connection completions.
 pub async fn accept<T, S: Stream + Unpin>(
-    worker: &Worker,
-    socket: TcpListener,
+    admission: &Arc<Admission>,
+    listener: &TcpListener,
     routes: &mut watch::Receiver<T>,
     tasks: &mut S,
     mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit, &mut S),
 ) -> io::Result<()> {
-    let mut accepting = std::pin::pin!(socket.accept());
+    let mut accepting = std::pin::pin!(listener.accept());
+    let mut accepted = 0;
     loop {
         let pair = tokio::select! {
             biased;
@@ -114,93 +136,38 @@ pub async fn accept<T, S: Stream + Unpin>(
             Some(_) = tasks.next(), if tasks.size_hint().1 != Some(0) => continue,
             result = &mut accepting => result?,
         };
-        accepting.set(socket.accept());
-        if let Some(permit) = worker.admission.acquire() {
+        accepting.set(listener.accept());
+        if let Some(permit) = admission.acquire() {
             admit(pair, routes, permit, tasks);
+        }
+        // a full backlog must not starve handshake, timer and cancellation tasks.
+        accepted += 1;
+        if accepted == 32 {
+            accepted = 0;
+            stellio::yield_now().await;
         }
     }
 }
 
 /// select the backend for an opaque TCP stream before opening its upstream connection.
 pub async fn forward(
+    ingress: Ingress,
     client: TcpStream,
     routes: watch::Receiver<Arc<StreamRoute>>,
     config: &RuntimeConfig,
 ) -> io::Result<()> {
     let Some(address) = routes.borrow().select() else { return Ok(()) };
-    relay(client, address, &config.tcp, Vec::new(), Flow::open(Protocol::Tcp)).await
+    ingress
+        .relay(client, address, config.tcp, Vec::new(), Flow::open(Protocol::Tcp))
+        .await
 }
 
-/// open a backend stream with the same TCP policy for raw and HTTP connections.
+/// open an upstream on the current worker.
 pub async fn connect(address: SocketAddr, tcp: &TcpConfig) -> io::Result<TcpStream> {
-    let stream = timeout(tcp.connect_timeout, TcpStream::connect(address))
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
+    let stream =
+        time::timeout(tcp.connect_timeout, TcpStream::connect(address)).await??;
     stream.set_nodelay(tcp.nodelay)?;
     Ok(stream)
-}
-
-/// observe only the downstream Compio half so each byte is counted once.
-struct Observed<'a, T>(&'a mut T, &'a Flow);
-
-impl<T: AsyncRead> AsyncRead for Observed<'_, T> {
-    /// include the original reads used to parse a fragmented ClientHello.
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        let result = self.0.read(buf).await;
-        if let Ok(n) = result.0 {
-            self.1.read(n);
-        }
-        result
-    }
-}
-
-impl<T: AsyncWrite> AsyncWrite for Observed<'_, T> {
-    /// count only the bytes accepted by this write, including short writes.
-    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-        let result = self.0.write(buf).await;
-        if let Ok(n) = result.0
-            && n != 0
-        {
-            self.1.record(Event::Down, n);
-        }
-        result
-    }
-    /// preserve the copy helper's flush behavior.
-    async fn flush(&mut self) -> io::Result<()> {
-        self.0.flush().await
-    }
-    /// report the downstream FIN after a successful half-close.
-    async fn shutdown(&mut self) -> io::Result<()> {
-        self.0.shutdown().await?;
-        self.1.record(Event::DownEof, 0);
-        Ok(())
-    }
-}
-
-/// send any consumed prefix verbatim before relaying both halves of the stream.
-async fn relay(
-    client: TcpStream,
-    address: SocketAddr,
-    tcp: &TcpConfig,
-    prefix: Vec<u8>,
-    trace: Flow,
-) -> io::Result<()> {
-    client.set_nodelay(tcp.nodelay)?;
-    let mut upstream = connect(address, tcp).await?;
-    if !prefix.is_empty() {
-        upstream.write_all(prefix).await.0?;
-    }
-    let (mut cr, mut cw) = client.split();
-    let (mut ur, mut uw) = upstream.split();
-    // compio copy flushes and shuts down its writer at EOF while the reverse copy continues.
-    if trace.sampled() {
-        let mut reader = Observed(&mut cr, &trace);
-        let mut writer = Observed(&mut cw, &trace);
-        futures::try_join!(copy(&mut reader, &mut uw), copy(&mut ur, &mut writer))?;
-    } else {
-        futures::try_join!(copy(&mut cr, &mut uw), copy(&mut ur, &mut cw))?;
-    }
-    Ok(())
 }
 
 /// maximum bytes retained on the wire, including all handshake record headers.
@@ -208,30 +175,50 @@ const MAX_FLIGHT: usize = 16 * 1024 + 5;
 
 /// inspect SNI under the handshake deadline, then select from the current listener table.
 pub async fn passthrough(
-    mut client: TcpStream,
+    ingress: Ingress,
+    client: TcpStream,
     routes: watch::Receiver<Arc<TlsSocket>>,
     config: &RuntimeConfig,
 ) -> io::Result<()> {
     let trace = Flow::open(Protocol::Passthrough);
-    let mut reader = Observed(&mut client, &trace);
-    let (prefix, host) = timeout(config.tls_handshake_timeout, client_hello(&mut reader))
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
+    let (prefix, host) =
+        time::timeout(config.tls_handshake_timeout, client_hello(&client, &trace))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
     if routes.has_changed().is_err() {
         return Ok(());
     }
     let Some(address) = routes.borrow().select(&host) else { return Ok(()) };
-    relay(client, address, &config.tcp, prefix, trace).await
+    ingress.relay(client, address, config.tcp, prefix, trace).await
+}
+
+/// account for the original reads, including a truncated handshake. the
+/// upstream replay must not count these bytes a second time.
+async fn read_prefix(
+    reader: &TcpStream,
+    mut buf: &mut [u8],
+    trace: &Flow,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = reader.read(buf).await?;
+        trace.read(n);
+        // EOF before a complete TLS record cannot be forwarded as a ClientHello.
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
 }
 
 /// assemble the first handshake across records while retaining every byte for replay.
-async fn client_hello(reader: &mut impl AsyncRead) -> io::Result<(Vec<u8>, String)> {
+async fn client_hello(reader: &TcpStream, trace: &Flow) -> io::Result<(Vec<u8>, String)> {
     let invalid = io::ErrorKind::InvalidData;
     let mut wire = Vec::new();
     let mut hello = Vec::new();
     loop {
-        let BufResult(read, header) = reader.read_exact([0; 5]).await;
-        read?;
+        let mut header = [0; 5];
+        read_prefix(reader, &mut header, trace).await?;
         let [22, 3, 0..=3, high, low] = header else { return Err(invalid.into()) };
         let size = usize::from(u16::from_be_bytes([high, low]));
         let start = wire.len() + header.len();
@@ -239,11 +226,9 @@ async fn client_hello(reader: &mut impl AsyncRead) -> io::Result<(Vec<u8>, Strin
         if size == 0 || end > MAX_FLIGHT {
             return Err(invalid.into());
         }
-        wire.reserve(header.len() + size);
         wire.extend_from_slice(&header);
-        let BufResult(read, record) = reader.read_exact(wire.slice(start..end)).await;
-        read?;
-        wire = record.into_inner();
+        wire.resize(end, 0);
+        read_prefix(reader, &mut wire[start..end], trace).await?;
         hello.extend_from_slice(&wire[start..end]);
         if hello[0] != 1 {
             return Err(invalid.into());

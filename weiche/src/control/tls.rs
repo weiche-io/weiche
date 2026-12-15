@@ -7,10 +7,10 @@ use super::{
     super::ir::{BackendTls, Protocol, RefError, ServerTls, SubjectAltName},
     GatewayStores,
 };
-use compio::tls::rustls::pki_types::{CertificateDer, DnsName, pem::PemObject};
 use k8s_openapi::api::core::v1::Service;
 use kube::{ResourceExt, runtime::reflector::ObjectRef};
 use regex::Regex;
+use rustls::pki_types::{CertificateDer, DnsName, pem::PemObject};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr},

@@ -1,0 +1,17 @@
+image:
+  tag: v3.8.0
+deployment:
+  replicas: 1
+  podLabels: {bench-role: traefik}
+providers:
+  kubernetesIngress: {enabled: false}
+  kubernetesCRD: {enabled: false}
+  kubernetesGateway: {enabled: true}
+ingressClass: {enabled: false}
+gateway: {enabled: false}
+gatewayClass: {enabled: true, name: traefik}
+service: {spec: {type: ClusterIP}}
+metrics: {prometheus: null}
+resources:
+  requests: {cpu: 250m, memory: 64Mi}
+  limits: {cpu: "2", memory: 1Gi}

@@ -1,5 +1,12 @@
 //! optional, payload-free downstream timing. only the background thread owns files.
 mod config;
+mod memory;
+pub use memory::render_issuers;
+mod relay;
+pub use relay::{Activity, Steering};
+mod research;
+use super::proxy::{admission::Admission, net::steering::Directory};
+pub use research::strategy;
 mod storage;
 pub use config::Config;
 
@@ -46,8 +53,12 @@ codes!(Protocol, Tcp=>"tcp", Passthrough=>"tls_passthrough", Http=>"http",
 codes!(Event, Open=>"open", Up=>"up", Down=>"down", UpEof=>"up_eof",
     DownEof=>"down_eof", Close=>"close", Request=>"request", Response=>"response");
 
-/// live capture settings and bounded handoff from all Compio workers.
+/// live capture settings and bounded handoff from all Stellio workers.
 struct Recorder {
+    /// global admission counters, including unsampled traffic.
+    admission: Arc<Admission>,
+    /// resident issuers and their live reservation ledgers.
+    directory: Arc<Directory>,
     /// monotonic origin shared across workers.
     start: Instant,
     /// requested settings shared only by the Gateway watch and storage thread.
@@ -60,6 +71,10 @@ struct Recorder {
     next: AtomicU64,
     /// tag queued rows to keep late completions out of a later capture interval.
     queue: ArrayQueue<(u64, [u8; 32])>,
+    /// separate queue so a slow JSON encoder never displaces v1 records.
+    points: ArrayQueue<(u64, relay::Point)>,
+    /// lost relay observations, independent of missing timing records.
+    missed: AtomicU64,
     /// records rejected by a full queue or lost on a storage error.
     dropped: AtomicU64,
     /// complete rows accepted by the filesystem.
@@ -135,11 +150,6 @@ impl Flow {
         Self(Some(selected))
     }
 
-    /// preserve the original copy path for unsampled TCP connections.
-    pub fn sampled(&self) -> bool {
-        self.0.is_some()
-    }
-
     /// record a direction or lifecycle marker, including zero-byte datagrams.
     pub fn record(&self, event: Event, bytes: usize) {
         if let Some(s) = &self.0 {
@@ -167,11 +177,16 @@ pub fn render(out: &mut String) {
             u8::from(r.active.load(Acquire) != 0)
         );
         for (name, counter, help) in [
-            ("events_written", &r.written, "Timing events written before rotation."),
+            ("events_written", &r.written, "Timing events written to storage."),
             (
                 "events_dropped",
                 &r.dropped,
                 "Timing events lost to queue pressure or storage failure.",
+            ),
+            (
+                "research_dropped",
+                &r.missed,
+                "Relay observations lost to queue pressure or storage failure.",
             ),
             ("storage_errors", &r.errors, "Failed timing storage operations."),
         ] {
@@ -195,16 +210,20 @@ fn directory() -> PathBuf {
 
 /// supervise one lazy writer across Gateway updates and worker shutdown.
 pub struct Capture {
+    /// global admission counters, including unsampled traffic.
+    admission: Arc<Admission>,
+    /// resident issuers and their live reservation ledgers.
+    directory: Arc<Directory>,
     /// keep storage off the worker CPUs when possible.
     cpu: usize,
-    /// a single writer serializes rotations across rapid enable and disable changes.
+    /// a single writer serializes file creation across rapid enable and disable changes.
     writer: OnceLock<JoinHandle<()>>,
 }
 
 impl Capture {
     /// the disabled path needs no queue, file or background thread.
-    pub fn new(cpu: usize) -> Self {
-        Self { cpu, writer: OnceLock::new() }
+    pub fn new(cpu: usize, admission: Arc<Admission>, directory: Arc<Directory>) -> Self {
+        Self { cpu, admission, directory, writer: OnceLock::new() }
     }
 
     /// called serially by the Gateway watch, independently of listener revisions.
@@ -214,18 +233,22 @@ impl Capture {
         }
         let r = RECORDER.get_or_init(|| Recorder {
             start: Instant::now(),
+            admission: self.admission.clone(),
+            directory: self.directory.clone(),
             requested: Mutex::new(None),
             active: AtomicU64::new(0),
             every: AtomicU32::new(1),
             next: AtomicU64::new(1),
             queue: ArrayQueue::new(16384),
+            points: ArrayQueue::new(1024),
+            missed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             written: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         });
         let mut current = r.requested.lock().unwrap();
-        // an unrelated route update must not split flows or rotate a file.
+        // an unrelated route update must not split flows or start a file.
         if *current == next {
             return Ok(());
         }
@@ -278,8 +301,14 @@ impl Drop for Capture {
     }
 }
 
-/// export the retained window without installing a shell or opening a listener.
+/// export the full history without installing a shell or opening a listener.
 pub fn export() -> anyhow::Result<()> {
     storage::export(&directory())?;
+    Ok(())
+}
+
+/// export performance measurements keyed to the retained v1 traffic.
+pub fn research() -> anyhow::Result<()> {
+    storage::export_research(&directory())?;
     Ok(())
 }

@@ -13,28 +13,23 @@ use super::super::{
     },
 };
 use bytes::Bytes;
-use compio::{
-    quic::{
-        Connection,
-        h3::{
-            self,
-            error::{Code, ConnectionError},
-            server::{RequestResolver, RequestStream},
-        },
-    },
-    runtime::time::{timeout, timeout_at},
-};
 use fields::ContentLength;
 use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
+use h3::{
+    error::{Code, ConnectionError},
+    server::{RequestResolver, RequestStream},
+};
 use http::{Method, Response, StatusCode};
 use http_body_util::BodyExt;
+use quinn::Connection;
 use std::{net::SocketAddr, time::Duration};
+use stellio::time::{timeout, timeout_at};
 pub use upload::Upload;
 
 /// established HTTP/3 control streams and their underlying QUIC connection.
 pub struct Session {
     /// accepts request streams and sends GOAWAY during drain.
-    http: h3::server::Connection<Connection, Bytes>,
+    http: h3::server::Connection<h3_quinn::Connection, Bytes>,
     /// supplies the current peer address and waits for outstanding sends at shutdown.
     transport: Connection,
 }
@@ -47,7 +42,7 @@ impl Session {
     ) -> Result<Self, ConnectionError> {
         let http = h3::server::builder()
             .max_field_section_size(max_field_section_size as u64)
-            .build(transport.clone())
+            .build(h3_quinn::Connection::new(transport.clone()))
             .await?;
         Ok(Self { http, transport })
     }
@@ -93,7 +88,7 @@ impl Session {
 
 /// resolve one request and forward its upload and response independently.
 async fn request(
-    resolver: RequestResolver<Connection, Bytes>,
+    resolver: RequestResolver<h3_quinn::Connection, Bytes>,
     service: &ProxyService,
     binding: &Binding,
     tls_listener: &str,

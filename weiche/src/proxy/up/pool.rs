@@ -10,7 +10,6 @@ use super::{
     http2::{Http2Connection, Http2Lease},
 };
 use bytes::Bytes;
-use compio::runtime;
 use hyper::body::Incoming;
 use std::{
     cell::{Cell, RefCell},
@@ -20,6 +19,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use stellio as runtime;
 use tokio::sync::{Notify, futures::Notified};
 
 /// worker-wide connection slot counter and admission notifications.
@@ -127,7 +127,7 @@ pub struct ConnectionPool {
     /// whether the worker has stopped accepting new connections.
     closed: Cell<bool>,
     /// task expiring idle transports.
-    reaper: RefCell<Option<runtime::JoinHandle<()>>>,
+    reaper: RefCell<Option<runtime::Task<()>>>,
 }
 
 impl ConnectionPool {

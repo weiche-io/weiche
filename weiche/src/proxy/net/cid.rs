@@ -1,9 +1,9 @@
 //! steer server-issued connection IDs to their issuing worker after peer migration.
-use compio::quic::{ConnectionId, ConnectionIdGenerator};
 use libc::{
     BPF_A, BPF_ABS, BPF_ALU, BPF_AND, BPF_B, BPF_H, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_JSET,
     BPF_K, BPF_LD, BPF_LEN, BPF_RET, sock_filter,
 };
+use quinn::{ConnectionId, ConnectionIdGenerator};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{io, os::fd::AsRawFd, time::Duration};
 

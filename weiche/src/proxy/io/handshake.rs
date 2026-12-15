@@ -4,15 +4,13 @@ use super::{
     tls::{TlsIo, tls_error},
     transport::Transport,
 };
-use compio::{
-    net::TcpStream,
-    tls::rustls::{
-        ClientConfig, ClientConnection, Error, ServerConfig,
-        pki_types::ServerName,
-        server::{Accepted, AcceptedAlert, Acceptor, ClientHello},
-    },
+use rustls::{
+    ClientConfig, ClientConnection, Error, ServerConfig,
+    pki_types::ServerName,
+    server::{Accepted, AcceptedAlert, Acceptor, ClientHello},
 };
 use std::{future::poll_fn, io, sync::Arc};
+use stellio::net::TcpStream;
 
 /// send a rustls alert before reporting the original handshake failure.
 async fn reject(

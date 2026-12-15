@@ -1,6 +1,7 @@
-//! supervise the gateway watch and its worker-local compio data planes.
+//! supervise the gateway watch and its Stellio workers.
 pub mod admission;
 pub mod config;
+mod driver;
 pub mod http;
 mod io;
 pub mod net;
@@ -11,15 +12,15 @@ mod worker;
 use super::affinity::{self, Affinity};
 use super::control::ProxySettings;
 use super::ir::GatewaySnapshot;
-use super::log;
 use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
-use compio::{driver::ProactorBuilder, runtime::Runtime};
 use config::RuntimeConfig;
+pub use driver::Alarm;
 pub use io::PlainIo;
 use net::ListenerGroup;
 use std::{mem::DropGuard, num::NonZeroUsize, sync::Arc, thread};
+use stellio::{MAX_RELAYS, Runtime};
 use tokio::sync::{
     oneshot,
     watch::{Receiver, Sender, channel},
@@ -60,26 +61,19 @@ impl Placement {
     }
 }
 
-/// build a thread-local compio io_uring runtime tuned for one worker thread.
-pub fn runtime() -> std::io::Result<Runtime> {
-    let mut proactor = ProactorBuilder::new();
-    proactor
-        .capacity(4096)
-        .single_issuer(true)
-        .defer_taskrun(true)
-        .coop_taskrun(true);
-    match Runtime::builder().with_proactor(proactor).build() {
-        Ok(rt) => Ok(rt),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-            log!(
-                warn,
-                "tuned io_uring flags unsupported, falling back to defaults",
-                error = error.to_string()
-            );
-            Runtime::new()
-        }
-        Err(error) => Err(error),
-    }
+/// create one issuer for the entire data plane on this CPU.
+pub fn runtime(config: &RuntimeConfig, id: usize) -> std::io::Result<Runtime> {
+    Runtime::worker(slots(config, id), id, config.workers.get())
+}
+
+/// share a single slot budget across connection handoffs and resident rings.
+fn slots(config: &RuntimeConfig, id: usize) -> usize {
+    let global = config.downstream_connections_global.get();
+    let workers = config.workers.get();
+    // each issuer may use pinned descriptors. split the process-wide
+    // budget including any remainder before creating the resident rings.
+    let slots = global / workers + usize::from(id < global % workers);
+    slots.clamp(1, MAX_RELAYS)
 }
 
 /// wait for process shutdown or the shutdown sender to close.
@@ -165,22 +159,27 @@ impl Drop for Threads {
     }
 }
 
-/// start the watch on Tokio, run worker zero locally and join the other compio workers.
+/// start the watch on Tokio, run worker zero locally and join the other Stellio workers.
 pub async fn run(
     settings: ProxySettings,
     policy: RuntimeConfig,
     placement: Placement,
 ) -> anyhow::Result<()> {
-    let traffic = Arc::new(super::traffic::Capture::new(placement.background_cpu()));
     let policy = Arc::new(policy);
     let (writer, reader) = config::channel(GatewaySnapshot::default());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
     let (stop, shutdown) = channel(false);
     let mut threads = Threads { stop, handles: Vec::new() };
     let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
+    let traffic = Arc::new(super::traffic::Capture::new(
+        placement.background_cpu(),
+        admission.clone(),
+        listeners.steering.clone(),
+    ));
     let metrics = ProxyMetrics::new(policy.workers.get());
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
+    let metrics_directory = listeners.steering.clone();
     let metrics_admission = admission.clone();
     let _metrics = metrics::start(
         policy.metrics_addr,
@@ -190,6 +189,7 @@ pub async fn run(
                 metrics_admission.live(),
                 metrics_admission.limit(),
                 metrics_admission.rejected(),
+                &metrics_directory,
             )
         },
     )?;
@@ -229,14 +229,7 @@ pub async fn run(
         let started = threads.spawn(format!("weiche-worker-{id}"), move || {
             affinity::pin(cpu)?;
             super::logging::prepare_thread();
-            let io = runtime().context("create worker compio runtime")?;
-            log!(
-                info,
-                "starting compio worker",
-                worker = id,
-                cpu = cpu,
-                driver = format!("{:?}", io.driver_type())
-            );
+            let mut io = runtime(&policy, id).context("create Stellio worker")?;
             io.block_on(worker::run(
                 id,
                 config,
@@ -245,7 +238,7 @@ pub async fn run(
                 listeners,
                 worker_metrics,
                 stop,
-            ))
+            ))?
         });
         if started.is_err() {
             return threads.join(started).await;
