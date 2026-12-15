@@ -14,7 +14,7 @@ Each proxy has one replica limited to two CPUs and 1 GiB of memory.
 The job builds Weiche with the GitHub revision of Stellio pinned in
 Cargo.lock. Both the controller and proxy use that image, tagged with
 the full Weiche commit and loaded directly into kind. Before sending
-requests, the client checks the image identities and reads both worker
+requests, the runner checks the image identities and reads both worker
 startup events from the live proxy. After the run it checks the Pod UIDs,
 container IDs, image IDs, restart counts and effective configuration.
 This keeps the startup evidence usable after container logs rotate.
@@ -28,143 +28,116 @@ The worker events also record the resident TCP relay driver and whether
 setup fell back to Rust splice. Transparent TCP forwarding is outside
 the scope of this HTTPRoute comparison.
 
-The install uses the standard Gateway API bundle in this repository,
-plus the product-specific CRDs. A run requires every parent controller
-to accept the current HTTPRoute generation and resolve its references.
-Each proxy pod must be ready and each Gateway programmed. Configuration,
-image identities and restart counts are checked again after the run.
+## Workloads
 
-Download and unpack the artifact, then open `index.html`. Rebuild the
-report from the same checkout with Python 3.11+ and the `zstd` CLI.
+[h2load](https://nghttp2.org/documentation/h2load.1.html) generates all
+measured traffic. Each trial starts one process with one client thread
+and a fixed request count. This is a closed-loop load. As responses slow
+down the client issues fewer requests per second. No fixed arrival rate,
+missed arrival count, recovery time or sustainable capacity is inferred.
 
-```sh
-python3 -B bench/report.py /path/to/unpacked-artifact
-```
+| Profile | Protocol | Clients (-c) | Max streams per client (-m) | Requests (-n) |
+| --- | --- | ---: | ---: | ---: |
+| smoke | HTTP/1.1 keep-alive | 8 | 1 | 1,024 |
+| smoke | HTTP/2 | 8 | 1 | 1,024 |
+| smoke | HTTP/2 | 8 | 16 | 1,024 |
+| smoke | HTTP/1.1 fresh connections | 64 | 1 | 64 |
+| sweep | HTTP/2 | 32 | 1, 4, 16, 64 | 16,384 per setting |
 
-The report command exits unsuccessfully for incomplete runs, invalid
-trials, wrong responses and smoke request failures. Slow responses remain
-visible. CI uploads the available evidence even on failure. A hosted run
-checks deployment and measurement correctness. It cannot establish
-capacity, a speedup or a product ranking.
+Each workload runs in four balanced orders. The Williams design gives
+each gateway every position once and every directed pair of distinct
+gateways one turn as adjacent neighbors. The offline audit checks order,
+pairing, command arguments and workload identity. A trial includes
+connection setup, a finite batch and shutdown. There is no steady-state
+warmup. Trials share a kind node, client host, origin and network.
+Connection churn and resource pressure can carry over between trials.
+An overloaded client, origin or host can limit all four products.
 
-## Request contract
+## What is verified
 
-All gateways terminate TLS 1.3 with the same certificate for
-`bench.example.test` and forward to the same HTTP/1.1 service. A one-byte
-POST has a unique path, no replayable body and no configured retry policy.
-Each request must return HTTP 200, negotiated ALPN, a route header, the
-origin and upstream protocol markers and all 1,024 bytes derived from
-its request ID. Reading stops at the first excess byte. A direct origin
-counter brackets each measured window, independent of the client write
-count. Its aggregate delta can detect excess attempts but cannot identify
-every upstream replay in the presence of concurrent failures.
+Before each process, the runner sends a separate one-byte POST. It checks
+certificate trust, TLS 1.3, ALPN, response status, route and origin headers,
+the upstream HTTP/1.1 marker and the entire 1 KiB trial-specific body.
+Preflight connections are closed before the measured process starts.
 
-| Scenario | Client limits | Timely response |
-| --- | --- | --- |
-| Persistent H1 | 128 lanes × one request | ≤ 20 ms |
-| Persistent H2 | 8 lanes × 16 concurrent requests | ≤ 20 ms |
-| Fresh TLS H1 | 128 independent lanes, no reuse or resumption | ≤ 100 ms |
-| H2 burst | Same H2 limits, two seconds at 4× rate | ≤ 20 ms |
+Under load every request in a trial uses that same path and body. The
+report checks h2load's reported TLS and application protocol, per-request
+status, summary counts, and total data bytes for all-200 batches. A direct
+origin counter brackets the batch. It must see between the number of
+HTTP 200 responses and the number of started requests. These checks
+cannot verify individual response contents, identify every retry, or
+establish the protocol negotiated on every single socket.
 
-Each lane has a separate transport and at most one connection at a time.
-Every lane receives a real preflight request. The burst shares its
-connection pool across all phases. The smoke schedule uses four balanced
-rounds, one second of warmup and three measured
-seconds at 128 requests/s. Burst trials instead run for 2 + 2 + 6 seconds.
-The warmup drains separately. All phase boundaries use the client's
-monotonic clock.
+A valid trial has complete, consistent evidence. A passing trial also
+returns HTTP 200 for every planned request. A stream failure is logged
+as -1. A request left unstarted by h2load has no log row. The report
+compares logged rows with completed streams and tracks unstarted
+requests separately. The runner stops an individual process after 30 s.
 
-The four rounds form a Williams design. For each rate and scenario, each
-product appears once in each position. Each of the twelve possible
-ordered pairs of distinct gateways appears once as immediate neighbors.
-The initial row rotates between workloads. An incomplete or unbalanced
-schedule fails the offline audit.
+The report withholds a workload's four ranges if any round failed or
+the final deployment check is missing. Trial details remain visible.
+Missing evidence, inconsistent counters, a failed preflight or a failed
+smoke request cause the job to fail. A fully documented overload in
+sweep remains a diagnostic result. CI retains available files on failure.
 
-Choose **sweep** for a short persistent HTTP/2 diagnostic at 512, 2,048
-and 8,192 requests/s. Each rate runs in all four orders, using the same
-short warmup and measurement as smoke. These absolute loads are probes.
-A missed slot or failed warmup can indicate a client bottleneck.
-Report the problem and keep the full trial. Avoid inferring a gateway
-capacity bound from a point that the client could not deliver.
+## Reading the measurements
 
-For a concurrency sensitivity check, repeat the same rate with
-`-profile sweep -rates 32768 -streams 16` and then `-streams 64`, using
-distinct output directories. Eight TCP lanes give 128 or 512 total
-outstanding request slots. This is a client admission limit, not the
-peer's negotiated stream setting. Differences between these diagnostic
-runs can also include order and host noise. Do not combine their data.
+- Requests/s is the rate printed by h2load. A failed trial can include
+  unsuccessful requests in that rate. See the HTTP 200 column.
+- p50, p95 and p99 use nearest ranks of the logged HTTP 200 request
+  durations in microseconds. These durations exclude TLS setup, including
+  in the fresh-connection case. The process wall time includes it.
+- Mean in flight divides the sum of logged durations by the interval
+  from the earliest start to the latest end. This is an estimate of
+  aggregate client concurrency. Wall-clock steps can distort it.
+  h2load's TSV omits connection and stream IDs.
+- CPU s/M divides proxy container CPU seconds during the h2load process
+  by millions of HTTP 200 responses. The observer samples at process
+  boundaries and once per second. CPU includes setup, failures and drain.
+  Host CPU includes the client, origin, kernel and unrelated tasks.
+  Never add it to container costs. Client CPU comes from the child process.
+- Ranges show the smallest and largest trial values. No confidence
+  interval, product ranking or isolated Stellio speedup is claimed.
 
-The schedule follows the [open workload model](https://www.usenix.org/legacy/events/nsdi06/tech/full_papers/schroeder/schroeder.pdf).
-Slots are evenly spaced at absolute offsets. Every slot more than 5 ms
-late at admission is recorded as missed. A full pool produces a separate
-miss. There is no backlog of unsent jobs. A started request has four
-seconds from its intended arrival to finish. The client stops generating
-new work at the end of the schedule, then drains. Time to validation
-includes scheduler delay, waiting for a connection and reading the body.
+## Reproduction
 
-Timely throughput divides the number of correct responses within budget
-by scheduled seconds. A qualifying point needs at least 99% timely among
-scheduled requests, no wrong responses, at most 0.1% failures among
-started requests and valid measurement. Misses, stalled recording and
-inconsistent accounting invalidate a trial. Each second of recovery is
-judged separately. Recovery starts at the first of five consecutive
-qualifying seconds after the burst. A null recovery value means no
-confirmed recovery within the observation period.
+Unpack the artifact and open index.html. manifest.json includes the
+h2load version and argument vector for every trial. Each trial-NNNN.txt
+contains the original output and trial-NNNN.tsv contains the client
+start timestamp, status and elapsed microseconds. config.json records
+the deployment. observations.jsonl and resources.jsonl record origin
+counts, process costs and raw resource counters. The complete marker
+binds the final configuration check to the run ID.
 
-## Evidence
-
-- `manifest.json` freezes the ordered plan, both Git revisions, run ID, timing
-  limits and client environment. `config.json` records the running images,
-  chart versions, Gateway API release, resources, Gateway and Route
-  configuration and worker observations. The client writes the `complete`
-  marker only after a successful second check of the configuration.
-- `requests.jsonl.zst` contains a terminal row per slot in completion
-  order. Group by `Trial` and `Seq`. Negative sequences identify
-  preflight probes. `Lane` identifies the logical transport. Timestamp
-  fields are nanosecond offsets from the epoch in `boundaries.jsonl`.
-  Zero means a stage was not reached. The logical sequence is independent
-  of HTTP/2 wire stream numbering. Records classify transport
-  failures such as HTTP/2 GOAWAY without storing arbitrary error strings.
-  No replay follows a written POST.
-- `resources.jsonl` records cumulative CPU, throttling, memory, network
-  and TCP counters at trial boundaries and once a second. CPU s/M uses
-  proxy CPU seconds through drain per million timely responses, including
-  CPU spent on errors. Host ticks include unrelated activity, kernel work
-  and the client. Do not add them to process or cgroup costs.
-- `trials.jsonl` and `windows.jsonl` include the count breakdown and
-  nearest-rank latency quantiles. `histograms.jsonl.zst` has exact,
-  sparse microsecond buckets rounded up by outcome and stage. Merge
-  bucket counts before computing a percentile. Burst windows are 100 ms,
-  all others one second. `summary.json` carries per-trial results and ranges
-  across rounds at each rate. Incomplete or incorrect points have no
-  range. The range of p99 values is the spread between trials. It carries
-  no confidence claim. Never average individual percentiles.
-
-## Longer diagnostic runs
-
-To extend the measurement on the same isolated cluster, run this from
-the checkout used to build and install the gateway. The client requires
-the `kind-weiche-bench` context, the configured NodePorts and the observer
-installed in the kind node. Choose `-kind podman` for a Podman cluster.
+Use Python 3.11+ to regenerate summary.json, summary.md and the HTML.
+The offline report does not need a cluster or h2load. To index several
+runs, unpack each under SITE/runs/RUN_ID/ and build the catalog.
 
 ```sh
-target/client -kind docker -profile pilot -blocks 4 -rates 250,500,1000 \
-  -ca "$CERT" -out /tmp/gateway-pilot
-python3 -B bench/report.py /tmp/gateway-pilot
+python3 -B bench/report.py SITE/runs/RUN_ID
+python3 -B bench/catalog.py SITE
 ```
 
-Pilots warm up for 30 seconds and measure at least 60 seconds and 10,000
-scheduled requests per steady trial. The burst schedule is 30 + 2 + 60
-seconds. Before publishing a comparison, calibrate the client and
-origin independently, isolate the machines, collect all node costs,
-freeze a common rate grid and run independent paired repetitions.
-The current preview deliberately makes no capacity inference.
+To repeat a command, use the same live cluster and a new working
+directory. h2load appends to existing log files. The first smoke trial
+against Weiche can be reproduced with these arguments.
 
-## Local archive
+```sh
+printf '!' > post.txt
+h2load -t 1 -c 8 -m 1 -n 1024 --h1 --connect-to=127.0.0.1:30081 \
+  -d post.txt --log-file=trial-0001.tsv https://bench.example.test/echo/trial-0001
+```
 
-Unpack each artifact under `SITE/runs/RUN_ID/`. Keep each run in its
-own directory. Generate the static landing page with
-`python3 -B bench/catalog.py SITE`. This reads the per-run manifests and
-summaries and leaves individual reports unchanged. Only v2 runs with
-verified Stellio workers appear in the index.
-The index includes failed measurements with their diagnostic flags.
+For the entire experiment, the bench workflow installs nghttp2-client
+on Ubuntu 24.04, builds the runner and origin, and deploys the gateways.
+On an identically prepared kind-weiche-bench cluster, with the runner
+also copied into the node as /bench, run from the checkout root.
+
+```sh
+target/runner -kind docker -ca "$CERT" -profile sweep -out target/my-sweep
+python3 -B bench/report.py target/my-sweep
+```
+
+Use -kind podman for a Podman cluster. Each run requires a new output
+directory. The h2load schema supersedes the former Go request records.
+Older HTML reports can still be opened directly.

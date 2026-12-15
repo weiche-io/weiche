@@ -1,13 +1,13 @@
 * { box-sizing: border-box }
 :root { color-scheme: light; --ink: #162b36; --muted: #506674; --line: #d6e1e2 }
 body { margin: auto; padding: 0 4% 5em; max-width: 1320px; background: #f7f9f8; color: var(--ink); font: 16px/1.5 system-ui, sans-serif }
-header, nav, figcaption { display: flex; align-items: center; justify-content: space-between; gap: 1.25rem; flex-wrap: wrap }
+header, nav { display: flex; align-items: center; justify-content: space-between; gap: 1.25rem; flex-wrap: wrap }
 header { padding: 1.4rem 0; border-bottom: 1px solid var(--line) }
 strong { font-size: 1.4em; letter-spacing: -.045em }
 strong span, .tag, h2 small { color: #00786a }
 a { color: #285972; text-underline-offset: .25em; text-decoration-color: #8bafbc }
 a:hover, a:focus { color: #132534; text-decoration-thickness: 2px }
-.tag, .config, #files nav, h2 small, td, th a, dd, figcaption small { font: 14px/1.5 ui-monospace, monospace }
+.tag, .config, #files nav, h2 small, td, dd { font: 14px/1.5 ui-monospace, monospace }
 .tag { margin-top: 3.2em; font-weight: bold; text-transform: uppercase; letter-spacing: .08em }
 h1, h2 { letter-spacing: -.04em; line-height: 1.15; margin: .35em 0 }
 h1 { font-size: clamp(2.1rem, 5vw, 3.8rem) }
@@ -26,7 +26,7 @@ table { border-collapse: collapse; text-align: right; white-space: nowrap; width
 th, td { padding: .8em .68em }
 thead { font-size: .89em; color: var(--muted); background: #eaf0f0 }
 tbody tr { border-top: 1px solid #e6ebeb }
-tbody tr:hover, tr:target { background: #eff8f7 }
+tbody tr:hover { background: #eff8f7 }
 th:first-child { text-align: left }
 i { display: inline-block; height: .72em; width: .72em; background: var(--accent); border-radius: 50%; margin-right: .5em }
 .weiche { --accent: #00786a }
@@ -34,26 +34,16 @@ i { display: inline-block; height: .72em; width: .72em; background: var(--accent
 i.traefik { border-radius: 1px }
 .ok { color: #006459 }
 .warn, li { color: #9b331b }
-aside { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 425px), 1fr)); gap: 1.3em }
-figure { margin: 0; padding: 1.25em; background: white; border: 1px solid var(--line); border-radius: 6px }
-figcaption { font-weight: bold; gap: 0 }
-figcaption small { color: var(--muted); margin-left: auto }
-svg { display: block; margin-top: 1em; width: 100% }
-polyline { stroke: var(--accent); stroke-width: 2; fill: none }
-rect { fill: #f1f2f6 }
-.target { stroke: #364756; stroke-dasharray: 4 3; fill: none; stroke-width: 1.5 }
 .axis { stroke: var(--line) }
-text { font: 12px ui-monospace, monospace; fill: var(--muted) }
 #files nav { justify-content: start; gap: 1em 2em }
 @media(max-width: 620px) {
   body { font-size: 14px }
   header, header nav { gap: .65em }
   .tag { margin-top: 2em }
   dt { font-size: .74rem }
-  figcaption small { font-size: .77rem }
   th:first-child { position: sticky; left: 0; background: #edf3f3 }
 }
-details { margin-top: 1.25em; color: var(--muted) }
+details { margin: .6em 0; color: var(--muted) }
 summary { cursor: pointer; color: #285972; font-weight: 600; font-size: .92rem }
 details table, details td { font-size: 13px }
 .config { display: flex; gap: .6em 1.65em; flex-wrap: wrap; margin: 1.5em 0 .7em }
@@ -62,21 +52,18 @@ details table, details td { font-size: 13px }
 .nginx { --accent: #996207 }
 i.envoy { border-radius: 1px; transform: rotate(45deg) scale(.85) }
 i.nginx { border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%) }
-caption { padding: .65em .8em; text-align: left; font-weight: 650 }
 .range svg { display: block; width: 108px; margin: .2em 0 0 auto }
 .range circle { fill: var(--accent) }
 .spread { stroke-width: 2px; stroke: var(--accent) }
-details { margin: .6em 0 }
 details[open] summary { margin-bottom: .85em }
 @media(max-width:620px) {
   .config { font-size: .84rem; display: grid }
   th:first-child { max-width: 125px; white-space: normal }
-  caption { position: sticky; left: 0; width: 245px }
 }
 .stamp { font: 13px/1.5 ui-monospace, monospace }
 .stamp + h2 a { color: var(--ink); text-decoration: none }
 .stamp + h2 a:hover { text-decoration: underline }
-section:has(.stamp) nav { justify-content: start; font-size: .9rem; margin-bottom: 2.6rem }
+pre { overflow-x: auto; background: white; border: 1px solid var(--line); padding: 1rem }
 /* Keep seven-digit request counts aligned with their own labels. */
 @media(max-width:760px) {
   dl { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: .2em }

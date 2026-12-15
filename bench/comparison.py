@@ -1,90 +1,80 @@
-"""Audit paired workloads and describe each rate without pooling percentiles."""
+"""Audit workload pairing and control which results may appear side by side."""
 
 from collections import Counter, defaultdict
 from itertools import permutations
 
 from cluster import check_workers
 
-GATEWAYS = ["Weiche", "Traefik", "Envoy", "NGINX"]
-PROFILES = {"persistent-h1", "persistent-h2", "full-handshake-h1", "step-recovery-h2"}
+PORTS = {"Weiche": 30081, "Traefik": 30082, "Envoy": 30084, "NGINX": 30085}
+GATEWAYS = list(PORTS)
+SCHEMA = "weiche.bench.h2load.v1"
 
 
 def audit(plan, config):
-    """A complete looking archive may still omit a gateway or change the workload."""
     runtime = config["runtime"]
+    if plan["Schema"] != SCHEMA or not plan["H2load"].startswith("h2load nghttp2/"):
+        raise ValueError("expected an h2load artifact")
     if not runtime["stellio"] or (runtime["weiche"], runtime["stellio"]) != (
         plan["Revision"], plan["StellioRevision"]
     ):
         raise ValueError("manifest and deployment revisions differ")
     check_workers(config["pods"], plan["Revision"], runtime["workers"])
-    candidates = plan["Candidates"]
-    if candidates != GATEWAYS:
-        raise ValueError("unknown candidate set")
-    count = len(candidates)
+    if plan["Candidates"] != GATEWAYS or any(g.lower() not in config["pods"] for g in GATEWAYS):
+        raise ValueError("incomplete gateway set")
+    count = len(GATEWAYS)
     blocks = plan["Blocks"]
-    if not blocks or blocks % count:
+    if blocks < count or blocks % count:
         raise ValueError("incomplete order cycle")
-    rates = plan["Rates"]
-    required = {"persistent-h2"} if plan["Profile"] == "sweep" else PROFILES
+    required = {
+        "smoke": {"persistent-h1", "persistent-h2", "parallel-h2", "fresh-h1"},
+        "sweep": {"h2-m1", "h2-m4", "h2-m16", "h2-m64"},
+    }[plan["Profile"]]
     cells = defaultdict(lambda: defaultdict(list))
     shapes = {}
-    for t in plan["Trials"]:
-        point = t["Scenario"]["Name"], t["Phases"][0]["Rate"]
-        shape = t["Scenario"], t["Phases"]
-        if shapes.setdefault(point, shape) != shape:
-            raise ValueError(f"unmatched workloads at {point}")
-        cells[point][t["Block"]].append(t["Gateway"])
-    if set(cells) != {(case, rate) for case in required for rate in rates}:
-        raise ValueError("incomplete rate grid")
+    for i, t in enumerate(plan["Trials"], 1):
+        s = t["Scenario"]
+        name = s["Name"]
+        if shapes.setdefault(name, s) != s:
+            raise ValueError(f"unmatched workloads at {name}")
+        cells[name][t["Block"]].append(t["Gateway"])
+        # Bind each log to the advertised parameters, endpoint and POST.
+        stem = f"trial-{i:04d}"
+        protocol = {"http/1.1": "--h1", "h2": "--alpn-list=h2"}[s["ALPN"]]
+        if t["ID"] != i or t["Command"] != [
+            "h2load", "-t", "1", "-c", str(s["Clients"]), "-m", str(s["Streams"]),
+            "-n", str(s["Requests"]), protocol, f'--connect-to=127.0.0.1:{PORTS[t["Gateway"]]}',
+            "-d", "post.txt", f"--log-file={stem}.tsv", f"https://bench.example.test/echo/{stem}",
+        ]:
+            raise ValueError(f"command and workload differ for {stem}")
+    if set(cells) != required:
+        raise ValueError("incomplete scenario grid")
     repeats = blocks // count
     for point, rows in cells.items():
         if set(rows) != set(range(1, blocks + 1)) or any(
-                sorted(row) != sorted(candidates) for row in rows.values()):
+                sorted(row) != sorted(GATEWAYS) for row in rows.values()):
             raise ValueError(f"unpaired trials at {point}")
         predecessors = Counter(pair for row in rows.values() for pair in zip(row, row[1:]))
-        if predecessors != Counter({pair: repeats for pair in permutations(candidates, 2)}):
+        if predecessors != Counter({pair: repeats for pair in permutations(GATEWAYS, 2)}):
             raise ValueError(f"unbalanced predecessor order at {point}")
         for column in zip(*rows.values()):
-            if Counter(column) != Counter(dict.fromkeys(candidates, repeats)):
+            if Counter(column) != Counter(dict.fromkeys(GATEWAYS, repeats)):
                 raise ValueError(f"unbalanced position at {point}")
-    if not all(name.lower() in config["pods"] for name in candidates):
-        raise ValueError("missing candidate deployment")
 
 
-def span(values):
-    if not values or None in values:
-        return None
-    return [min(values), max(values)]
-
-
-def compare(plan, trials):
-    """Only show ranges over complete matched blocks, retaining every raw trial."""
+def compare(trials, verified):
+    """A missing final deployment check or one broken pair withholds all four ranges."""
     groups = defaultdict(list)
-    for t in trials:
-        groups[t["scenario"], t["rate"], t["gateway"]].append(t)
-    points = []
-    for (case, rate, name), rows in groups.items():
-        n = len(rows)
-        valid = sum(t["valid"] for t in rows)
-        complete = valid == n == plan["Blocks"] and not any(t["wrong"] for t in rows)
-        costs = [t["resources"].get(name.lower(), {}) for t in rows]
-        recovery = [t["recovery_seconds"] for t in rows if "recovery_seconds" in t]
-        reasons = Counter()
-        for t in rows:
-            reasons.update(t["outcomes"])
-        point = dict(scenario=case, rate=rate, gateway=name, rounds=n,
-                     valid=valid, met=sum(t["qualified"] for t in rows),
-                     trials=[t["trial"] for t in rows], outcomes=dict(reasons),
-                     missed=sum(t["missed"] for t in rows), errors=sum(t["errors"] for t in rows),
-                     late=sum(t["late"] for t in rows), complete=complete)
-        if complete:
-            point.update(
-                goodput=span([t["goodput"] for t in rows]),
-                p99_ms=span([v / 1000 if v is not None else None for v in
-                             (t["correct_us"].get("total", {}).get("p99") for t in rows)]),
-                cpu_per_million=span([c.get("cpu_per_million") for c in costs]),
-                recovery_seconds=span(recovery),
-                unconfirmed=recovery.count(None),
-            )
-        points.append(point)
-    return points
+    for trial in trials:
+        groups[trial["scenario"]].append(trial)
+    for name, rows in groups.items():
+        paired = verified and all(t["passed"] for t in rows)
+        points = []
+        for gateway in GATEWAYS:
+            group = [t for t in rows if t["gateway"] == gateway]
+            p = dict(gateway=gateway, rounds=len(group), passed=sum(t["passed"] for t in group))
+            if paired:
+                for key in ("rps", "p99_ms", "cpu_per_million", "mean_overlap"):
+                    values = [t[key] for t in group]
+                    p[key] = [min(values), max(values)]
+            points.append(p)
+        yield dict(name=name, paired=paired, points=points)

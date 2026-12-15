@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -72,12 +71,6 @@ func (m *monitor) roles() map[string]counters {
 	check(err)
 	check(m.samples.Decode(&roles))
 	roles["client_host"] = host()
-	var usage syscall.Rusage
-	check(syscall.Getrusage(syscall.RUSAGE_SELF, &usage))
-	roles["client"] = counters{
-		"usage_usec":   uint64((usage.Utime.Nano() + usage.Stime.Nano()) / 1000),
-		"peak_rss_kib": uint64(usage.Maxrss),
-	}
 	return roles
 }
 
@@ -100,8 +93,7 @@ func (m *monitor) attempts() int64 {
 	return n
 }
 
-// Keep resource samples off the arrival loop. Save the observation interval
-// itself so that collection skew and the cost of draining remain visible.
+// Bracket the h2load process, including its connection setup and exit.
 func (m *monitor) begin(id int, epoch time.Time) func() {
 	sample := func(event string) {
 		t := time.Since(epoch)
@@ -122,5 +114,5 @@ func (m *monitor) begin(id int, epoch time.Time) func() {
 			}
 		}
 	}()
-	return func() { ticker.Stop(); close(end); <-done; sample("drained") }
+	return func() { ticker.Stop(); close(end); <-done; sample("exit") }
 }

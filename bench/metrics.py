@@ -1,151 +1,95 @@
-"""Reduce terminal records without averaging per-window quantiles."""
+"""Reduce h2load's per-request log and the independent resource snapshots."""
 
-from collections import Counter, defaultdict
-from math import ceil
-
-SECOND = 1_000_000_000
-MISS = {"missed_lag", "missed_full"}
-WRONG = {"wrong_body", "wrong_route", "wrong_origin", "protocol",
-         "upstream_protocol", "transport_contract"}
-OUTCOMES = WRONG | MISS | {"correct", "timeout", "rejected", "http_error",
-                           "connect_error", "io_error", "tls_error", "refused"}
+from collections import Counter
+import re
 
 
-def quantiles(hist):
-    """Nearest rank, in integer microseconds rounded up."""
-    count = sum(hist.values())
-    pending = [("p50", .50), ("p95", .95), ("p99", .99), ("p999", .999)]
-    result = {}
-    seen = 0
-    for bound, n in sorted(hist.items()):
-        seen += n
-        while pending and seen >= ceil(pending[0][1] * count):
-            result[pending.pop(0)[0]] = bound
+def requests(path, issues):
+    """Use the documented first three TSV fields. Later releases can add columns."""
+    rows = []
+    if not path.exists():
+        issues.add("request log missing")
+    else:
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    start, status, elapsed = map(int, line.split(b"\t")[:3])
+                    if (start <= 0 or elapsed < 0 or not line.endswith(b"\n")
+                            or (status != -1 and not 100 <= status <= 599)):
+                        raise ValueError
+                except ValueError:
+                    issues.add("invalid request log row")
+                    continue
+                rows.append((start, status, elapsed))
+
+    # These intervals use client wall-clock starts and elapsed microseconds.
+    # The TSV has no connection or stream IDs. Only estimate aggregate overlap.
+    span = max((start + duration for start, _, duration in rows), default=0) - min(
+        (start for start, _, _ in rows), default=0)
+    overlap = sum(us for _, _, us in rows) / span if span else None
+    if overlap is None:
+        issues.add("no measurable request interval")
+    status = Counter(code for _, code, _ in rows)
+    times = sorted(us for _, code, us in rows if code == 200)
+    result = dict(recorded=len(rows), status=dict(status), http200=len(times), mean_overlap=overlap)
+    for q in (50, 95, 99):
+        result[f"p{q}_ms"] = times[(len(times) * q - 1) // 100] / 1000 if times else None
     return result
 
 
-class Stats:
-    def __init__(self):
-        self.counts = Counter()
-        self.status = Counter()
-        self.transport_errors = Counter()
-        self.times = defaultdict(Counter)
-        self.timely = self.peak = self.writes = self.handshakes = 0
-        self.reused = self.resumed = self.good_bytes = self.retry_writes = 0
-
-    def add(self, r, deadline):
-        outcome = r["Outcome"]
-        self.counts[outcome] += 1
-        self.peak = max(self.peak, r["Inflight"])
-        if outcome in MISS:
-            if r.get("Decision"):
-                self.times[outcome, "lag"][(r["Decision"] - r["Due"] + 999) // 1000] += 1
-            return
-        if outcome == "io_error":
-            self.transport_errors[r.get("TransportError", "unspecified")] += 1
-        if r["Status"]:
-            self.status[r["Status"]] += 1
-        self.writes += r["Writes"]
-        self.retry_writes += max(0, r["Writes"] - 1)
-        self.handshakes += r["Handshakes"]
-        self.reused += r["Reused"]
-        self.resumed += r["Resumed"]
-        if outcome == "correct":
-            self.good_bytes += r["Bytes"]
-            self.timely += r["End"] - r["Due"] <= deadline * 1_000_000
-        for metric, a, b in (("lag", "Start", "Due"), ("connect", "Connected", "Connect"),
-                             ("tls", "Handshake", "TLS"), ("acquire", "Acquired", "Start"),
-                             ("first_byte", "First", "Due"), ("service", "End", "Start"),
-                             ("total", "End", "Due")):
-            if r[a] and (r[b] or b == "Due") and r[a] >= r[b]:
-                self.times[outcome, metric][(r[a] - r[b] + 999) // 1000] += 1
-
-    @classmethod
-    def merge(cls, buckets):
-        """Pool disjoint windows using counts, never per-window percentiles."""
-        total = cls()
-        for b in buckets:
-            total.counts.update(b.counts)
-            total.status.update(b.status)
-            total.transport_errors.update(b.transport_errors)
-            for k, histogram in b.times.items():
-                total.times[k].update(histogram)
-            total.peak = max(total.peak, b.peak)
-            total.timely += b.timely
-            total.writes += b.writes
-            total.handshakes += b.handshakes
-            total.reused += b.reused
-            total.resumed += b.resumed
-            total.good_bytes += b.good_bytes
-            total.retry_writes += b.retry_writes
-        return total
-
-    def summary(self, seconds, plan):
-        n = sum(self.counts.values())
-        missed = sum(self.counts[x] for x in MISS)
-        started = n - missed
-        errors = started - self.counts["correct"]
-        wrong = sum(self.counts[x] for x in WRONG)
-        timely = self.timely / n if n else None
-        error_rate = errors / started if started else None
-        meets = bool(started and not missed and not wrong and
-                     timely >= plan["MinTimely"] and error_rate <= plan["MaxError"])
-        return dict(seconds=seconds, recorded=n, started=started, missed=missed,
-                    outcomes=dict(self.counts), status=dict(self.status), timely=self.timely,
-                    transport_errors=dict(self.transport_errors),
-                    timely_fraction=timely, late=self.counts["correct"] - self.timely,
-                    errors=errors, error_fraction=error_rate, wrong=wrong,
-                    goodput=self.timely / seconds, meets=meets,
-                    peak_inflight=self.peak, writes=self.writes, handshakes=self.handshakes,
-                    reused=self.reused, resumed=self.resumed, correct_bytes=self.good_bytes,
-                    correct_us={metric: quantiles(hist) for (outcome, metric), hist
-                                in self.times.items() if outcome == "correct"})
-
-    def histograms(self, trial, offset, duration):
-        for (outcome, metric), hist in sorted(self.times.items()):
-            yield dict(trial=trial, offset_ms=offset, duration_ms=duration,
-                       outcome=outcome, metric=metric, unit="us", precision=1,
-                       overflow=0, buckets=sorted(hist.items()))
+def output(path, scenario, payload, result, issues):
+    """A successful h2load process can still report HTTP and transport failures."""
+    text = path.read_text(errors="replace") if path.exists() else ""
+    lines = text.splitlines()
+    if "TLS Protocol: TLSv1.3" not in lines or f'Application protocol: {scenario["ALPN"]}' not in lines:
+        issues.add("unexpected or missing TLS / ALPN")
+    stats = re.search(r"^requests: (\d+) total, (\d+) started, (\d+) done, (\d+) succeeded, "
+                      r"(\d+) failed, (\d+) errored, (\d+) timeout", text, re.M)
+    speed = re.search(r"^finished in [^,]+, (\d+(?:\.\d+)?) req/s,", text, re.M)
+    data = re.search(r"^traffic: .*\((\d+)\) data", text, re.M)
+    if not (stats and speed and data):
+        issues.add("h2load summary missing")
+        return
+    total, started, done, succeeded, failed, errored, timeout = map(int, stats.groups())
+    result.update(rps=float(speed[1]), body_bytes=int(data[1]), started=started, done=done,
+                  succeeded=succeeded, failed=failed, errored=errored, timeout=timeout)
+    # A closed connection may leave planned work unstarted. h2load includes
+    # that work in its failed count, but only finished streams produce TSV rows.
+    result["unstarted"] = total - started
+    # h2load counts redirects as successful. The gateway contract requires 200.
+    logged_success = sum(n for code, n in result["status"].items() if 200 <= code < 400)
+    if not (scenario["Requests"] == total >= started == done == result["recorded"]
+            and succeeded + failed == total and succeeded == logged_success
+            and failed >= errored >= timeout):
+        issues.add("h2load request count mismatch")
+    if result["http200"] == total:
+        if result["body_bytes"] != total * payload:
+            issues.add("response byte count mismatch")
+        if failed or errored or timeout:
+            issues.add("h2load errors despite HTTP 200 log")
 
 
-def recovery(windows, count):
-    """The first qualifying second is the start, not the confirmation time."""
-    streak = 0
-    for i, w in enumerate(windows):
-        streak = streak + 1 if w["meets"] else 0
-        if streak == count:
-            return i + 1 - count
-    return None
-
-
-def resources(samples, plan, timely, reasons):
-    if not samples or samples[0]["Event"] != "start" or samples[-1]["Event"] != "drained":
-        reasons.add("resource boundaries missing")
+def resources(samples, roles, ticks, issues):
+    if len(samples) < 2 or [s["Event"] for s in samples] != (
+            ["start"] + ["tick"] * (len(samples) - 2) + ["exit"]):
+        issues.add("resource boundaries missing")
         return {}
     result = {}
-    # Use elapsed time between snapshot midpoints, including the drain.
-    # A throttled second is accumulated across tasks and is not wall time.
-    duration = sum(samples[-1][k] - samples[0][k] for k in ("From", "To")) / (2 * SECOND)
-    if duration <= 0:
-        reasons.add("nonpositive resource interval")
+    elapsed = sum(samples[-1][k] - samples[0][k] for k in ("From", "To")) / 2e9
+    if elapsed <= 0:
+        issues.add("nonpositive resource interval")
         return {}
-    expected = {"client_host", "client", "controller", "origin", "weiche", "traefik",
-                "envoy", "envoy-shutdown", "envoy-controller", "nginx", "nginx-controller"}
-    for role in sorted(expected):
-        if not all(role in s["Roles"] for s in samples):
-            reasons.add(f"missing {role} telemetry")
+    for role in sorted({"client_host", *roles}):
+        if any(role not in s["Roles"] for s in samples):
+            issues.add(f"missing {role} telemetry")
             continue
         values = [s["Roles"][role] for s in samples]
-        key, scale = ("busy_ticks", plan["TicksPerSecond"]) if role == "client_host" else ("usage_usec", 1e6)
-        delta = {k: v - values[0][k] for k, v in values[-1].items()
-                 if k in values[0] and k not in ("memory_bytes", "peak_rss_kib", "CurrEstab",
-                                                 "MemAvailable_kib", "MemTotal_kib")}
-        if any(change < 0 for change in delta.values()):
-            reasons.add(f"{role} counter reset")
+        key, scale = ("busy_ticks", ticks) if role == "client_host" else ("usage_usec", 1e6)
+        if any(key not in v for v in values) or any(a[key] > b[key] for a, b in zip(values, values[1:])):
+            issues.add(f"{role} CPU counter missing or reset")
             continue
-        cpu = delta[key] / scale
-        result[role] = dict(cpu_seconds=cpu, elapsed_seconds=duration, mean_cores=cpu / duration,
-                            cpu_per_million=cpu * 1e6 / timely if timely else None,
-                            peak_sampled_bytes=max((v.get("memory_bytes") for v in values), default=None)
-                            if "memory_bytes" in values[0] else None, delta=delta)
+        cpu = (values[-1][key] - values[0][key]) / scale
+        result[role] = dict(cpu_seconds=cpu, elapsed_seconds=elapsed, mean_cores=cpu / elapsed,
+                            throttled_us=values[-1].get("throttled_usec", 0) - values[0].get("throttled_usec", 0),
+                            peak_sampled_bytes=max(v.get("memory_bytes", 0) for v in values))
     return result

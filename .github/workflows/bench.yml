@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Four-gateway diagnostic workload
+        description: h2load diagnostic (smoke or HTTP/2 concurrency sweep)
         type: choice
         options: [smoke, sweep]
         default: smoke
@@ -31,13 +31,18 @@ jobs:
           platforms: linux/amd64
           load: 'true'
           cache-to: type=gha,scope=buildkit,mode=max
-      - name: Build client and origin
+      - name: Install h2load
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nghttp2-client
+          h2load --version
+      - name: Build observer, runner and origin
         run: |
           make "$KIND"
           mkdir -p target/origin
           cd bench
           go vet ./...
-          CGO_ENABLED=0 go build -o ../target/client .
+          CGO_ENABLED=0 go build -o ../target/runner .
           CGO_ENABLED=0 go build -o ../target/origin/origin ./origin
           docker build -f origin/Dockerfile -t localhost/bench-origin:smoke ../target/origin
       - name: Prepare isolated kind node
@@ -46,7 +51,7 @@ jobs:
             --image docker.io/kindest/node:v1.35.0 --wait 2m --kubeconfig "$KUBECONFIG"
           test "$(kubectl config current-context)" = kind-weiche-bench
           "$KIND" load docker-image "localhost/weiche:$GITHUB_SHA" localhost/bench-origin:smoke --name weiche-bench
-          docker cp target/client weiche-bench-control-plane:/bench
+          docker cp target/runner weiche-bench-control-plane:/bench
           kubectl apply --server-side -f weiche-gtwapi/manifests/standard-install.yaml
           kubectl wait --for=condition=Established crd --all --timeout=2m
       - name: Install implementation CRDs alongside the shared Gateway API
@@ -76,18 +81,18 @@ jobs:
           kubectl apply -f bench/routes.yaml
           kubectl rollout status deployment/origin --timeout=2m
           kubectl wait --for=condition=Programmed gateway --all --timeout=3m
-      - name: Exercise four balanced orders on the shared host
+      - name: Run h2load in four balanced orders on the shared host
         env:
           PROFILE: ${{ inputs.profile }}
         run: |
-          target/client -kind docker -ca "$RUNNER_TEMP/cert.pem" -out target/bench -profile "$PROFILE"
+          target/runner -kind docker -ca "$RUNNER_TEMP/cert.pem" -out target/bench -profile "$PROFILE"
       - name: Save deployment diagnostics if setup failed
         if: ${{ failure() && hashFiles('target/bench.kubeconfig') != '' }}
         run: |
           test "$(kubectl config current-context)" = kind-weiche-bench
           mkdir -p target/bench
           kubectl get pods,services,gatewayclasses,gateways,httproutes -o wide > target/bench/status.txt
-      - name: Reconstruct the report and audit the schedule
+      - name: Audit the h2load logs and build the offline report
         if: ${{ always() && hashFiles('target/bench/manifest.json') != '' }}
         run: |
           mkdir -p target/bench

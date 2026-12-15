@@ -2,88 +2,72 @@ package main
 
 import (
 	"fmt"
-	"time"
+	"strconv"
+
+	"github.com/weiche-io/weiche/bench/payload"
 )
 
-// A fresh lane owns its own transport too. Sharing a single transport with
-// MaxConnsPerHost set to one would serialize the handshake workload.
 type scenario struct {
 	Name, ALPN                 string
-	Lanes, Streams, DeadlineMS int
-	Fresh                      bool
+	Clients, Streams, Requests int
 }
 
-var scenarios = []scenario{
-	{"persistent-h1", "http/1.1", 128, 1, 20, false},
-	{"persistent-h2", "h2", 8, 16, 20, false},
-	{"full-handshake-h1", "http/1.1", 128, 1, 100, true},
-	{"step-recovery-h2", "h2", 8, 16, 20, false},
-}
-
-type phase struct {
-	Name          string
-	Seconds, Rate int
+func scenarios(profile string) []scenario {
+	if profile == "sweep" {
+		var sweep []scenario
+		for _, streams := range []int{1, 4, 16, 64} {
+			sweep = append(sweep, scenario{fmt.Sprintf("h2-m%d", streams), "h2", 32, streams, 16384})
+		}
+		return sweep
+	}
+	return []scenario{
+		{"persistent-h1", "http/1.1", 8, 1, 1024},
+		{"persistent-h2", "h2", 8, 1, 1024},
+		{"parallel-h2", "h2", 8, 16, 1024},
+		{"fresh-h1", "http/1.1", 64, 1, 64},
+	}
 }
 
 type trial struct {
 	ID, Block int
 	Gateway   string
 	Scenario  scenario
-	Phases    []phase
+	Command   []string
 }
 
 var candidates = [...]string{"Weiche", "Traefik", "Envoy", "NGINX"}
-
-// A Williams design balances both order and immediate predecessor.
-// Rotate the starting row by scenario and rate, keeping each cell paired.
-func order(block, scenario, rate int) []string {
-	offset := block - 1 + scenario + rate
-	names := make([]string, 0, len(candidates))
-	for _, shift := range []int{0, 1, 3, 2} {
-		names = append(names, candidates[(offset+shift)%len(candidates)])
-	}
-	return names
+var targets = map[string]string{
+	"Weiche": "127.0.0.1:30081", "Traefik": "127.0.0.1:30082",
+	"Envoy": "127.0.0.1:30084", "NGINX": "127.0.0.1:30085",
 }
 
-// Freeze the entire schedule before starting the first probe.
-func plan(profile string, rates []int, blocks, streams int) []trial {
-	warm, base, recovery := 30, 30, 60
-	if profile != "pilot" {
-		warm, base, recovery = 1, 2, 6
+func (t trial) id() string { return fmt.Sprintf("trial-%04d", t.ID) }
+
+func (t trial) command() []string {
+	s := t.Scenario
+	protocol := "--alpn-list=h2"
+	if s.ALPN == "http/1.1" {
+		protocol = "--h1"
 	}
+	return []string{"h2load", "-t", "1", "-c", strconv.Itoa(s.Clients),
+		"-m", strconv.Itoa(s.Streams), "-n", strconv.Itoa(s.Requests),
+		protocol, "--connect-to=" + targets[t.Gateway], "-d", "post.txt",
+		"--log-file=" + t.id() + ".tsv", "https://" + payload.Host + "/echo/" + t.id()}
+}
+
+// Each product occupies each position once per four blocks. Rotate the
+// Williams design across workloads to balance immediate predecessors too.
+func plan(profile string, blocks int) []trial {
 	var trials []trial
 	for block := 1; block <= blocks; block++ {
-		for i, s := range scenarios {
-			if profile == "sweep" {
-				if s.Name != "persistent-h2" {
-					continue
-				}
-				// Hold the number of TCP connections fixed when isolating
-				// the client's maximum outstanding requests.
-				s.Streams = streams
-			}
-			for j, rate := range rates {
-				phases := []phase{{"warmup", warm, rate}}
-				if s.Name == "step-recovery-h2" {
-					phases = append(phases, phase{"baseline", base, rate}, phase{"burst", 2, rate * 4}, phase{"recovery", recovery, rate})
-				} else {
-					seconds := max(60, (10000+rate-1)/rate)
-					if profile != "pilot" {
-						seconds = 3
-					}
-					phases = append(phases, phase{"steady", seconds, rate})
-				}
-				for _, name := range order(block, i, j) {
-					trials = append(trials, trial{len(trials) + 1, block, name, s, phases})
-				}
+		for i, s := range scenarios(profile) {
+			for _, shift := range []int{0, 1, 3, 2} {
+				name := candidates[(block-1+i+shift)%len(candidates)]
+				t := trial{ID: len(trials) + 1, Block: block, Gateway: name, Scenario: s}
+				t.Command = t.command()
+				trials = append(trials, t)
 			}
 		}
 	}
 	return trials
-}
-
-const lagLimit = 5 * time.Millisecond
-
-func (t trial) String() string {
-	return fmt.Sprintf("%02d  %s  %s  %d req/s", t.ID, t.Gateway, t.Scenario.Name, t.Phases[0].Rate)
 }

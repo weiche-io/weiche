@@ -1,7 +1,6 @@
 """Small multiples of observed trial ranges for a single workload at a time."""
 
 from html import escape
-from itertools import groupby
 
 from comparison import GATEWAYS
 
@@ -44,30 +43,20 @@ def strip(point, metric, maximum, decimals=1):
     <circle cx="{low}" cy="4" r="2.5"/><circle cx="{high}" cy="4" r="2.5"/></svg></td>"""
 
 
-def overview(points, step):
-    tables = []
-    ordered = sorted(points, key=lambda p: (p["rate"], GATEWAYS.index(p["gateway"])))
-    for rate, group in groupby(ordered, key=lambda p: p["rate"]):
-        rows = list(group)
-        latency = max((p.get("p99_ms") or [0, 0])[1] for p in rows)
-        cpu = max((p.get("cpu_per_million") or [0, 0])[1] for p in rows)
-        body = ""
-        for p in rows:
-            name = p["gateway"]
-            status = "ok" if p["met"] == p["rounds"] else "warn"
-            recovery = ""
-            if step:
-                observed = interval(p.get("recovery_seconds"), 0)
-                if p.get("unconfirmed"):
-                    observed = f'{p["unconfirmed"]} censored'
-                recovery = f'<td>{observed}</td>'
-            body += f"""<tr><th scope="row"><i class="{name.lower()}"></i>{PRODUCT[name]}</th>
-            <td><b>{interval(p.get("goodput"))}</b></td>{strip(p, "p99_ms", latency, 2)}
-            {strip(p, "cpu_per_million", cpu)}<td>{p['late']:,}</td><td>{p['errors']:,}</td>
-            <td>{p['missed']:,}</td>{recovery}<td>{p['valid']}/{p['rounds']}</td>
-            <td class="{status}">{p['met']}/{p['rounds']}</td></tr>"""
-        tables.append(f"""<article><table><caption>{rate:,} requests/s{' baseline' if step else ''}</caption>
-        <thead><tr><th>Gateway</th><th>Timely/s</th><th>p99 ms</th><th>CPU s/M</th>
-        <th>Late</th><th>Errors</th><th>Missed</th>{'<th>Recovery s</th>' if step else ''}
-        <th>Valid</th><th>Met</th></tr></thead><tbody>{body}</tbody></table></article>""")
-    return "".join(tables)
+def overview(group):
+    if not group["paired"]:
+        return ('<p class="note">Comparison withheld. The run must pass its final check and '
+                'all four gateways must complete every round with HTTP 200. See the trial logs below.</p>')
+    rows = group["points"]
+    metrics = ("rps", "p99_ms", "cpu_per_million")
+    maxima = {m: max(p[m][1] for p in rows) for m in metrics}
+    body = ""
+    for p in rows:
+        name = p["gateway"]
+        body += f"""<tr><th scope="row"><i class="{name.lower()}"></i>{PRODUCT[name]}</th>
+        {strip(p, 'rps', maxima['rps'], 0)}{strip(p, 'p99_ms', maxima['p99_ms'], 2)}
+        {strip(p, 'cpu_per_million', maxima['cpu_per_million'])}
+        <td>{interval(p['mean_overlap'])}</td><td>{p['passed']}/{p['rounds']}</td></tr>"""
+    return f"""<article><table><thead><tr><th>Gateway</th><th>Requests/s</th>
+    <th>p99 ms</th><th>CPU s/M</th><th>Mean in flight</th><th>Passed</th>
+    </tr></thead><tbody>{body}</tbody></table></article>"""
