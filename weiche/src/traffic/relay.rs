@@ -287,7 +287,7 @@ struct Observation {
     progress: Option<RelayProgress>,
     /// shared enters during the lifetime of a successfully drained relay.
     enters: Option<u64>,
-    /// shots, selected buffers and recycled buffers on multishot success.
+    /// receive submissions, positive reads and recycled buffers across both tiers.
     buffers: Option<[u64; 3]>,
 }
 

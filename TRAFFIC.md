@@ -161,7 +161,8 @@ closes and sequence gaps before interpreting a flow as complete.
   includes data buffered locally. download counts completed sends.
   `shared_enters` overlaps across connections. never sum it across flows.
   splice reports read and write waits. multishot reports starvation, short
-  sends and final buffer counts (shots, selected, recycled).
+  sends and final buffer counts (receive submissions, positive reads,
+  recycled buffers). these totals include direct and multishot reads.
   `backpressured` indicates a blocked direction at observation time.
 - `release` records `occupied_ns` through actual credit return. release
   can precede the application outcome or follow it after cancellation.
@@ -180,6 +181,13 @@ splice. `workers.issuers` lists the actual strategy and setup error.
 `limit` equals physical `capacity` until shutdown, then drops to zero.
 `reserved` includes handoff, setup and cancellation drain. `running`
 counts submitted relays awaiting their last completion.
+
+each direction on the multishot driver starts with a private 4 KiB
+buffer. after draining a full read it can borrow a group of eight
+16 KiB buffers until retirement. the worker reserves two groups per
+eight relay slots, rounding up. directions without a group keep their
+direct buffer. at 1024 slots this maps 41 MiB for TCP payloads and
+descriptors across 256 groups. resident memory depends on use.
 
 the accepting worker holds a global permit through physical release.
 after route selection it tries its own issuer first. only a failed
@@ -204,7 +212,9 @@ has no baseline and reports a null delta.
 
 - `data_cqes` counts successful payload completions. a transfer can
   contribute several completions. polls, controls, FIN and drain after
-  failure do not contribute.
+  failure do not contribute. each successful multishot UDP receive
+  contributes one completion, even for an empty datagram or a GRO
+  frame containing several datagrams. readiness reads contribute none.
 - `carried_cqes` counts the subset already visible in the completion
   queue when the previous turn returned to Rust.
 - `twice_cqes` counts the subset visible two returns ago.
