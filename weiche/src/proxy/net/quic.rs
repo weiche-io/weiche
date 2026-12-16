@@ -75,8 +75,7 @@ impl Listener {
         http: &HttpListener,
     ) -> io::Result<(Self, Task)> {
         let quic = &worker.runtime.quic;
-        let (socket, reader) =
-            worker.group.bind_quic(address, worker.id, quic.buffers)?;
+        let socket = worker.group.bind_quic(address, worker.id, quic.buffers)?;
         let mut updates = http.certs.subscribe();
         let (keys, crypto) = Certificates::configure(&updates.borrow_and_update())?;
         let binding = http.binding.clone();
@@ -98,7 +97,7 @@ impl Listener {
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint,
             Some(config.clone()),
-            datagrams(socket, reader)?,
+            datagrams(socket)?,
             Arc::new(Driver),
         )?;
         let (stop, shutdown) = watch::channel(false);

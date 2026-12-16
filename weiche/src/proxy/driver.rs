@@ -1,5 +1,5 @@
 //! run Hyper and Quinn on the same Stellio issuer as their socket.
-use super::net::datagram::{Bound, Input};
+use super::net::{BoundUdp, datagram::Input};
 use futures::future::LocalBoxFuture;
 use hyper::rt::{Executor, Sleep, Timer};
 use quinn::{
@@ -85,14 +85,12 @@ impl quinn::Runtime for Driver {
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        datagrams(socket, ())
+        datagrams(BoundUdp::standalone(socket))
     }
 }
 
 /// receive on the worker ring and keep Quinn's GSO and source-address policy.
-struct Datagram<G> {
-    /// writable pollers share the bound socket with the receive registration.
-    io: SendWrapper<RefCell<PollSocket<Bound<G>>>>,
+struct Datagram {
     /// the endpoint driver is the only reader.
     input: SendWrapper<RefCell<Input>>,
     /// configures GRO, packet info and ECN before the first receive.
@@ -100,31 +98,22 @@ struct Datagram<G> {
 }
 
 /// reserve the descriptor through endpoint shutdown, including pending polls.
-pub fn datagrams<G: 'static>(
-    socket: UdpSocket,
-    guard: G,
-) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-    socket.set_nonblocking(true)?;
-    let state = UdpSocketState::new((&socket).into())?;
-    let io = PollSocket::new(Bound { socket, _guard: guard });
-    let input = Input::new(&io);
-    Ok(Arc::new(Datagram {
-        io: SendWrapper::new(RefCell::new(io)),
-        input: SendWrapper::new(RefCell::new(input)),
-        state,
-    }))
+pub fn datagrams(bound: BoundUdp) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    let state = UdpSocketState::new((&bound.socket).into())?;
+    let input = SendWrapper::new(RefCell::new(Input::new(bound)?));
+    Ok(Arc::new(Datagram { input, state }))
 }
 
 /// one writable registration per connection so blocked sends cannot steal wakes.
-struct Writable<G>(SendWrapper<PollSocket<Bound<G>>>);
+struct Writable(SendWrapper<PollSocket<BoundUdp>>);
 
-impl<G> fmt::Debug for Writable<G> {
+impl fmt::Debug for Writable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Writable")
     }
 }
 
-impl<G: 'static> UdpPoller for Writable<G> {
+impl UdpPoller for Writable {
     fn poll_writable(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -133,21 +122,19 @@ impl<G: 'static> UdpPoller for Writable<G> {
     }
 }
 
-impl<G> fmt::Debug for Datagram<G> {
+impl fmt::Debug for Datagram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Datagram")
-            .field(&self.io.borrow().get_ref().socket)
-            .finish()
+        f.debug_tuple("Datagram").field(self.input.borrow().socket()).finish()
     }
 }
 
-impl<G: 'static> AsyncUdpSocket for Datagram<G> {
+impl AsyncUdpSocket for Datagram {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Writable(SendWrapper::new(self.io.borrow().clone())))
+        Box::pin(Writable(SendWrapper::new(self.input.borrow().io.clone())))
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        self.state.send((&self.io.borrow().get_ref().socket).into(), transmit)
+        self.state.send(self.input.borrow().socket().into(), transmit)
     }
 
     fn poll_recv(
@@ -160,7 +147,7 @@ impl<G: 'static> AsyncUdpSocket for Datagram<G> {
         loop {
             ready!(input.poll(cx))?;
             if input.frames.is_empty() {
-                return self.io.borrow_mut().poll_read(cx, |bound| {
+                return input.io.poll_read(cx, |bound| {
                     self.state.recv((&bound.socket).into(), bufs, meta)
                 });
             }
@@ -191,7 +178,7 @@ impl<G: 'static> AsyncUdpSocket for Datagram<G> {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.io.borrow().get_ref().socket.local_addr()
+        self.input.borrow().socket().local_addr()
     }
 
     fn may_fragment(&self) -> bool {

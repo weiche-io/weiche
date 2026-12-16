@@ -2,11 +2,11 @@
 use super::super::super::log;
 use super::{super::config::SocketBuffers, bind_socket, cid};
 use socket2::{Protocol, Socket, Type};
-use std::net::UdpSocket;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io,
-    net::SocketAddr,
+    net::{SocketAddr, UdpSocket},
+    os::fd::{AsRawFd, RawFd},
     sync::{Arc, Mutex},
 };
 
@@ -83,8 +83,30 @@ impl Group {
     }
 }
 
+/// keep the reader reservation with the descriptor through the last kernel poll.
+pub struct BoundUdp {
+    /// the worker's descriptor closes before its slot becomes available again.
+    pub socket: UdpSocket,
+    /// standalone sockets have no ordered reuseport slot.
+    _reader: Option<Reader>,
+}
+
+impl BoundUdp {
+    /// adopt a standalone socket without reserving a group slot.
+    pub fn standalone(socket: impl Into<UdpSocket>) -> Self {
+        Self { socket: socket.into(), _reader: None }
+    }
+}
+
+impl AsRawFd for BoundUdp {
+    /// share the bound descriptor with Stellio's poll and receive registrations.
+    fn as_raw_fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
 /// reserve one worker's socket until the listener finishes draining.
-pub struct Reader {
+struct Reader {
     /// registry shared with workers waiting to replace the listener.
     groups: Groups,
     /// local address of the reserved group.
@@ -115,7 +137,7 @@ impl Groups {
         workers: usize,
         mode: DatagramMode,
         buffers: SocketBuffers,
-    ) -> io::Result<(UdpSocket, Reader)> {
+    ) -> io::Result<BoundUdp> {
         let mut groups = self.0.lock().unwrap();
         let socket = match groups.entry(addr) {
             Entry::Occupied(mut entry) => entry.get_mut().acquire(id, mode)?,
@@ -126,6 +148,7 @@ impl Groups {
                 socket
             }
         };
-        Ok((socket, Reader { groups: self.clone(), addr, id }))
+        let reader = Reader { groups: self.clone(), addr, id };
+        Ok(BoundUdp { socket, _reader: Some(reader) })
     }
 }

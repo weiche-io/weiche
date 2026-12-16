@@ -1,9 +1,8 @@
-//! keep the reuseport reservation with the kernel requests on each listener.
-use super::super::super::log;
+//! share a single receive path between raw UDP and Quinn.
+use super::{super::super::log, BoundUdp};
 use std::{
     io,
     net::UdpSocket,
-    os::fd::{AsRawFd, RawFd},
     pin::pin,
     task::{Context, Poll, ready},
 };
@@ -15,23 +14,10 @@ pub const BATCH: usize = 16;
 /// reserve enough payload for a full UDP datagram or a QUIC GRO frame.
 pub const PAYLOAD: usize = 64 * 1024;
 
-/// one worker's socket, retained through both recvmsg and writable poll cancellation.
-pub struct Bound<G> {
-    /// preconfigured by listener setup and, for HTTP/3, quinn-udp.
-    pub socket: UdpSocket,
-    /// release the reader reservation after closing the socket.
-    pub _guard: G,
-}
-
-impl<G> AsRawFd for Bound<G> {
-    /// submit operations against the original worker socket.
-    fn as_raw_fd(&self) -> RawFd {
-        self.socket.as_raw_fd()
-    }
-}
-
 /// one batch of full UDP or GRO frames per listener, independent of peer count.
 pub struct Input {
+    /// clone for independent writable polls without releasing the listener.
+    pub io: PollSocket<BoundUdp>,
     /// registration owns the socket until the terminal receive completion.
     receiver: Option<UdpReceiver>,
     /// preserve any frames that did not fit the last protocol read.
@@ -40,7 +26,9 @@ pub struct Input {
 
 impl Input {
     /// keep the original readiness path when the kernel cannot pin the ring.
-    pub fn new<S: AsRawFd + 'static>(io: &PollSocket<S>) -> Self {
+    pub fn new(bound: BoundUdp) -> io::Result<Self> {
+        bound.socket.set_nonblocking(true)?;
+        let io = PollSocket::new(bound);
         let receiver = match io.udp_receiver(BATCH as u16, PAYLOAD) {
             Ok(receiver) => Some(receiver),
             Err(error) => {
@@ -52,7 +40,12 @@ impl Input {
                 None
             }
         };
-        Self { receiver, frames: Vec::with_capacity(BATCH) }
+        Ok(Self { io, receiver, frames: Vec::with_capacity(BATCH) })
+    }
+
+    /// share the original socket with the protocol's send and metadata operations.
+    pub fn socket(&self) -> &UdpSocket {
+        &self.io.get_ref().socket
     }
 
     /// wait only for the first frame. an empty ready batch selects readiness

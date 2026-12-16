@@ -41,7 +41,6 @@ async fn cooperate(budget: &mut usize) {
 
 /// wait for one batch, or read one packet into reusable fallback storage.
 async fn receive(
-    socket: &mut PollSocket<BoundUdp>,
     input: &mut Input,
     fallback: &mut Vec<u8>,
 ) -> io::Result<Option<(usize, SocketAddr)>> {
@@ -51,7 +50,7 @@ async fn receive(
         return Ok(None);
     }
     fallback.resize(PAYLOAD, 0);
-    poll_fn(|cx| socket.poll_read(cx, |bound| bound.socket.recv_from(fallback)))
+    poll_fn(|cx| input.io.poll_read(cx, |bound| bound.socket.recv_from(fallback)))
         .await
         .map(Some)
 }
@@ -175,9 +174,7 @@ pub async fn serve(
     idle: Duration,
 ) -> io::Result<()> {
     // raw UDP leaves GRO disabled so one selected frame is one routing decision.
-    listener.socket.set_nonblocking(true)?;
-    let mut socket = PollSocket::new(listener);
-    let mut input = Input::new(&socket);
+    let mut input = Input::new(listener)?;
     let mut fallback = Vec::new();
     let mut flows = HashMap::<SocketAddr, (Rc<Flow>, AbortHandle)>::new();
     let mut replies = FuturesUnordered::new();
@@ -203,7 +200,7 @@ pub async fn serve(
                 }
                 continue;
             }
-            packet = receive(&mut socket, &mut input, &mut fallback) => packet?,
+            packet = receive(&mut input, &mut fallback) => packet?,
         };
         // charge the entire batch against the cooperative scheduling budget.
         budget += input.frames.len().saturating_sub(1);
@@ -226,7 +223,7 @@ pub async fn serve(
             {
                 let flow = Rc::new(flow);
                 let (reply, abort) =
-                    abortable(flow.clone().replies(socket.clone(), peer, idle));
+                    abortable(flow.clone().replies(input.io.clone(), peer, idle));
                 replies.push(reply);
                 entry.insert((flow, abort));
             }
