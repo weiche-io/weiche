@@ -1,5 +1,6 @@
 //! downstream listener transports and per-worker application reports.
 mod cid;
+pub mod datagram;
 mod group;
 pub mod h3;
 pub mod quic;

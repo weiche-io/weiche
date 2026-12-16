@@ -1,19 +1,19 @@
 //! run Hyper and Quinn on the same Stellio issuer as their socket.
+use super::net::datagram::{Bound, Input};
 use futures::future::LocalBoxFuture;
 use hyper::rt::{Executor, Sleep, Timer};
 use quinn::{
     AsyncTimer, AsyncUdpSocket, UdpPoller,
-    udp::{RecvMeta, Transmit, UdpSocketState},
+    udp::{EcnCodepoint, RecvMeta, Transmit, UdpSocketState},
 };
 use send_wrapper::SendWrapper;
 use std::{
     cell::RefCell,
     fmt, io,
     net::{SocketAddr, UdpSocket},
-    os::fd::{AsRawFd, RawFd},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 use stellio::{net::PollSocket, spawn, time::sleep_until};
@@ -89,21 +89,13 @@ impl quinn::Runtime for Driver {
     }
 }
 
-/// retain the reuseport slot through the last cancelled readiness poll.
-struct Bound<G> {
-    socket: UdpSocket,
-    _guard: G,
-}
-
-impl<G> AsRawFd for Bound<G> {
-    fn as_raw_fd(&self) -> RawFd {
-        self.socket.as_raw_fd()
-    }
-}
-
-/// Quinn owns packet metadata and offload policy. Stellio drives readiness.
+/// receive on the worker ring and keep Quinn's GSO and source-address policy.
 struct Datagram<G> {
+    /// writable pollers share the bound socket with the receive registration.
     io: SendWrapper<RefCell<PollSocket<Bound<G>>>>,
+    /// the endpoint driver is the only reader.
+    input: SendWrapper<RefCell<Input>>,
+    /// configures GRO, packet info and ECN before the first receive.
     state: UdpSocketState,
 }
 
@@ -115,7 +107,12 @@ pub fn datagrams<G: 'static>(
     socket.set_nonblocking(true)?;
     let state = UdpSocketState::new((&socket).into())?;
     let io = PollSocket::new(Bound { socket, _guard: guard });
-    Ok(Arc::new(Datagram { io: SendWrapper::new(RefCell::new(io)), state }))
+    let input = Input::new(&io);
+    Ok(Arc::new(Datagram {
+        io: SendWrapper::new(RefCell::new(io)),
+        input: SendWrapper::new(RefCell::new(input)),
+        state,
+    }))
 }
 
 /// one writable registration per connection so blocked sends cannot steal wakes.
@@ -159,9 +156,38 @@ impl<G: 'static> AsyncUdpSocket for Datagram<G> {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        self.io
-            .borrow_mut()
-            .poll_read(cx, |bound| self.state.recv((&bound.socket).into(), bufs, meta))
+        let mut input = self.input.borrow_mut();
+        loop {
+            ready!(input.poll(cx))?;
+            if input.frames.is_empty() {
+                return self.io.borrow_mut().poll_read(cx, |bound| {
+                    self.state.recv((&bound.socket).into(), bufs, meta)
+                });
+            }
+            let count = bufs.len().min(meta.len()).min(input.frames.len());
+            let mut used = 0;
+            for frame in input.frames.drain(..count) {
+                let bytes = frame.payload();
+                // Quinn splits a GRO frame at each stride. never inject a
+                // truncated segment or copy past its caller-supplied slice.
+                if frame.truncated || bytes.len() > bufs[used].len() {
+                    continue;
+                }
+                bufs[used][..bytes.len()].copy_from_slice(bytes);
+                meta[used] = RecvMeta {
+                    addr: frame.peer,
+                    len: bytes.len(),
+                    stride: frame.stride,
+                    ecn: frame.ecn.and_then(EcnCodepoint::from_bits),
+                    dst_ip: frame.destination,
+                };
+                used += 1;
+            }
+            // if all frames were unusable, register a wake for the next batch.
+            if used != 0 || count == 0 {
+                return Poll::Ready(Ok(used));
+            }
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

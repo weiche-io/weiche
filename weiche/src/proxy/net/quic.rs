@@ -168,7 +168,7 @@ async fn serve(
         timeout_at(deadline, async { while connections.next().await.is_some() {} }).await;
     drop(connections);
     endpoint.close(0x100u32.into(), b"listener removed");
-    // the socket itself holds the reservation until Quinn and its polls retire.
+    // the socket keeps the slot until Quinn, recvmsg and writable polls retire.
     let _ = timeout_at(deadline, endpoint.wait_idle()).await;
     Ok(())
 }
