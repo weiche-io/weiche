@@ -17,7 +17,7 @@ pub const PAYLOAD: usize = 64 * 1024;
 /// one batch of full UDP or GRO frames per listener, independent of peer count.
 pub struct Input {
     /// clone for independent writable polls without releasing the listener.
-    pub io: PollSocket<BoundUdp>,
+    io: PollSocket<BoundUdp>,
     /// registration owns the socket until the terminal receive completion.
     receiver: Option<UdpReceiver>,
     /// preserve any frames that did not fit the last protocol read.
@@ -48,9 +48,18 @@ impl Input {
         &self.io.get_ref().socket
     }
 
-    /// wait only for the first frame. an empty ready batch selects readiness
-    /// on this socket. a zero-length UDP payload still occupies one frame.
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// each writer needs its own wake registration on the shared socket.
+    pub fn writer(&self) -> PollSocket<BoundUdp> {
+        self.io.clone()
+    }
+
+    /// return the protocol's fallback result on readiness, or leave a batch in
+    /// frames. a zero-length datagram is still a frame on either path.
+    pub fn poll_recv<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut fallback: impl FnMut(&UdpSocket) -> io::Result<T>,
+    ) -> Poll<io::Result<Option<T>>> {
         if self.frames.is_empty()
             && let Some(receiver) = &mut self.receiver
         {
@@ -76,6 +85,9 @@ impl Input {
                 Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        Poll::Ready(Ok(()))
+        if self.receiver.is_some() {
+            return Poll::Ready(Ok(None));
+        }
+        self.io.poll_read(cx, |bound| fallback(&bound.socket)).map_ok(Some)
     }
 }

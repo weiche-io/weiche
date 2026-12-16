@@ -15,7 +15,7 @@ use futures::{
 };
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     future::poll_fn,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -44,15 +44,13 @@ async fn receive(
     input: &mut Input,
     fallback: &mut Vec<u8>,
 ) -> io::Result<Option<(usize, SocketAddr)>> {
-    poll_fn(|cx| input.poll(cx)).await?;
-    // a selected frame owns its payload until the upstream send completes.
-    if !input.frames.is_empty() {
-        return Ok(None);
-    }
-    fallback.resize(PAYLOAD, 0);
-    poll_fn(|cx| input.io.poll_read(cx, |bound| bound.socket.recv_from(fallback)))
-        .await
-        .map(Some)
+    poll_fn(|cx| {
+        input.poll_recv(cx, |socket| {
+            fallback.resize(PAYLOAD, 0);
+            socket.recv_from(fallback)
+        })
+    })
+    .await
 }
 
 /// upstream socket and idle accounting for one downstream peer.
@@ -217,17 +215,18 @@ pub async fn serve(
         while let Some((peer, payload)) = packets.next() {
             // invalid backends drop their weighted share even on established flows.
             let Some(target) = routes.borrow().select() else { continue };
-            if let std::collections::hash_map::Entry::Vacant(entry) = flows.entry(peer)
-                && let Some(permit) = admission.acquire()
-                && let Ok(flow) = Flow::connect(target, permit)
-            {
-                let flow = Rc::new(flow);
-                let (reply, abort) =
-                    abortable(flow.clone().replies(input.io.clone(), peer, idle));
-                replies.push(reply);
-                entry.insert((flow, abort));
-            }
-            let Some((flow, _)) = flows.get(&peer) else { continue };
+            let (flow, _) = match flows.entry(peer) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let Some(permit) = admission.acquire() else { continue };
+                    let Ok(flow) = Flow::connect(target, permit) else { continue };
+                    let flow = Rc::new(flow);
+                    let (reply, abort) =
+                        abortable(flow.clone().replies(input.writer(), peer, idle));
+                    replies.push(reply);
+                    entry.insert((flow, abort))
+                }
+            };
             // keep the peer's existing upstream and preserve arrival order.
             batch[0].payload = payload;
             let mut count = 1;

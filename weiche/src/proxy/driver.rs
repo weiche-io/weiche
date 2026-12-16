@@ -130,7 +130,7 @@ impl fmt::Debug for Datagram {
 
 impl AsyncUdpSocket for Datagram {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Writable(SendWrapper::new(self.input.borrow().io.clone())))
+        Box::pin(Writable(SendWrapper::new(self.input.borrow().writer())))
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
@@ -145,11 +145,12 @@ impl AsyncUdpSocket for Datagram {
     ) -> Poll<io::Result<usize>> {
         let mut input = self.input.borrow_mut();
         loop {
-            ready!(input.poll(cx))?;
-            if input.frames.is_empty() {
-                return input.io.poll_read(cx, |bound| {
-                    self.state.recv((&bound.socket).into(), bufs, meta)
-                });
+            if let Some(count) =
+                ready!(input.poll_recv(cx, |socket| {
+                    self.state.recv(socket.into(), bufs, meta)
+                }))?
+            {
+                return Poll::Ready(Ok(count));
             }
             let count = bufs.len().min(meta.len()).min(input.frames.len());
             let mut used = 0;
