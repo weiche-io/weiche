@@ -73,10 +73,10 @@ impl ListenerGroup {
                 DatagramMode::Udp,
                 buffers,
             )?;
-            Ok(BoundUdp { socket, reader: Some(reader) })
+            Ok(BoundUdp { socket, _guard: Some(reader) })
         } else {
             let socket = bind_socket(address, Type::DGRAM, Protocol::UDP, buffers, id)?;
-            Ok(BoundUdp { socket: socket.into(), reader: None })
+            Ok(BoundUdp { socket: socket.into(), _guard: None })
         }
     }
 
@@ -110,10 +110,7 @@ impl ListenerGroup {
 }
 
 /// a downstream UDP socket with its optional reuseport reservation.
-pub struct BoundUdp {
-    socket: UdpSocket,
-    reader: Option<group::Reader>,
-}
+pub type BoundUdp = datagram::Bound<Option<group::Reader>>;
 
 /// grow a buffer and request a fresh socket if the cap would shrink its default.
 fn size_buffer(

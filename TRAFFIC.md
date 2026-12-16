@@ -90,8 +90,11 @@ machines is approximate.
   interval. use the research outcome when selecting complete transfers.
 - `http` counts socket I/O including headers. `https` counts ciphertext
   including the handshake. HTTP/2 streams share a connection.
-- `udp` preserves datagram lengths including zero. A flow ends at idle
-  expiry, routing withdrawal or teardown.
+- `udp` preserves datagram lengths including zero. adjacent datagrams
+  for the same peer can share a send, with one admission decision per
+  flow and a separate weighted backend draw and trace event per
+  forwarded datagram. a flow ends at idle expiry, routing withdrawal
+  or teardown.
 - `h3` records request and response header markers and DATA lengths across
   a session. These events omit QUIC packet sizes and stream identifiers.
 
@@ -188,6 +191,13 @@ buffer. after draining a full read it can borrow a group of eight
 eight relay slots, rounding up. directions without a group keep their
 direct buffer. at 1024 slots this maps 41 MiB for TCP payloads and
 descriptors across 256 groups. resident memory depends on use.
+
+each raw UDP or HTTP/3 listener on each worker has a separate pool
+of sixteen 64 KiB payload buffers. HTTP/3 preserves the GRO stride,
+destination IP and ECN for Quinn. raw UDP leaves GRO disabled. both
+listeners fall back to readiness when registration fails or the
+kernel rejects multishot recvmsg. connected upstream UDP sockets use
+readiness and a single reply buffer per peer.
 
 the accepting worker holds a global permit through physical release.
 after route selection it tries its own issuer first. only a failed
