@@ -1,5 +1,5 @@
 //! project sampled downstream counters onto the existing trace vocabulary.
-use super::{Event, Flow, Recorder, Selected, research::strategy};
+use super::{Event, Flow, Recorder, Selected, driver_label};
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -7,8 +7,9 @@ use std::{
     time::Instant,
 };
 use std::{io, time::Duration};
-use stellio::{Assignment, Ticket, host::CpuProfile};
-use stellio::{Relay, RelayProgress, net::TcpStream};
+use stellio::{
+    Admission, RelayPermit, RelayProgress, RelayStats, host::CpuProfile, net::TcpStream,
+};
 
 /// only selected TCP transfers need a timer. a short relay emits its final
 /// counters on completion and a stalled relay emits no empty transfers.
@@ -82,7 +83,7 @@ pub struct Activity {
     /// current stage, including when dropped during an await.
     pub stage: &'static str,
     /// admission to the destination ring.
-    assignment: Cell<Option<(Assignment, Instant)>>,
+    admission: Cell<Option<(Admission, Instant)>>,
     /// sampled downstream trace.
     flow: Flow,
     /// first reservation, including inbox delay.
@@ -94,7 +95,7 @@ pub struct Activity {
     /// positive Linux errno where available.
     errno: Option<i32>,
     /// final statistics require a successful drain.
-    result: Option<Relay>,
+    result: Option<RelayStats>,
 }
 
 impl Activity {
@@ -106,7 +107,7 @@ impl Activity {
             Self {
                 steering,
                 stage: "handoff",
-                assignment: Cell::new(None),
+                admission: Cell::new(None),
                 flow,
                 start,
                 last: Cell::new(None),
@@ -133,7 +134,7 @@ impl Activity {
             }
             Err(error) => {
                 self.errno = error.raw_os_error();
-                if stellio::peer_closed(&error) {
+                if stellio::is_peer_closed(&error) {
                     self.state = "peer_closed";
                     return Ok(());
                 }
@@ -153,21 +154,21 @@ impl Activity {
     /// use the reserved slot even when tracing is disabled.
     pub async fn relay(
         &mut self,
-        ticket: Ticket,
+        permit: RelayPermit,
         client: TcpStream,
         upstream: TcpStream,
     ) -> io::Result<()> {
         self.stage = "relay";
         let Some(selected) = &self.flow.0 else {
-            return ticket.relay(client, upstream).await.map(|_| ());
+            return permit.relay(client, upstream).await.map(|_| ());
         };
         let mut checkpoint = Instant::now();
-        let report = ticket
-            .observe(
+        let report = permit
+            .relay_observed(
                 client,
                 upstream,
                 PERIOD,
-                |choice| self.assignment.set(Some((choice, Instant::now()))),
+                |admission| self.admission.set(Some((admission, Instant::now()))),
                 |sample| {
                     self.advance(sample);
                     if checkpoint.elapsed() >= Duration::from_secs(1) {
@@ -204,15 +205,15 @@ impl Activity {
     fn record(&self, state: &'static str) {
         let Some(selected) = &self.flow.0 else { return };
         let now = Instant::now();
-        let assignment = self.assignment.get();
+        let admission = self.admission.get();
         selected.send(Point {
             flow: selected.id,
             t_ns: now.duration_since(selected.recorder.start).as_nanos() as u64,
             elapsed_ns: now.duration_since(self.start).as_nanos() as u64,
             observation: Some(Observation {
                 steering: self.steering,
-                assignment: assignment.map(|(a, _)| a),
-                relay_elapsed_ns: assignment
+                admission: admission.map(|(a, _)| a),
+                relay_elapsed_ns: admission
                     .map(|(_, at)| now.duration_since(at).as_nanos() as u64),
                 stage: self.stage,
                 state,
@@ -272,7 +273,7 @@ struct Observation {
     /// original placement.
     steering: Steering,
     /// physical admission if reached.
-    assignment: Option<Assignment>,
+    admission: Option<Admission>,
     /// elapsed since physical admission. excludes handoff, connect and prefix.
     relay_elapsed_ns: Option<u64>,
     /// handoff, connect, prefix or relay.
@@ -292,7 +293,7 @@ struct Observation {
 }
 
 impl Point {
-    /// resolve CPU characteristics once per issuer on the storage thread.
+    /// resolve CPU characteristics once per logical CPU on the storage thread.
     pub fn write(
         &self,
         run: &str,
@@ -313,8 +314,8 @@ impl Point {
             row = serde_json::json!({
                 "v":2,"kind":"relay","run":run,"start_us":epoch,"flow":self.flow,"t_ns":self.t_ns,
                 "steering":o.steering,"errno":o.errno,"stage":o.stage,
-                "elapsed_ns":self.elapsed_ns,"relay_elapsed_ns":o.relay_elapsed_ns,"state":o.state,"relay_strategy":o.assignment.map(|a|strategy(a.strategy)),
-                "concurrency":o.assignment.map(|a|a.concurrency),
+                "elapsed_ns":self.elapsed_ns,"relay_elapsed_ns":o.relay_elapsed_ns,"state":o.state,"relay_strategy":o.admission.map(|a|driver_label(a.driver)),
+                "concurrency":o.admission.map(|a|a.concurrency),
                 "policy":"capacity","sample_every":r.every.load(Relaxed),"period_ms":PERIOD.as_millis() as u64,
                 "cpu":o.cpu,"l2_kib":cpu.l2_kib,"max_khz":cpu.max_khz,
                 "upload":p.map(|s|s.upload),"download":p.map(|s|s.download),

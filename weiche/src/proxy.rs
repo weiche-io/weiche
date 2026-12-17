@@ -61,16 +61,16 @@ impl Placement {
     }
 }
 
-/// create one issuer for the entire data plane on this CPU.
+/// create one runtime for the entire data plane on this CPU.
 pub fn runtime(config: &RuntimeConfig, id: usize) -> std::io::Result<Runtime> {
-    Runtime::worker(slots(config, id), id, config.workers.get())
+    Runtime::for_worker(slots(config, id), id, config.workers.get())
 }
 
 /// share a single slot budget across connection handoffs and resident rings.
 fn slots(config: &RuntimeConfig, id: usize) -> usize {
     let global = config.downstream_connections_global.get();
     let workers = config.workers.get();
-    // each issuer may use pinned descriptors. split the process-wide
+    // each worker may use pinned descriptors. split the process-wide
     // budget including any remainder before creating the resident rings.
     let slots = global / workers + usize::from(id < global % workers);
     slots.clamp(1, MAX_RELAYS)

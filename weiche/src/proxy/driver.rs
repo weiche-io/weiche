@@ -1,4 +1,4 @@
-//! run Hyper and Quinn on the same Stellio issuer as their socket.
+//! run Hyper and Quinn on the same Stellio worker as their socket.
 use super::net::{BoundUdp, datagram::Input};
 use futures::future::LocalBoxFuture;
 use hyper::rt::{Executor, Sleep, Timer};
@@ -165,7 +165,7 @@ impl AsyncUdpSocket for Datagram {
                 meta[used] = RecvMeta {
                     addr: frame.peer,
                     len: bytes.len(),
-                    stride: frame.stride,
+                    stride: frame.segment_size,
                     ecn: frame.ecn.and_then(EcnCodepoint::from_bits),
                     dst_ip: frame.destination,
                 };

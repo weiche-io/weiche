@@ -150,7 +150,7 @@ closes and sequence gaps before interpreting a flow as complete.
   starts at reservation. `steering.accept_ns` measures accept to reservation
   including protocol setup. `steering.dispatch_ns` measures reservation to
   adoption. `ingress` and `owner` are the accepting and executing workers.
-  `relay_elapsed_ns` starts when the issuer admits the relay. it excludes
+  `relay_elapsed_ns` starts when the worker admits the relay. it excludes
   handoff, connect and prefix replay. it is null before admission and
   absent in older v2 records.
 - `stage` identifies handoff, connect, prefix replay or relay. `active`
@@ -180,7 +180,7 @@ closes and sequence gaps before interpreting a flow as complete.
 each worker selects a resident ring at startup. worker indices modulo
 four use multishot at 0 and 2, BPF splice at 1 and Rust splice at 3.
 a single worker attempts multishot. failed setup falls back to Rust
-splice. `workers.issuers` lists the actual strategy and setup error.
+splice. `workers.issuers` lists the active driver and any setup error.
 `limit` equals physical `capacity` until shutdown, then drops to zero.
 `reserved` includes handoff, setup and cancellation drain. `running`
 counts submitted relays awaiting their last completion.
@@ -199,12 +199,12 @@ listeners fall back to readiness when registration fails or the
 kernel rejects multishot recvmsg. connected upstream UDP sockets use
 readiness and a single reply buffer per peer.
 
-the accepting worker holds a global permit through physical release.
-after route selection it tries its own issuer first. only a failed
-reservation allows handoff. another worker must have both a free inbox
-entry and a ticket before upstream connect. when no worker can take
-the connection, `memory.capacity_rejected` increases. existing relays
-stay on their issuer through both half-closes.
+the connection holds a global permit through physical release. after
+route selection the accepting worker first tries to reserve a local
+relay slot. if that fails, a remote worker needs both a free inbox
+entry and a relay permit before connecting upstream. when no worker
+can take the connection, `memory.capacity_rejected` increases.
+existing relays stay on their worker through both half-closes.
 
 no service history is collected. no source address, source port,
 service hash or SNI is exported.
@@ -216,7 +216,7 @@ release. changing capture does not affect admission.
 
 ### reading a worker window
 
-the following four fields are cumulative per issuer. `delta` contains
+the following four fields are cumulative per worker. `delta` contains
 their changes from the previous recording window. the first window
 has no baseline and reports a null delta.
 

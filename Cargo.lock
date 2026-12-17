@@ -2008,7 +2008,7 @@ dependencies = [
 [[package]]
 name = "stellio"
 version = "0.1.0"
-source = "git+https://github.com/weiche-io/stellio.git?rev=9f5a64f519bf7215f87a5d4e6b049a7fe51eb871#9f5a64f519bf7215f87a5d4e6b049a7fe51eb871"
+source = "git+https://github.com/weiche-io/stellio.git?rev=1d52ac4cabfaf1151848fd507868d3bca28a61a9#1d52ac4cabfaf1151848fd507868d3bca28a61a9"
 dependencies = [
  "futures-channel",
  "io-uring",

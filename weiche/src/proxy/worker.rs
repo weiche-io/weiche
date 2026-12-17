@@ -1,4 +1,4 @@
-//! reconcile all listeners on the worker's Stellio issuer.
+//! reconcile all listeners on the worker's Stellio runtime.
 use super::super::{log, traffic};
 use super::{
     super::{
@@ -316,14 +316,13 @@ pub async fn run(
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     // record the resident ring after setup so fallback is visible on every worker.
-    let issuer = stellio::issuer();
-    let pressure = issuer.pressure();
+    let pressure = stellio::Handle::current().pressure();
     log!(
         info,
         "starting proxy worker",
         runtime = "stellio",
         worker = id,
-        relay = traffic::strategy(pressure.strategy),
+        relay = traffic::driver_label(pressure.driver),
         fallback = pressure.fallback,
         capacity = pressure.capacity
     );

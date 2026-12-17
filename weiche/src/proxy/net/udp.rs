@@ -30,7 +30,7 @@ use stellio::{
 };
 use tokio::sync::watch;
 
-/// cap consecutive immediate operations so a hot socket cannot starve the issuer.
+/// cap consecutive immediate operations so a hot socket cannot starve the worker.
 async fn cooperate(budget: &mut usize) {
     *budget += 1;
     if *budget >= 32 {

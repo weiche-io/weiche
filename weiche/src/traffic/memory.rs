@@ -31,7 +31,7 @@ totals!(
 );
 
 impl Steering {
-    /// no issuer had both quota and space to accept this transfer.
+    /// no worker had both quota and space to accept this transfer.
     pub fn rejected() {
         CAPACITY_REJECTED.fetch_add(1, Relaxed);
     }
@@ -98,22 +98,22 @@ pub fn snapshot(
 ) -> serde_json::Value {
     let mut multishot = 0;
     let mut splice = 0;
-    let issuers: Vec<_> = directory
-        .issuers()
-        .map(|(id, issuer)| {
-            let p = issuer.pressure();
+    let workers: Vec<_> = directory
+        .handles()
+        .map(|(id, handle)| {
+            let p = handle.pressure();
             let totals = Totals {
                 data_cqes:p.data_cqes, carried_cqes:p.carried_cqes,
                 twice_cqes:p.twice_cqes, queue_wait_floor_ns:p.queue_wait_floor_ns,
             };
             let delta = previous.insert(id, totals).and_then(|before| totals.since(before));
-            match p.strategy {
-                stellio::Strategy::Multishot => multishot += 1,
-                stellio::Strategy::Splice | stellio::Strategy::BpfSplice => splice += 1,
+            match p.driver {
+                stellio::Driver::Multishot => multishot += 1,
+                stellio::Driver::Splice | stellio::Driver::BpfSplice => splice += 1,
             }
             serde_json::json!({
-                "id":id, "strategy":super::research::strategy(p.strategy),
-                "fallback":p.fallback, "setup_error":issuer.setup_error().map(ToString::to_string), "capacity":p.capacity, "limit":p.limit,
+                "id":id, "strategy":super::driver_label(p.driver),
+                "fallback":p.fallback, "setup_error":handle.setup_error().map(ToString::to_string), "capacity":p.capacity, "limit":p.limit,
                 "reserved":p.reserved, "running":p.running, "ready":p.ready,
                 "delay_us":p.delay_us, "stalled":p.stalled,
                 "sample_age_ms":p.sample_age_ms, "data_cqes":p.data_cqes,
@@ -122,11 +122,11 @@ pub fn snapshot(
             })
         })
         .collect();
-    serde_json::json!({ "multishot":multishot, "splice":splice, "issuers":issuers })
+    serde_json::json!({ "multishot":multishot, "splice":splice, "issuers":workers })
 }
 
 /// expose overload and actual worker capacity even when capture is disabled.
-pub fn render_issuers(out: &mut String, directory: &super::Directory) {
+pub fn render_workers(out: &mut String, directory: &super::Directory) {
     use std::fmt::Write;
     let _ = writeln!(
         out,
@@ -138,8 +138,8 @@ pub fn render_issuers(out: &mut String, directory: &super::Directory) {
         "weiche_relay_capacity_rejected_total {}",
         CAPACITY_REJECTED.load(Relaxed)
     );
-    // take a single snapshot per issuer and keep each metric family together.
-    let snapshots: Vec<_> = directory.issuers().map(|(i, s)| (i, s.pressure())).collect();
+    // take a single snapshot per worker and keep each metric family together.
+    let snapshots: Vec<_> = directory.handles().map(|(i, s)| (i, s.pressure())).collect();
     let _ = writeln!(
         out,
         "# HELP weiche_relay_issuer_info Resident relay driver and fallback status."
@@ -149,7 +149,7 @@ pub fn render_issuers(out: &mut String, directory: &super::Directory) {
         let _ = writeln!(
             out,
             r#"weiche_relay_issuer_info{{worker="{id}",driver="{}",fallback="{}"}} 1"#,
-            super::research::strategy(p.strategy),
+            super::driver_label(p.driver),
             p.fallback
         );
     }

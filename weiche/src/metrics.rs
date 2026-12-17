@@ -323,7 +323,7 @@ impl ProxyMetrics {
         let _ = writeln!(out, "# HELP weiche_ready Whether the proxy is ready to serve.");
         let _ = writeln!(out, "# TYPE weiche_ready gauge");
         let _ = writeln!(out, "weiche_ready {}", self.ready.load(Ordering::Relaxed));
-        super::traffic::render_issuers(&mut out, directory);
+        super::traffic::render_workers(&mut out, directory);
         super::traffic::render(&mut out);
         out
     }
