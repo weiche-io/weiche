@@ -75,7 +75,7 @@
       (5.4, 2.55),
       (13.6, 7.35),
       [Worker 0],
-      sub: [`compio` `io_uring` loop],
+      sub: [Stellio `io_uring` loop],
       tone: "accent",
     )
 
@@ -95,7 +95,7 @@
 
     // Folded Worker 1 .. N-1 stack
     pod-stack((5.4, 0.7), (13.46, 1.95), [Worker 1 … N-1], sub: [identical
-      isolated `compio` `io_uring` loops (`WEICHE_WORKERS`)])
+      isolated Stellio `io_uring` loops (`WEICHE_WORKERS`)])
 
     // --- Right column: Upstreams (all 3 connected) ---
     group-box((14.65, 0.4), (17.7, 8.2), [Upstreams])
@@ -220,17 +220,51 @@ proxy process.
 
 The default number of data-plane workers is the available CPU parallelism minus
 one, with a minimum of one. `WEICHE_WORKERS` overrides that count. The logging
-thread and optional Prometheus listener share the last logical CPU in the
-proxy's allowed mask. Data-plane workers are pinned in round-robin order. They
-use the full mask when the worker count equals or exceeds the number of allowed
-CPUs, and leave the last CPU for logs and metrics when there is room. Each
-worker runs a thread-local `compio` `io_uring` runtime and keeps its own:
+thread, optional Prometheus listener and optional traffic capture writer share
+the last logical CPU in the proxy's allowed mask. Data-plane workers are pinned
+in round-robin order. They use the full mask when the worker count equals or
+exceeds the number of allowed CPUs, and leave the last CPU for background tasks
+when there is room. Each worker runs a thread-local Stellio `io_uring` runtime
+and owns these resources.
 
 - Dual-stack `SO_REUSEPORT` TCP and UDP listener sockets.
 - Immutable view of the active routing table and TLS configurations.
 - Upstream connection pool (HTTP/1.1, HTTP/2, backend TLS with CA and SAN
   verification) and per-route retry state for L7 traffic, alongside direct L4
   stream and UDP datagram relays.
+
+== Stellio relay drivers and buffer pools <relay-drivers>
+
+Each worker selects a resident relay ring at startup. Worker indices modulo four
+select multishot (`bpf-multishot-drained`) at `0` and `2`, BPF splice
+(`bpf-splice-64k`) at `1` and Rust splice (`splice-4k`) at `3`. A single worker
+attempts multishot. Failed setup falls back to Rust splice. Active drivers,
+fallback status and setup errors appear in #link(
+  "../traffic/#worker-metrics",
+)[worker metrics].
+
+Each direction on the multishot driver starts with a private 4 KiB direct
+buffer. After draining a full read, it can borrow a group of eight 16 KiB
+buffers until retirement. The worker reserves two groups per eight relay slots,
+rounding up, and directions without a group keep their direct buffer. At 1024
+slots this maps 41 MiB for TCP payloads and descriptors across 256 groups, while
+resident memory depends on use.
+
+Each raw UDP or HTTP/3 listener on each worker keeps a separate pool of sixteen
+64 KiB payload buffers. HTTP/3 preserves the GRO stride, destination IP and ECN
+for Quinn, while raw UDP leaves GRO disabled. Both listeners fall back to
+readiness when buffer registration fails or the kernel rejects multishot
+`recvmsg`. Connected upstream UDP sockets use readiness and a single reply
+buffer per peer.
+
+A routed TCP or TLS passthrough connection holds a global admission permit
+through physical release. After route selection, the accepting worker first
+tries to reserve a local relay slot. If that fails, a remote worker needs both a
+free inbox entry and a relay permit before connecting upstream. When no worker
+can take the connection, `weiche_relay_capacity_rejected_total` increases.
+Existing relays remain on their owning worker through both half-closes. See
+#link("../traffic/#relay")[relay lifecycle] to inspect reservations, handoffs
+and backpressure.
 
 == HTTP/3 and cBPF Connection ID steering <steering>
 

@@ -163,6 +163,24 @@ histogram_quantile(0.95,
   change.
 - Compare `weiche_downstream_connections_active` with
   `weiche_downstream_connections_limit`. Increases in
-  `weiche_downstream_connections_rejected_total` indicate admission failures.
+  `weiche_downstream_connections_rejected_total` indicate global admission
+  failures, while `weiche_relay_capacity_rejected_total` tracks routed TCP and
+  TLS streams rejected for lack of worker relay capacity.
+- Check `weiche_relay_issuer_info`, slot gauges and completion-queue counters
+  under `weiche_relay_issuer_` to spot fallback drivers, backpressured relays or
+  deferred completion processing. These metrics are always exposed with proxy
+  metrics enabled and are documented under #link(
+    "../traffic/#worker-metrics",
+  )[worker metrics].
 - Use `weiche_http_requests_in_flight` to track concurrent work and
   `weiche_upstream_retries_total` to see how often the proxy retries requests.
+
+= Capture downstream traffic <capture>
+
+When counters and access logs are not enough to explain latency, concurrency
+bursts or TCP relay behavior, enable opt-in #link("../traffic/")[traffic
+  capture] on a Gateway. Capture writes payload-free timing and research records
+per replica without a pod rollout, and exports them as JSON lines with
+`weiche trace` and `weiche research`. See #link("../traffic/#activate")[enabling
+  and exporting capture] and #link("../traffic/#prometheus")[capture health
+  metrics] for commands, sampling trade-offs and storage retention.
