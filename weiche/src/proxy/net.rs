@@ -1,5 +1,6 @@
 //! downstream listener transports and per-worker application reports.
 mod cid;
+pub mod datagram;
 mod group;
 pub mod h3;
 pub mod quic;
@@ -12,9 +13,9 @@ use super::{
     super::ir::{Revision, Transport},
     config::{RuntimeConfig, SocketBuffers, TcpConfig},
 };
+pub use group::BoundUdp;
 use group::DatagramMode;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::UdpSocket;
 use std::{collections::BTreeSet, io, net::SocketAddr};
 use stellio::net::TcpListener;
 use tokio::sync::watch;
@@ -65,17 +66,11 @@ impl ListenerGroup {
     ) -> io::Result<BoundUdp> {
         let buffers = config.udp.buffers;
         if config.quic.enabled {
-            let (socket, reader) = self.datagrams.acquire(
-                address,
-                id,
-                self.count,
-                DatagramMode::Udp,
-                buffers,
-            )?;
-            Ok(BoundUdp { socket, reader: Some(reader) })
+            self.datagrams
+                .acquire(address, id, self.count, DatagramMode::Udp, buffers)
         } else {
             let socket = bind_socket(address, Type::DGRAM, Protocol::UDP, buffers, id)?;
-            Ok(BoundUdp { socket: socket.into(), reader: None })
+            Ok(BoundUdp::standalone(socket))
         }
     }
 
@@ -85,7 +80,7 @@ impl ListenerGroup {
         address: SocketAddr,
         id: usize,
         buffers: SocketBuffers,
-    ) -> io::Result<(UdpSocket, group::Reader)> {
+    ) -> io::Result<BoundUdp> {
         self.datagrams
             .acquire(address, id, self.count, DatagramMode::Quic, buffers)
     }
@@ -106,12 +101,6 @@ impl ListenerGroup {
             true
         });
     }
-}
-
-/// a downstream UDP socket with its optional reuseport reservation.
-pub struct BoundUdp {
-    socket: UdpSocket,
-    reader: Option<group::Reader>,
 }
 
 /// grow a buffer and request a fresh socket if the cap would shrink its default.

@@ -72,7 +72,7 @@ impl Journal {
         Err(io::Error::other("traffic file index exhausted"))
     }
 
-    /// the bounded queues absorb transient storage stalls off the issuer.
+    /// the bounded queues absorb transient storage stalls off the worker.
     fn append(&mut self, data: &[u8], research: &[u8]) -> io::Result<()> {
         self.events.write_all(data)?;
         self.metrics.write_all(research)

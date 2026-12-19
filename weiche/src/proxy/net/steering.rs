@@ -1,4 +1,4 @@
-//! reserve before opening an upstream. local and remote work carry the same ticket.
+//! reserve before opening an upstream. local and remote work carry the same relay permit.
 use super::super::{
     super::traffic::{Activity, Flow, Steering},
     admission::Permit,
@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
-use stellio::{Issuer, Ticket, net::TcpStream};
+use stellio::{Handle, RelayPermit, net::TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// shared gateway state, independent of trace sampling.
@@ -24,7 +24,7 @@ pub struct Directory {
 /// one worker owns each receiving end for its entire lifetime.
 struct Lane {
     /// absent until this worker has created its ring.
-    issuer: OnceLock<Issuer>,
+    handle: OnceLock<Handle>,
     /// only remote connections pass through this queue.
     tx: mpsc::Sender<Job>,
     /// acquired once by the target worker.
@@ -46,7 +46,7 @@ pub struct Ingress {
 /// upstream configuration and any bytes consumed during SNI routing.
 struct Transfer {
     /// the reservation travels with the socket through setup and kernel drain.
-    ticket: Ticket,
+    relay_permit: RelayPermit,
     /// selected backend for this connection.
     target: SocketAddr,
     /// immutable socket options captured at accept.
@@ -59,7 +59,7 @@ struct Transfer {
 
 /// a single transfer, with cancellation tied to the source future.
 struct Job {
-    /// owned socket unregistered from the previous issuer.
+    /// owned socket unregistered from the previous worker.
     socket: net::TcpStream,
     /// parameters for the worker that adopts the socket.
     transfer: Transfer,
@@ -74,15 +74,15 @@ impl Transfer {
             let client = client?;
             self.activity.adopted();
             client.set_nodelay(self.tcp.nodelay)?;
-            let (upstream, ticket) = stellio::time::timeout(
+            let (upstream, relay_permit) = stellio::time::timeout(
                 self.tcp.connect_timeout,
-                self.ticket.connect(self.target),
+                self.relay_permit.connect(self.target),
             )
             .await??;
             upstream.set_nodelay(self.tcp.nodelay)?;
             self.activity.stage = "prefix";
-            let ticket = ticket.write_all(&upstream, &self.prefix).await?;
-            self.activity.relay(ticket, client, upstream).await
+            let relay_permit = relay_permit.write_all(&upstream, &self.prefix).await?;
+            self.activity.relay(relay_permit, client, upstream).await
         }
         .await;
         self.activity.outcome(result)
@@ -108,7 +108,7 @@ struct Reservation<'a> {
     /// selected worker.
     owner: usize,
     /// guaranteed quota before any upstream action.
-    ticket: Ticket,
+    relay_permit: RelayPermit,
     /// reserved remote queue slot.
     inbox: Option<mpsc::Permit<'a, Job>>,
 }
@@ -120,7 +120,7 @@ impl Directory {
             .map(|_| {
                 let (tx, rx) = mpsc::channel(32);
                 Lane {
-                    issuer: OnceLock::new(),
+                    handle: OnceLock::new(),
                     tx,
                     rx: Mutex::new(Some(rx)),
                 }
@@ -130,18 +130,18 @@ impl Directory {
     }
 
     /// inspect live worker ledgers without opening any new upstream socket.
-    pub fn issuers(&self) -> impl Iterator<Item = (usize, &Issuer)> {
+    pub fn handles(&self) -> impl Iterator<Item = (usize, &Handle)> {
         self.lanes
             .iter()
             .enumerate()
-            .filter_map(|(i, l)| Some((i, l.issuer.get()?)))
+            .filter_map(|(i, l)| Some((i, l.handle.get()?)))
     }
 
     /// keep servicing remote work while the local listeners drain.
     pub fn start(&self, id: usize, stop: watch::Receiver<bool>) -> stellio::Task<()> {
         let lane = &self.lanes[id];
         let mut rx = lane.rx.lock().unwrap().take().expect("one receiver per worker");
-        lane.issuer.get_or_init(stellio::issuer);
+        lane.handle.get_or_init(Handle::current);
         stellio::spawn(async move {
             let mut running = FuturesUnordered::new();
             let stop = stopped(stop);
@@ -167,11 +167,11 @@ impl Directory {
 
     /// only a failed local reservation can cause a cross-worker handoff.
     fn reserve(&self, id: usize) -> Option<Reservation<'_>> {
-        let local = self.lanes[id].issuer.get()?;
+        let local = self.lanes[id].handle.get()?;
         let home = || {
-            local.try_reserve().map(|ticket| Reservation {
+            local.try_reserve().map(|relay_permit| Reservation {
                 owner: id,
-                ticket,
+                relay_permit,
                 inbox: None,
             })
         };
@@ -180,10 +180,10 @@ impl Directory {
         }
         let remote = |owner: usize| {
             let lane = &self.lanes[owner];
-            let issuer = lane.issuer.get()?;
+            let handle = lane.handle.get()?;
             let inbox = lane.tx.try_reserve().ok()?;
-            let ticket = issuer.try_reserve()?;
-            Some(Reservation { owner, ticket, inbox: Some(inbox) })
+            let relay_permit = handle.try_reserve()?;
+            Some(Reservation { owner, relay_permit, inbox: Some(inbox) })
         };
         match self.lanes.len() {
             1 => return None,
@@ -221,8 +221,8 @@ impl Ingress {
             dispatch_ns: None,
         };
         let (activity, release) = Activity::new(trace, steering, start);
-        let ticket = reservation.ticket.holding((release, self.permit));
-        let mut transfer = Transfer { ticket, target, tcp, prefix, activity };
+        let relay_permit = reservation.relay_permit.holding((release, self.permit));
+        let mut transfer = Transfer { relay_permit, target, tcp, prefix, activity };
         if let Some(inbox) = reservation.inbox {
             let socket = match client.into_std() {
                 Ok(socket) => socket,

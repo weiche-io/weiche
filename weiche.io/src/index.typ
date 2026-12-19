@@ -213,8 +213,9 @@
       #link("security/#permissions")[proxy permissions].]
     html.li[See how each proxy #link("architecture/#configuration")[compiles
         routes] and reloads certificates across its workers.]
-    html.li[#link("operations/#diagnose")[Diagnose failed requests] and #link(
+    html.li[#link("operations/#diagnose")[Diagnose failed requests], #link(
         "operations/#metrics",
-      )[monitor traffic with Prometheus].]
+      )[monitor metrics in Prometheus] and #link("traffic/")[capture downstream
+        traffic].]
   })
 })

@@ -1,12 +1,12 @@
 //! optional, payload-free downstream timing. only the background thread owns files.
 mod config;
 mod memory;
-pub use memory::render_issuers;
+pub use memory::render_workers;
 mod relay;
 pub use relay::{Activity, Steering};
 mod research;
 use super::proxy::{admission::Admission, net::steering::Directory};
-pub use research::strategy;
+pub use research::driver_label;
 mod storage;
 pub use config::Config;
 
@@ -57,7 +57,7 @@ codes!(Event, Open=>"open", Up=>"up", Down=>"down", UpEof=>"up_eof",
 struct Recorder {
     /// global admission counters, including unsampled traffic.
     admission: Arc<Admission>,
-    /// resident issuers and their live reservation ledgers.
+    /// resident workers and their live reservation ledgers.
     directory: Arc<Directory>,
     /// monotonic origin shared across workers.
     start: Instant,
@@ -212,7 +212,7 @@ fn directory() -> PathBuf {
 pub struct Capture {
     /// global admission counters, including unsampled traffic.
     admission: Arc<Admission>,
-    /// resident issuers and their live reservation ledgers.
+    /// resident workers and their live reservation ledgers.
     directory: Arc<Directory>,
     /// keep storage off the worker CPUs when possible.
     cpu: usize,

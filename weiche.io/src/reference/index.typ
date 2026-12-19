@@ -147,8 +147,8 @@ controller, RBAC, proxy settings and monitoring resources.
 
   [`proxy.extraEnv`],
   [`[]`],
-  [Extra variables such as `WEICHE_WORKERS`. An explicit `RUST_LOG` here takes
-    precedence over `proxy.log.level`.],
+  [Extra variables such as `WEICHE_WORKERS` or `WEICHE_TRAFFIC_DIR`. An explicit
+    `RUST_LOG` here takes precedence over `proxy.log.level`.],
 
   [`proxy.service.type`],
   [`ClusterIP`],
@@ -213,8 +213,12 @@ static allocation can produce `AddressNotUsable`.
 
 To accept source addresses from a trusted load balancer, set #link(
   "../routing/#proxy-protocol",
-)[`weiche.io/proxy-protocol: "true"`] on `Gateway.metadata.annotations`. Use
-`proxy.service.annotations` for Service settings required by the provider.
+)[`weiche.io/proxy-protocol: "true"`] on `Gateway.metadata.annotations`. To
+record opt-in downstream timing and relay telemetry on a Gateway, set #link(
+  "../traffic/#activate",
+)[`weiche.io/traffic-trace: "true"`] and optional
+`weiche.io/traffic-trace-sample-every`. Use `proxy.service.annotations` for
+Service settings required by the provider.
 
 = Prometheus and Grafana <metrics>
 
@@ -240,7 +244,9 @@ For standalone Prometheus, use the #link(
 )[Weiche scrape job] via `scrape_config_files` and set
 `monitoring.podMonitor.enabled` to `false` to avoid duplicate scrapes.
 Prometheus needs `list` and `watch` permissions on pods in the target
-namespaces. See #link("../operations/#metrics")[Operations] for example queries.
+namespaces. See #link("../operations/#metrics")[Operations] for example queries
+and #link("../traffic/#prometheus")[Traffic capture] for Stellio relay issuer
+and capture health metrics.
 
 The chart creates a ConfigMap labeled `grafana_dashboard: "1"` from the bundled
 #link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]. A Grafana
@@ -264,6 +270,11 @@ The `weiche` binary accepts one subcommand with no positional arguments.
   locally.
 - `weiche ready` — prints the local revision from `/run/weiche/ready`. The
   kubelet probe exits nonzero when this file is absent.
+- `weiche trace` — decodes complete `.wct` #link("../traffic/#timing")[timing
+    records] from the traffic capture directory and prints v1 JSON lines.
+- `weiche research` — prints complete `.wcr` #link(
+    "../traffic/#research",
+  )[research records] from the traffic capture directory as JSON lines.
 
 == Environment variables <environment>
 
@@ -276,8 +287,14 @@ The `weiche` binary accepts one subcommand with no positional arguments.
 
   [`WEICHE_WORKERS`],
   [Available CPU parallelism minus one, with a minimum of one],
-  [Positive integer overriding the number of `compio` worker threads in
+  [Positive integer overriding the number of Stellio worker threads in
     `weiche proxy`.],
+
+  [`WEICHE_TRAFFIC_DIR`],
+  [`/var/lib/weiche-traffic`],
+  [Directory for `.wct` and `.wcr` capture files used by `weiche proxy`,
+    `weiche trace` and `weiche research`. Setting it does not enable capture.
+    See #link("../traffic/#storage")[storage and retention].],
 
   [`WEICHE_METRICS_ADDR`],
   [Unset in binary, `[::]:9090` in chart],

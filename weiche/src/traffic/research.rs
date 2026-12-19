@@ -6,14 +6,14 @@ use super::{
 };
 use serde_json::json;
 use std::{collections::HashMap, fs, sync::atomic::Ordering::Relaxed, time::Duration};
-use stellio::{Strategy, host::busy_ticks};
+use stellio::{Driver, host::busy_ticks};
 
-/// stable tuning names for comparisons across runs.
-pub fn strategy(value: Strategy) -> &'static str {
-    match value {
-        Strategy::Splice => "splice-4k",
-        Strategy::BpfSplice => "bpf-splice-64k",
-        Strategy::Multishot => "bpf-multishot-drained",
+/// stable driver labels shared by traces, metrics and worker logs.
+pub fn driver_label(driver: Driver) -> &'static str {
+    match driver {
+        Driver::Splice => "splice-4k",
+        Driver::BpfSplice => "bpf-splice-64k",
+        Driver::Multishot => "bpf-multishot-drained",
     }
 }
 
@@ -66,7 +66,7 @@ pub struct Meter {
     /// previous CPU readings for this generation only.
     before: Reading,
     /// last ring publication for each worker seen in this run.
-    issuers: HashMap<usize, Totals>,
+    worker_totals: HashMap<usize, Totals>,
     /// cumulative numbers of selected opens and closes.
     active: i64,
     /// counts since the previous flush.
@@ -92,7 +92,7 @@ impl Meter {
         });
         Self {
             before: Reading::read(r),
-            issuers: HashMap::new(),
+            worker_totals: HashMap::new(),
             active: 0,
             opened: 0,
             transfers: [0; 2],
@@ -142,7 +142,7 @@ impl Meter {
             "v":2, "kind":"window", "run":run, "start_us":epoch, "t_ns":after.time.as_nanos() as u64,
             "elapsed_ns":elapsed.as_nanos() as u64, "last":last, "runtime":"stellio",
             "kernel":self.kernel, "cpu_model":self.model, "policy":"capacity",
-            "memory": memory(), "workers": snapshot(&r.directory, &mut self.issuers),
+            "memory": memory(), "workers": snapshot(&r.directory, &mut self.worker_totals),
             "sample_every":r.every.load(Relaxed),
             "host_busy_ticks":delta(after.host,self.before.host), "ticks_per_second":hz,
             "process_cpu_ns":delta(after.process,self.before.process),

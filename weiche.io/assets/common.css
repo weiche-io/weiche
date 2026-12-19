@@ -146,6 +146,14 @@ header [aria-current] { box-shadow: 0 2px var(--orange); }
   }
 }
 
+@media (max-width: 28rem) {
+  header.site-bar nav {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, max-content));
+    justify-content: space-between;
+  }
+}
+
 .home small, #contents, .breadcrumb {
   display: flex;
   align-items: center;

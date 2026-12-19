@@ -6,6 +6,7 @@ use super::{
         admission::{Admission, Permit},
     },
     BoundUdp,
+    datagram::{BATCH, Input, PAYLOAD},
 };
 use futures::{
     StreamExt,
@@ -14,40 +15,42 @@ use futures::{
 };
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
+    future::poll_fn,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
-use stellio::{net::UdpSocket, time::timeout, yield_now};
+use stellio::{
+    net::{PollSocket, Transmit, UdpSocket},
+    time::timeout,
+    yield_now,
+};
 use tokio::sync::watch;
-/// receive buffer capacity for a full datagram.
-const MAX_PACKET: usize = 65535;
 
-/// cap consecutive immediate operations so a hot socket cannot starve the issuer.
+/// cap consecutive immediate operations so a hot socket cannot starve the worker.
 async fn cooperate(budget: &mut usize) {
     *budget += 1;
-    if *budget == 32 {
+    if *budget >= 32 {
         *budget = 0;
         yield_now().await;
     }
 }
 
-/// drive the peer flows until the listener can close.
-pub async fn serve(
-    listener: BoundUdp,
-    routes: watch::Receiver<Arc<StreamRoute>>,
-    admission: Arc<Admission>,
-    idle: Duration,
-) -> io::Result<()> {
-    let socket = UdpSocket::from_std(listener.socket)?;
-    let result = forward(&socket, routes, admission, idle).await;
-    // a replacement QUIC group must not overlap a cancelled receive.
-    socket.close().await;
-    drop(listener.reader);
-    result
+/// wait for one batch, or read one packet into reusable fallback storage.
+async fn receive(
+    input: &mut Input,
+    fallback: &mut Vec<u8>,
+) -> io::Result<Option<(usize, SocketAddr)>> {
+    poll_fn(|cx| {
+        input.poll_recv(cx, |socket| {
+            fallback.resize(PAYLOAD, 0);
+            socket.recv_from(fallback)
+        })
+    })
+    .await
 }
 
 /// upstream socket and idle accounting for one downstream peer.
@@ -83,14 +86,56 @@ impl Flow {
             _permit: permit,
         })
     }
+
+    /// send consecutive packets on the same connected upstream socket.
+    async fn send(
+        &self,
+        batch: &[Transmit<'_>],
+        routes: &watch::Receiver<Arc<StreamRoute>>,
+    ) {
+        let mut pending = batch;
+        while !pending.is_empty() {
+            // the watch thread can revoke a target during admission or a partial send.
+            match routes.has_changed() {
+                Err(_) => return,
+                Ok(true) if !routes.borrow().targets().any(|t| t == self.target) => {
+                    return;
+                }
+                _ => {}
+            }
+            // record each client datagram before any wait, once across partial sends.
+            if pending.len() == batch.len() {
+                for packet in batch {
+                    self.trace.record(Event::Up, packet.payload.len());
+                }
+            }
+            let result = if let [one] = pending {
+                // an empty payload is one datagram, even when send returns zero.
+                self.upstream.send(one.payload).await.map(|_| 1)
+            } else {
+                self.upstream.send_batch(pending).await
+            };
+            // sendmmsg commits a prefix. on error drop only the failed packet,
+            // allowing the remaining datagrams to proceed on the same flow.
+            let advance = match result {
+                Ok(sent) => {
+                    self.active.set(Instant::now());
+                    sent
+                }
+                Err(_) => 1,
+            };
+            pending = &pending[advance..];
+        }
+    }
+
     /// receive independently of the client's next packet, including multi-datagram replies.
     async fn replies(
         self: Rc<Self>,
-        socket: &UdpSocket,
+        mut socket: PollSocket<BoundUdp>,
         peer: SocketAddr,
         idle: Duration,
     ) -> SocketAddr {
-        let mut packet = vec![0; MAX_PACKET];
+        let mut packet = vec![0; PAYLOAD];
         let mut budget = 0;
         loop {
             cooperate(&mut budget).await;
@@ -105,7 +150,11 @@ impl Flow {
                 Err(_) => continue,
             };
             // a zero-length datagram is a valid reply.
-            let Ok(bytes) = socket.send_to(&packet[..len], peer).await else {
+            let Ok(bytes) = poll_fn(|cx| {
+                socket.poll_write(cx, |bound| bound.socket.send_to(&packet[..len], peer))
+            })
+            .await
+            else {
                 break;
             };
             self.trace.record(Event::Down, bytes);
@@ -116,19 +165,21 @@ impl Flow {
 }
 
 /// serve UDP flows for one bound datagram socket until routes close.
-async fn forward(
-    socket: &UdpSocket,
+pub async fn serve(
+    listener: BoundUdp,
     mut routes: watch::Receiver<Arc<StreamRoute>>,
     admission: Arc<Admission>,
     idle: Duration,
 ) -> io::Result<()> {
+    // raw UDP leaves GRO disabled so one selected frame is one routing decision.
+    let mut input = Input::new(listener)?;
+    let mut fallback = Vec::new();
     let mut flows = HashMap::<SocketAddr, (Rc<Flow>, AbortHandle)>::new();
     let mut replies = FuturesUnordered::new();
-    let mut packet = vec![0; MAX_PACKET];
     let mut budget = 0;
     loop {
         cooperate(&mut budget).await;
-        let (len, peer) = tokio::select! {
+        let single = tokio::select! {
             biased;
             changed = routes.changed() => {
                 if changed.is_err() { return Ok(()) }
@@ -147,37 +198,48 @@ async fn forward(
                 }
                 continue;
             }
-            packet = socket.recv_from(&mut packet) => packet?,
+            packet = receive(&mut input, &mut fallback) => packet?,
         };
-        // invalid backends drop their weighted share of every peer's packets.
-        // packets admitted to an established flow keep its upstream socket.
-        let target = routes.borrow().select();
-        if let Some(target) = target {
-            if let std::collections::hash_map::Entry::Vacant(entry) = flows.entry(peer)
-                && let Some(permit) = admission.acquire()
-                && let Ok(flow) = Flow::connect(target, permit)
-            {
-                let flow = Rc::new(flow);
-                let (reply, abort) = abortable(flow.clone().replies(socket, peer, idle));
-                replies.push(reply);
-                entry.insert((flow, abort));
-            }
-            if let Some((flow, _)) = flows.get(&peer)
-                && match routes.has_changed() {
-                    Ok(false) => true,
-                    // the watch thread can revoke a target during admission.
-                    Ok(true) => {
-                        routes.borrow().targets().any(|target| target == flow.target)
-                    }
-                    Err(_) => false,
+        // charge the entire batch against the cooperative scheduling budget.
+        budget += input.frames.len().saturating_sub(1);
+        let single = single.map(|(len, peer)| (peer, &fallback[..len]));
+        let frames = input
+            .frames
+            .iter()
+            // a partial payload cannot be forwarded as a complete datagram.
+            .filter(|frame| !frame.truncated)
+            .map(|frame| (frame.peer, frame.payload()));
+        let mut packets = single.into_iter().chain(frames).peekable();
+        let mut batch =
+            [Transmit { peer: None, payload: &[], segment_size: None }; BATCH];
+        while let Some((peer, payload)) = packets.next() {
+            // invalid backends drop their weighted share even on established flows.
+            let Some(target) = routes.borrow().select() else { continue };
+            let (flow, _) = match flows.entry(peer) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let Some(permit) = admission.acquire() else { continue };
+                    let Ok(flow) = Flow::connect(target, permit) else { continue };
+                    let flow = Rc::new(flow);
+                    let (reply, abort) =
+                        abortable(flow.clone().replies(input.writer(), peer, idle));
+                    replies.push(reply);
+                    entry.insert((flow, abort))
                 }
+            };
+            // keep the peer's existing upstream and preserve arrival order.
+            batch[0].payload = payload;
+            let mut count = 1;
+            while count < BATCH
+                && let Some((_, next)) = packets.next_if(|(addr, _)| *addr == peer)
             {
-                // zero-length UDP packets remain data events, never EOF.
-                flow.trace.record(Event::Up, len);
-                if flow.upstream.send(&packet[..len]).await.is_ok() {
-                    flow.active.set(Instant::now());
+                if routes.borrow().select().is_some() {
+                    batch[count].payload = next;
+                    count += 1;
                 }
             }
+            flow.send(&batch[..count], &routes).await;
         }
+        input.frames.clear();
     }
 }
