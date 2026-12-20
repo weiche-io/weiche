@@ -13,7 +13,6 @@ use super::super::{
 };
 use super::{ProxyService, RequestBody, access::Access, timing::MeasuredBody};
 use futures::{FutureExt, stream};
-use http::Method;
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::server::conn::auto::Builder;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
@@ -153,7 +152,6 @@ impl Worker {
         let service = service_fn(|request| {
             let version = request.version();
             let metric = self.server.service.measure(version);
-            let head = request.method() == Method::HEAD;
             let mut access = Access::start(peer, &request);
             let service = self.server.service.clone();
             let listener = listener.clone();
@@ -177,8 +175,6 @@ impl Worker {
                 Ok::<_, std::convert::Infallible>(MeasuredBody::wrap(
                     exchange.response,
                     metric,
-                    version,
-                    head,
                 ))
             }
         });

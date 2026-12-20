@@ -69,10 +69,9 @@ pub fn request_headers(
     Ok((authority, trailers))
 }
 
-/// apply backend and rule filters before restoring downstream framing and CORS headers.
-pub fn response(exchange: &mut Exchange, version: Version, selection: Selection) {
+/// apply backend and rule filters before restoring upgrade and CORS headers.
+pub fn response(exchange: &mut Exchange, selection: Selection) {
     let response = &mut exchange.response;
-    *response.version_mut() = version;
     let headers = response.headers_mut();
     let backend_changes = selection
         .backend
@@ -82,11 +81,6 @@ pub fn response(exchange: &mut Exchange, version: Version, selection: Selection)
         modify(headers, backend_changes);
         modify(headers, &selection.rule.response_headers);
         strip_hop_headers(headers);
-    }
-    if !matches!(version, Version::HTTP_2 | Version::HTTP_3)
-        && headers.contains_key(header::TRAILER)
-    {
-        headers.remove(header::CONTENT_LENGTH);
     }
     if let Some(tunnel) = &exchange.tunnel {
         tunnel.restore(headers);

@@ -21,7 +21,7 @@ use super::{
 };
 use access::Access;
 pub use body::{RequestBody, ResponseBody};
-use http::{HeaderValue, Request, StatusCode, Version, header, uri::Authority};
+use http::{HeaderValue, Method, Request, StatusCode, Version, header, uri::Authority};
 use router::{Hosts, Router, Selection};
 use std::{
     cell::RefCell,
@@ -218,7 +218,8 @@ impl ProxyService {
     ) -> Exchange {
         let start = Instant::now();
         let version = request.version();
-        let advertise = |mut exchange: Exchange| {
+        let head = request.method() == Method::HEAD;
+        let finish = |mut exchange: Exchange, selection: Option<Selection>| {
             if listener.tls
                 && version != Version::HTTP_3
                 && let Some((active, value)) =
@@ -231,17 +232,21 @@ impl ProxyService {
                     .entry(header::ALT_SVC)
                     .or_insert_with(|| value.clone());
             }
+            if let Some(selection) = selection {
+                filter::response(&mut exchange, selection);
+            }
+            wire::prepare_response(&mut exchange.response, version, head);
             exchange
         };
-        if request.method() == http::Method::CONNECT
+        if request.method() == Method::CONNECT
             || (version == Version::HTTP_3
                 && request.headers().contains_key(header::UPGRADE))
         {
-            return advertise(ProxyError::UnsupportedUpgrade.response(false));
+            return finish(ProxyError::UnsupportedUpgrade.response(false), None);
         }
         let authority = match normalize_authority(&mut request) {
             Ok(authority) => authority,
-            Err(error) => return advertise(error.response(false)),
+            Err(error) => return finish(error.response(false), None),
         };
         join_cookies(request.headers_mut());
         let grpc = is_grpc(&request);
@@ -254,7 +259,7 @@ impl ProxyService {
             grpc,
         ) {
             Ok(selection) => selection,
-            Err(error) => return advertise(error.response(grpc)),
+            Err(error) => return finish(error.response(grpc), None),
         };
         let exchange = if selection.cors.as_ref().is_some_and(|c| c.preflight) {
             Exchange::local(StatusCode::NO_CONTENT, "")
@@ -263,9 +268,7 @@ impl ProxyService {
                 .await
                 .unwrap_or_else(|error| error.response(selection.grpc))
         };
-        let mut exchange = advertise(exchange);
-        filter::response(&mut exchange, version, selection);
-        exchange
+        finish(exchange, Some(selection))
     }
 
     /// apply the selected filters and forward on the chosen endpoint generation.

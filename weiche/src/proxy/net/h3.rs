@@ -19,7 +19,7 @@ use h3::{
     error::{Code, ConnectionError},
     server::{RequestResolver, RequestStream},
 };
-use http::{Method, Response, StatusCode};
+use http::Response;
 use http_body_util::BodyExt;
 use quinn::Connection;
 use std::{net::SocketAddr, time::Duration};
@@ -106,7 +106,6 @@ async fn request(
             return Ok(());
         }
     };
-    let head = req.method() == Method::HEAD;
     let metric = service.measure(req.version());
     let (mut send, recv) = stream.split();
     let (upload, malformed) = Upload::new(recv, length, trace.clone());
@@ -119,7 +118,7 @@ async fn request(
         if let Some(access) = access {
             access.responded(status);
         }
-        let write = respond(&mut send, reply.response, head, trace);
+        let write = respond(&mut send, reply.response, trace);
         match reply.deadline {
             Some(end) => timeout_at(end, write).await?,
             None => write.await,
@@ -145,17 +144,13 @@ async fn request(
 async fn respond<S: h3::quic::SendStream<Bytes>>(
     send: &mut RequestStream<S, Bytes>,
     response: Response<ResponseBody>,
-    head: bool,
     trace: &Flow,
 ) -> anyhow::Result<()> {
     let (mut parts, mut body) = response.into_parts();
     strip_hop_headers(&mut parts.headers);
-    let has_body = !head
-        && !parts.status.is_informational()
-        && !matches!(parts.status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
     send.send_response(Response::from_parts(parts, ())).await?;
     trace.record(Event::Response, 0);
-    while has_body && let Some(frame) = body.frame().await {
+    while let Some(frame) = body.frame().await {
         match frame?.into_data() {
             Ok(data) if !data.is_empty() => {
                 let n = data.len();

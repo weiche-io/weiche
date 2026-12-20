@@ -4,12 +4,14 @@ use super::super::{
     super::ir::{ClusterSpec, Protocol},
     up::Exchange,
 };
-use super::RequestBody;
+use super::{RequestBody, ResponseBody};
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, Version, header,
+    HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version,
+    header,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
+use hyper::body::Body;
 use std::{io, net::SocketAddr};
 
 /// errors mapped to local HTTP responses.
@@ -230,11 +232,7 @@ pub fn prepare_request(
                     _ => false,
                 };
             if chunked {
-                headers.remove(header::CONTENT_LENGTH);
-                headers.insert(
-                    header::TRANSFER_ENCODING,
-                    HeaderValue::from_static("chunked"),
-                );
+                set_chunked(headers);
             }
         }
         Protocol::Http2 => {
@@ -250,6 +248,43 @@ pub fn prepare_request(
     }
     request.uri = Uri::from_parts(uri).map_err(|_| ProxyError::InvalidTarget)?;
     Ok(())
+}
+
+/// transfer coding and content length are mutually exclusive (RFC 9112 §6.2).
+fn set_chunked(headers: &mut HeaderMap) {
+    headers.remove(header::CONTENT_LENGTH);
+    headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+}
+
+/// choose downstream framing after all response filters, including for local errors.
+pub fn prepare_response(
+    response: &mut Response<ResponseBody>,
+    version: Version,
+    head: bool,
+) {
+    *response.version_mut() = version;
+    let status = response.status();
+    let no_length = status.is_informational() || status == StatusCode::NO_CONTENT;
+    if no_length || head || status == StatusCode::NOT_MODIFIED {
+        // HEAD and 304 can describe the representation length (RFC 9110 §8.6).
+        if no_length {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+        } else if head
+            && let ResponseBody::Full(body) = response.body()
+            && let Some(len @ 1..) = body.size_hint().exact()
+        {
+            response.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+        }
+        // end the stream at the headers even when the codec has no request method.
+        *response.body_mut() = ResponseBody::Full(Default::default());
+    } else if version == Version::HTTP_11
+        && response.headers().contains_key(header::TRAILER)
+        && !response.body().is_end_stream()
+    {
+        // hyper can infer a fixed length even after removing Content-Length.
+        // HTTP/1.1 needs chunked encoding to carry the trailing section.
+        set_chunked(response.headers_mut());
+    }
 }
 
 /// visit comma-separated header tokens in wire order, skipping non-text field lines.

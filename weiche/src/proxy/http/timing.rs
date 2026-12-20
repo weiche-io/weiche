@@ -2,7 +2,7 @@
 use super::super::super::metrics::RequestGuard;
 use super::ResponseBody;
 use bytes::{Buf, Bytes};
-use http::{Response, StatusCode, Version};
+use http::{Response, StatusCode};
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
     cell::Cell,
@@ -19,8 +19,6 @@ pub struct MeasuredBody {
     metric: Option<RequestGuard>,
     /// downstream status reported when framing finishes.
     status: StatusCode,
-    /// whether HTTP/1 suppresses the payload while keeping the original size hint.
-    headers_only: bool,
     /// whether Hyper observed a terminal signal that carries no data buffer.
     terminal: Cell<bool>,
 }
@@ -30,19 +28,12 @@ impl MeasuredBody {
     pub fn wrap(
         response: Response<ResponseBody>,
         metric: RequestGuard,
-        version: Version,
-        head: bool,
     ) -> Response<Self> {
         let status = response.status();
-        let headers_only = version != Version::HTTP_2
-            && (head
-                || status.is_informational()
-                || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED));
         response.map(|body| Self {
             body,
             metric: Some(metric),
             status,
-            headers_only,
             terminal: Cell::new(false),
         })
     }
@@ -86,13 +77,13 @@ impl Body for MeasuredBody {
     /// observe header-only responses and empty final frames when Hyper encodes them.
     fn is_end_stream(&self) -> bool {
         let end = self.body.is_end_stream();
-        if end || self.headers_only {
+        if end {
             self.terminal.set(true);
         }
         end
     }
 
-    /// preserve content lengths, including representation lengths on HEAD.
+    /// preserve the original size hint.
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
     }
