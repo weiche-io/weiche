@@ -5,7 +5,10 @@ use super::{
 };
 use bytes::{Buf, Bytes};
 use futures::FutureExt;
-use h3::{error::Code, server::RequestStream};
+use h3::{
+    error::{Code, StreamError},
+    server::RequestStream,
+};
 use h3_quinn::RecvStream;
 use http::HeaderMap;
 use http_body_util::BodyExt;
@@ -16,6 +19,17 @@ use std::{
     task::{Context, Poll, ready},
 };
 use tokio::sync::oneshot;
+
+/// malformed fields decoded by h3 require the same stream reset as a bad
+/// content length, even when the first read reaches trailers (RFC 9114 §4.1.2).
+fn receive_error(error: StreamError) -> io::Error {
+    match error {
+        StreamError::StreamError { code: Code::H3_MESSAGE_ERROR, .. } => {
+            io::Error::new(io::ErrorKind::InvalidData, error)
+        }
+        _ => io::Error::other(error),
+    }
+}
 
 /// receive half of a request that still has frames to deliver.
 struct Receiving {
@@ -36,13 +50,9 @@ impl Receiving {
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
         let Some(length) = &mut self.data else { return Poll::Ready(Ok(None)) };
         while let Some(mut chunk) =
-            ready!(self.stream.poll_recv_data(cx)).map_err(io::Error::other)?
+            ready!(self.stream.poll_recv_data(cx)).map_err(receive_error)?
         {
             let size = chunk.remaining();
-            // empty DATA frames do not determine whether the request has content.
-            if size == 0 {
-                continue;
-            }
             length.consume(size)?;
             self.trace.record(Event::Up, size);
             let data = chunk.copy_to_bytes(size);
@@ -140,7 +150,7 @@ impl Body for Upload {
         let terminal = match ready!(receiving.poll_data(cx)) {
             Ok(Some(data)) => return Poll::Ready(Some(Ok(Frame::data(data)))),
             Ok(None) => ready!(receiving.stream.poll_recv_trailers(cx))
-                .map_err(io::Error::other)
+                .map_err(receive_error)
                 .and_then(|trailers| trailers.map(fields::trailers).transpose()),
             Err(error) => Err(error),
         };
