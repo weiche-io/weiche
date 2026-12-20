@@ -22,6 +22,8 @@ pub enum ProxyError {
     UnsupportedUpgrade,
     /// missing, ambiguous or malformed request authority.
     InvalidHost,
+    /// the diagnostic hop count was ambiguous or not a decimal integer.
+    InvalidMaxForwards,
     /// no HTTPS listener on this binding matches the request authority.
     NoHttpsListener,
     /// the authority selects a different listener from the TLS handshake.
@@ -89,6 +91,7 @@ impl ProxyError {
                 "a valid, consistent Host or :authority is required\n",
                 None,
             ),
+            Self::InvalidMaxForwards => (S::BAD_REQUEST, "invalid Max-Forwards\n", None),
             Self::NoHttpsListener => (S::NOT_FOUND, "no matching HTTPS listener\n", None),
             Self::Misdirected => (S::MISDIRECTED_REQUEST, "misdirected request\n", None),
             Self::NoRoute => (S::NOT_FOUND, "no matching HTTPRoute\n", Some("12")),

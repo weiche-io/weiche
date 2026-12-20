@@ -3,6 +3,7 @@ pub mod access;
 mod body;
 mod cors;
 mod filter;
+mod hops;
 mod replay;
 mod retry;
 mod router;
@@ -281,6 +282,10 @@ impl ProxyService {
         selection: &Selection,
         mut access: Option<&mut Access>,
     ) -> Result<Exchange, ProxyError> {
+        let limit = hops::max_forwards(&request)?;
+        if limit == Some(0) {
+            return Ok(hops::respond(&request));
+        }
         let rule = &selection.rule;
         let backend = selection.backend.as_ref();
         if let Some(r) =
@@ -307,6 +312,7 @@ impl ProxyService {
             rule,
             filters,
         )?;
+        hops::forward(&mut request, limit);
         let path = filters
             .path
             .as_ref()

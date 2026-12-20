@@ -23,8 +23,8 @@ pub struct Exchange {
 
 impl Exchange {
     /// complete a local response without an upstream transport or attempt deadline.
-    pub fn local(status: StatusCode, text: &'static str) -> Self {
-        let body = Full::new(Bytes::from_static(text.as_bytes()));
+    pub fn local(status: StatusCode, content: impl Into<Bytes>) -> Self {
+        let body = Full::new(content.into());
         let mut response = Response::new(ResponseBody::Full(body));
         *response.status_mut() = status;
         Self { response, tunnel: None, deadline: None }
