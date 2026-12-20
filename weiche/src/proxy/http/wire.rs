@@ -4,7 +4,7 @@ use super::super::{
     super::ir::{ClusterSpec, Protocol},
     up::Exchange,
 };
-use super::{RequestBody, ResponseBody};
+use super::{RequestBody, ResponseBody, Selection};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version,
     header,
@@ -199,15 +199,16 @@ pub fn normalize_authority<B>(request: &mut Request<B>) -> Result<Authority, Pro
 }
 
 /// encode the filtered authority and path for the selected upstream protocol.
-pub fn prepare_request(
+pub async fn prepare_request(
     (request, body): (&mut Parts, &mut RequestBody),
     authority: Authority,
     backend: &ClusterSpec,
     downstream_tls: bool,
-    grpc: bool,
+    selection: &Selection,
     trailers: bool,
     path: Option<PathAndQuery>,
 ) -> Result<(), ProxyError> {
+    let grpc = selection.grpc;
     let headers = &mut request.headers;
     if trailers || grpc {
         headers.insert(header::TE, HeaderValue::from_static("trailers"));
@@ -225,11 +226,21 @@ pub fn prepare_request(
             if trailers {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
             }
-            // HTTP/1.1 needs chunked framing for trailers and unbounded HTTP/3 bodies.
+            // hyper assumes GET and HEAD have no body for an unknown length.
+            // frame every open, unsized stream explicitly (RFC 9112 §6.3).
             let chunked = headers.contains_key(header::TRAILER)
                 || match body {
-                    RequestBody::Http3(upload) => !upload.use_content_length(headers),
-                    _ => false,
+                    RequestBody::Http3(upload) => {
+                        // waiting for a split QUIC FIN counts against the request budget.
+                        let budget = selection.budget;
+                        budget
+                            .dispatch(budget.attempt(), async {
+                                Ok(upload.needs_chunked(&request.method, headers).await)
+                            })
+                            .await
+                            .map_err(|_| ProxyError::Timeout)?
+                    }
+                    _ => !body.is_end_stream() && body.size_hint().exact().is_none(),
                 };
             if chunked {
                 set_chunked(headers);

@@ -318,10 +318,11 @@ impl ProxyService {
             authority,
             &cluster.spec,
             listener.tls,
-            selection.grpc,
+            selection,
             trailers,
             path,
-        )?;
+        )
+        .await?;
         if let Some(upgrade) = &upgrade {
             upgrade.restore(&mut request.headers);
         }

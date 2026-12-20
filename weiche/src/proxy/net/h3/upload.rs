@@ -6,7 +6,8 @@ use super::{
 use bytes::{Buf, Bytes};
 use h3::{error::Code, server::RequestStream};
 use h3_quinn::RecvStream;
-use http::{HeaderMap, header};
+use http::{HeaderMap, HeaderValue, Method, header};
+use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
 use std::{
     io,
@@ -37,6 +38,10 @@ impl Receiving {
             ready!(self.stream.poll_recv_data(cx)).map_err(io::Error::other)?
         {
             let size = chunk.remaining();
+            // empty DATA frames do not determine whether the request has content.
+            if size == 0 {
+                continue;
+            }
             length.consume(size)?;
             self.trace.record(Event::Up, size);
             let data = chunk.copy_to_bytes(size);
@@ -45,9 +50,7 @@ impl Receiving {
             if let Some(last) = &mut self.last
                 && length.remaining() == Some(0)
             {
-                if !data.is_empty() {
-                    *last = data;
-                }
+                *last = data;
                 continue;
             }
             return Poll::Ready(Ok(Some(data)));
@@ -62,6 +65,8 @@ impl Receiving {
 pub struct Upload {
     /// keep the QUIC stream out of the shared request body's inline storage.
     receiving: Option<Box<Receiving>>,
+    /// first frame, if checking for FIN encountered DATA or trailers instead.
+    first: Option<io::Result<Frame<Bytes>>>,
 }
 
 impl Upload {
@@ -79,21 +84,42 @@ impl Upload {
             last: None,
             reject,
         };
-        (Self { receiving: Some(Box::new(receiving)) }, malformed)
+        (Self { receiving: Some(Box::new(receiving)), first: None }, malformed)
     }
 
-    /// prefer a known length for HTTP/1.1 backends (RFC 9112 §6.3).
-    pub fn use_content_length(&mut self, headers: &mut HeaderMap) -> bool {
+    /// distinguish an empty HTTP/3 request from an upload before writing HTTP/1.1.
+    pub async fn needs_chunked(
+        &mut self,
+        method: &Method,
+        headers: &mut HeaderMap,
+    ) -> bool {
         let receiving = self.receiving.as_mut().expect("undispatched HTTP/3 upload");
-        // a zero length would let hyper skip polling for the peer's FIN entirely.
+        let length = receiving.data.as_ref().and_then(ContentLength::remaining);
         // only the original length is authoritative, even after header filters.
-        if headers.contains_key(header::CONTENT_LENGTH)
-            && let Some(length @ 1..) =
-                receiving.data.as_ref().and_then(ContentLength::remaining)
-        {
+        if let Some(length @ 1..) = length {
+            if !headers.contains_key(header::CONTENT_LENGTH) {
+                return true;
+            }
             headers.insert(header::CONTENT_LENGTH, length.into());
             receiving.last = Some(Bytes::new());
+            return false;
+        }
+        // do not delay an open upload or a client waiting for 100 Continue.
+        if headers.contains_key(header::EXPECT)
+            || (length.is_none() && !matches!(*method, Method::GET | Method::HEAD))
+        {
             return true;
+        }
+        // HTTP/3 has no END_STREAM flag on HEADERS. only a validated FIN lets
+        // hyper skip polling the upload, even when Content-Length is zero.
+        self.first = self.frame().await;
+        if self.first.is_some() {
+            return true;
+        }
+        if length == Some(0) && headers.contains_key(header::CONTENT_LENGTH) {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        } else {
+            headers.remove(header::CONTENT_LENGTH);
         }
         false
     }
@@ -117,6 +143,9 @@ impl Body for Upload {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if let Some(frame) = self.first.take() {
+            return Poll::Ready(Some(frame));
+        }
         let Some(receiving) = &mut self.receiving else { return Poll::Ready(None) };
         let terminal = match ready!(receiving.poll_data(cx)) {
             Ok(Some(data)) => return Poll::Ready(Some(Ok(Frame::data(data)))),
@@ -147,6 +176,6 @@ impl Body for Upload {
 
     /// report completion after trailers, EOF or an error.
     fn is_end_stream(&self) -> bool {
-        self.receiving.is_none()
+        self.first.is_none() && self.receiving.is_none()
     }
 }
