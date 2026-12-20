@@ -66,7 +66,7 @@ pub struct Upload {
     /// keep the QUIC stream out of the shared request body's inline storage.
     receiving: Option<Box<Receiving>>,
     /// first frame, if checking for FIN encountered DATA or trailers instead.
-    first: Option<io::Result<Frame<Bytes>>>,
+    first: Option<Frame<Bytes>>,
 }
 
 impl Upload {
@@ -92,36 +92,36 @@ impl Upload {
         &mut self,
         method: &Method,
         headers: &mut HeaderMap,
-    ) -> bool {
+    ) -> io::Result<bool> {
         let receiving = self.receiving.as_mut().expect("undispatched HTTP/3 upload");
         let length = receiving.data.as_ref().and_then(ContentLength::remaining);
         // only the original length is authoritative, even after header filters.
         if let Some(length @ 1..) = length {
             if !headers.contains_key(header::CONTENT_LENGTH) {
-                return true;
+                return Ok(true);
             }
             headers.insert(header::CONTENT_LENGTH, length.into());
             receiving.last = Some(Bytes::new());
-            return false;
+            return Ok(false);
         }
         // do not delay an open upload or a client waiting for 100 Continue.
         if headers.contains_key(header::EXPECT)
             || (length.is_none() && !matches!(*method, Method::GET | Method::HEAD))
         {
-            return true;
+            return Ok(true);
         }
         // HTTP/3 has no END_STREAM flag on HEADERS. only a validated FIN lets
         // hyper skip polling the upload, even when Content-Length is zero.
-        self.first = self.frame().await;
+        self.first = self.frame().await.transpose()?;
         if self.first.is_some() {
-            return true;
+            return Ok(true);
         }
         if length == Some(0) && headers.contains_key(header::CONTENT_LENGTH) {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         } else {
             headers.remove(header::CONTENT_LENGTH);
         }
-        false
+        Ok(false)
     }
 }
 
@@ -144,7 +144,7 @@ impl Body for Upload {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         if let Some(frame) = self.first.take() {
-            return Poll::Ready(Some(frame));
+            return Poll::Ready(Some(Ok(frame)));
         }
         let Some(receiving) = &mut self.receiving else { return Poll::Ready(None) };
         let terminal = match ready!(receiving.poll_data(cx)) {

@@ -14,7 +14,7 @@ use super::super::{
 };
 use bytes::Bytes;
 use fields::ContentLength;
-use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, TryFutureExt, stream::FuturesUnordered};
 use h3::{
     error::{Code, ConnectionError},
     server::{RequestResolver, RequestStream},
@@ -110,10 +110,18 @@ async fn request(
     let (mut send, recv) = stream.split();
     let (upload, malformed) = Upload::new(recv, length, trace.clone());
     let req = req.map(|()| RequestBody::Http3(upload));
+    // preparing a request can detect a length mismatch and return an error
+    // in the same poll. check again before committing any response headers.
+    let mut malformed = malformed.fuse();
+    let reply = tokio::select! {
+        biased;
+        Ok(()) = &mut malformed => {
+            send.stop_stream(Code::H3_MESSAGE_ERROR);
+            return Ok(());
+        }
+        reply = service.call(binding, Some(tls_listener), peer, req, access.as_mut()) => reply,
+    };
     let exchange = async {
-        let reply = service
-            .call(binding, Some(tls_listener), peer, req, access.as_mut())
-            .await;
         let status = reply.response.status();
         if let Some(access) = access {
             access.responded(status);

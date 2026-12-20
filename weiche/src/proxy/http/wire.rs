@@ -2,9 +2,9 @@
 use super::super::super::log;
 use super::super::{
     super::ir::{ClusterSpec, Protocol},
-    up::Exchange,
+    up::{Deadlines, Exchange},
 };
-use super::{RequestBody, ResponseBody, Selection};
+use super::{RequestBody, ResponseBody};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version,
     header,
@@ -24,6 +24,8 @@ pub enum ProxyError {
     InvalidHost,
     /// the diagnostic hop count was ambiguous or not a decimal integer.
     InvalidMaxForwards,
+    /// the peer failed while determining the upload framing.
+    InvalidBody,
     /// no HTTPS listener on this binding matches the request authority.
     NoHttpsListener,
     /// the authority selects a different listener from the TLS handshake.
@@ -92,6 +94,7 @@ impl ProxyError {
                 None,
             ),
             Self::InvalidMaxForwards => (S::BAD_REQUEST, "invalid Max-Forwards\n", None),
+            Self::InvalidBody => (S::BAD_REQUEST, "invalid request body\n", None),
             Self::NoHttpsListener => (S::NOT_FOUND, "no matching HTTPS listener\n", None),
             Self::Misdirected => (S::MISDIRECTED_REQUEST, "misdirected request\n", None),
             Self::NoRoute => (S::NOT_FOUND, "no matching HTTPRoute\n", Some("12")),
@@ -202,16 +205,15 @@ pub fn normalize_authority<B>(request: &mut Request<B>) -> Result<Authority, Pro
 }
 
 /// encode the filtered authority and path for the selected upstream protocol.
-pub async fn prepare_request(
-    (request, body): (&mut Parts, &mut RequestBody),
+pub fn prepare_request(
+    request: &mut Parts,
     authority: Authority,
     backend: &ClusterSpec,
     downstream_tls: bool,
-    selection: &Selection,
+    grpc: bool,
     trailers: bool,
     path: Option<PathAndQuery>,
 ) -> Result<(), ProxyError> {
-    let grpc = selection.grpc;
     let headers = &mut request.headers;
     if trailers || grpc {
         headers.insert(header::TE, HeaderValue::from_static("trailers"));
@@ -229,25 +231,6 @@ pub async fn prepare_request(
             if trailers {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
             }
-            // hyper assumes GET and HEAD have no body for an unknown length.
-            // frame every open, unsized stream explicitly (RFC 9112 §6.3).
-            let chunked = headers.contains_key(header::TRAILER)
-                || match body {
-                    RequestBody::Http3(upload) => {
-                        // waiting for a split QUIC FIN counts against the request budget.
-                        let budget = selection.budget;
-                        budget
-                            .dispatch(budget.attempt(), async {
-                                Ok(upload.needs_chunked(&request.method, headers).await)
-                            })
-                            .await
-                            .map_err(|_| ProxyError::Timeout)?
-                    }
-                    _ => !body.is_end_stream() && body.size_hint().exact().is_none(),
-                };
-            if chunked {
-                set_chunked(headers);
-            }
         }
         Protocol::Http2 => {
             request.version = Version::HTTP_2;
@@ -261,6 +244,34 @@ pub async fn prepare_request(
         }
     }
     request.uri = Uri::from_parts(uri).map_err(|_| ProxyError::InvalidTarget)?;
+    Ok(())
+}
+
+/// explicitly frame HTTP/1.1 uploads, including unsized GET and HEAD (RFC 9112 §6.3).
+pub async fn frame_upload(
+    request: &mut Parts,
+    body: &mut RequestBody,
+    budget: Deadlines,
+) -> Result<(), ProxyError> {
+    let headers = &mut request.headers;
+    let chunked = if headers.contains_key(header::TRAILER) {
+        true
+    } else if let RequestBody::Http3(upload) = body {
+        // waiting for a split QUIC FIN counts against the request budget.
+        budget
+            .dispatch(budget.attempt(), async {
+                Ok(upload.needs_chunked(&request.method, headers).await)
+            })
+            .await
+            .map_err(|_| ProxyError::Timeout)?
+            .map_err(|_| ProxyError::InvalidBody)?
+    } else {
+        // hyper would otherwise assume an unsized GET or HEAD has no body.
+        !body.is_end_stream() && body.size_hint().exact().is_none()
+    };
+    if chunked {
+        set_chunked(headers);
+    }
     Ok(())
 }
 

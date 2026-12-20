@@ -320,15 +320,17 @@ impl ProxyService {
             .map(|p| filter::apply(p, &request.uri))
             .transpose()?;
         prepare_request(
-            (&mut request, &mut body),
+            &mut request,
             authority,
             &cluster.spec,
             listener.tls,
-            selection,
+            selection.grpc,
             trailers,
             path,
-        )
-        .await?;
+        )?;
+        if request.version == Version::HTTP_11 {
+            wire::frame_upload(&mut request, &mut body, selection.budget).await?;
+        }
         if let Some(upgrade) = &upgrade {
             upgrade.restore(&mut request.headers);
         }
