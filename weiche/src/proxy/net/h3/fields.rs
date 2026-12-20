@@ -36,6 +36,11 @@ impl ContentLength {
         Ok(Self(Some(length)))
     }
 
+    /// bytes left in a declared upload, including any data not yet received.
+    pub fn remaining(&self) -> Option<u64> {
+        self.0
+    }
+
     /// account for each chunk before making it available to the backend.
     pub fn consume(&mut self, size: usize) -> io::Result<()> {
         if let Some(left) = &mut self.0 {

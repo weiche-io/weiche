@@ -295,7 +295,7 @@ impl ProxyService {
         let filters = &backend.filters;
         let cluster = &backend.cluster;
         let upgrade = Upgrade::request(&mut request, cluster.spec.protocol)?;
-        let (mut request, body) = request.into_parts();
+        let (mut request, mut body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
             &mut request,
             peer,
@@ -311,7 +311,7 @@ impl ProxyService {
             .map(|p| filter::apply(p, &request.uri))
             .transpose()?;
         prepare_request(
-            &mut request,
+            (&mut request, &mut body),
             authority,
             &cluster.spec,
             listener.tls,

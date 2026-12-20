@@ -4,6 +4,7 @@ use super::super::{
     super::ir::{ClusterSpec, Protocol},
     up::Exchange,
 };
+use super::RequestBody;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, Version, header,
     request::Parts,
@@ -194,7 +195,7 @@ pub fn normalize_authority<B>(request: &mut Request<B>) -> Result<Authority, Pro
 
 /// encode the filtered authority and path for the selected upstream protocol.
 pub fn prepare_request(
-    request: &mut Parts,
+    (request, body): (&mut Parts, &mut RequestBody),
     authority: Authority,
     backend: &ClusterSpec,
     downstream_tls: bool,
@@ -212,9 +213,6 @@ pub fn prepare_request(
         .get_or_insert_with(|| PathAndQuery::from_static("/"));
     match backend.protocol {
         Protocol::Http1 => {
-            // an HTTP/3 upload can carry data or trailers without declaring its length.
-            // keep polling through FIN even after the advertised length has arrived.
-            let streaming = request.version == Version::HTTP_3;
             request.version = Version::HTTP_11;
             supply_host(headers, &authority)?;
             uri.scheme = None;
@@ -222,7 +220,13 @@ pub fn prepare_request(
             if trailers {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
             }
-            if streaming || headers.contains_key(header::TRAILER) {
+            // HTTP/1.1 needs chunked framing for trailers and unbounded HTTP/3 bodies.
+            let chunked = headers.contains_key(header::TRAILER)
+                || match body {
+                    RequestBody::Http3(upload) => !upload.use_content_length(headers),
+                    _ => false,
+                };
+            if chunked {
                 headers.remove(header::CONTENT_LENGTH);
                 headers.insert(
                     header::TRANSFER_ENCODING,

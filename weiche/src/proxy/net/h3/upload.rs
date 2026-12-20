@@ -6,6 +6,7 @@ use super::{
 use bytes::{Buf, Bytes};
 use h3::{error::Code, server::RequestStream};
 use h3_quinn::RecvStream;
+use http::{HeaderMap, header};
 use hyper::body::{Body, Frame};
 use std::{
     io,
@@ -22,6 +23,8 @@ struct Receiving {
     stream: RequestStream<RecvStream, Bytes>,
     /// present during DATA, then cleared while waiting for trailers and FIN.
     data: Option<ContentLength>,
+    /// fixed-length HTTP/1 uploads hold their last chunk until the stream is valid.
+    last: Option<Bytes>,
     /// wake the response writer to reset a malformed message.
     reject: oneshot::Sender<()>,
 }
@@ -30,12 +33,24 @@ impl Receiving {
     /// check the declared length before handing each DATA chunk to the backend.
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
         let Some(length) = &mut self.data else { return Poll::Ready(Ok(None)) };
-        let chunk = ready!(self.stream.poll_recv_data(cx)).map_err(io::Error::other)?;
-        if let Some(mut chunk) = chunk {
+        while let Some(mut chunk) =
+            ready!(self.stream.poll_recv_data(cx)).map_err(io::Error::other)?
+        {
             let size = chunk.remaining();
             length.consume(size)?;
             self.trace.record(Event::Up, size);
-            return Poll::Ready(Ok(Some(chunk.copy_to_bytes(size))));
+            let data = chunk.copy_to_bytes(size);
+            // hyper stops polling at Content-Length. check for excess DATA and
+            // validate the trailing section before letting it finish the request.
+            if let Some(last) = &mut self.last
+                && length.remaining() == Some(0)
+            {
+                if !data.is_empty() {
+                    *last = data;
+                }
+                continue;
+            }
+            return Poll::Ready(Ok(Some(data)));
         }
         length.finish()?;
         self.data = None;
@@ -57,8 +72,30 @@ impl Upload {
         trace: Flow,
     ) -> (Self, oneshot::Receiver<()>) {
         let (reject, malformed) = oneshot::channel();
-        let receiving = Receiving { trace, stream, data: Some(length), reject };
+        let receiving = Receiving {
+            trace,
+            stream,
+            data: Some(length),
+            last: None,
+            reject,
+        };
         (Self { receiving: Some(Box::new(receiving)) }, malformed)
+    }
+
+    /// prefer a known length for HTTP/1.1 backends (RFC 9112 §6.3).
+    pub fn use_content_length(&mut self, headers: &mut HeaderMap) -> bool {
+        let receiving = self.receiving.as_mut().expect("undispatched HTTP/3 upload");
+        // a zero length would let hyper skip polling for the peer's FIN entirely.
+        // only the original length is authoritative, even after header filters.
+        if headers.contains_key(header::CONTENT_LENGTH)
+            && let Some(length @ 1..) =
+                receiving.data.as_ref().and_then(ContentLength::remaining)
+        {
+            headers.insert(header::CONTENT_LENGTH, length.into());
+            receiving.last = Some(Bytes::new());
+            return true;
+        }
+        false
     }
 }
 
@@ -90,7 +127,14 @@ impl Body for Upload {
         };
         let mut receiving = self.receiving.take().expect("active HTTP/3 upload");
         match terminal {
-            Ok(trailers) => Poll::Ready(trailers.map(|h| Ok(Frame::trailers(h)))),
+            Ok(trailers) => {
+                // unannounced trailers cannot follow a fixed-length HTTP/1 body.
+                let frame = receiving
+                    .last
+                    .map(Frame::data)
+                    .or_else(|| trailers.map(Frame::trailers));
+                Poll::Ready(frame.map(Ok))
+            }
             Err(error) => {
                 if error.kind() == io::ErrorKind::InvalidData {
                     receiving.stream.stop_sending(Code::H3_MESSAGE_ERROR);
