@@ -4,9 +4,10 @@ use super::{
     fields::{self, ContentLength},
 };
 use bytes::{Buf, Bytes};
+use futures::FutureExt;
 use h3::{error::Code, server::RequestStream};
 use h3_quinn::RecvStream;
-use http::{HeaderMap, HeaderValue, Method, header};
+use http::HeaderMap;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
 use std::{
@@ -24,7 +25,7 @@ struct Receiving {
     stream: RequestStream<RecvStream, Bytes>,
     /// present during DATA, then cleared while waiting for trailers and FIN.
     data: Option<ContentLength>,
-    /// fixed-length HTTP/1 uploads hold their last chunk until the stream is valid.
+    /// keep the last bytes until FIN when the consumer stops at the declared length.
     last: Option<Bytes>,
     /// wake the response writer to reset a malformed message.
     reject: oneshot::Sender<()>,
@@ -45,8 +46,7 @@ impl Receiving {
             length.consume(size)?;
             self.trace.record(Event::Up, size);
             let data = chunk.copy_to_bytes(size);
-            // hyper stops polling at Content-Length. check for excess DATA and
-            // validate the trailing section before letting it finish the request.
+            // validate excess DATA and trailers before completing a fixed-length body.
             if let Some(last) = &mut self.last
                 && length.remaining() == Some(0)
             {
@@ -70,12 +70,15 @@ pub struct Upload {
 }
 
 impl Upload {
-    /// signal the response writer separately from the body error delivered to Hyper.
+    /// validate the initial fields and report later framing errors to the response writer.
     pub fn new(
-        stream: RequestStream<RecvStream, Bytes>,
-        length: ContentLength,
+        mut stream: RequestStream<RecvStream, Bytes>,
+        headers: &HeaderMap,
         trace: Flow,
-    ) -> (Self, oneshot::Receiver<()>) {
+    ) -> Result<(Self, oneshot::Receiver<()>), Code> {
+        let length = ContentLength::parse(headers)
+            .inspect_err(|&code| stream.stop_sending(code))?;
+        let maybe_empty = matches!(length.remaining(), None | Some(0));
         let (reject, malformed) = oneshot::channel();
         let receiving = Receiving {
             trace,
@@ -84,44 +87,31 @@ impl Upload {
             last: None,
             reject,
         };
-        (Self { receiving: Some(Box::new(receiving)), first: None }, malformed)
+        let mut upload = Self { receiving: Some(Box::new(receiving)), first: None };
+        // HTTP/3 has no END_STREAM flag. observe an available FIN, but let
+        // the backend respond even if the client leaves its send side open.
+        if maybe_empty && let Some(frame) = upload.frame().now_or_never() {
+            upload.first = frame.transpose().map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidData => Code::H3_MESSAGE_ERROR,
+                _ => Code::H3_INTERNAL_ERROR,
+            })?;
+        }
+        Ok((upload, malformed))
     }
 
-    /// distinguish an empty HTTP/3 request from an upload before writing HTTP/1.1.
-    pub async fn needs_chunked(
-        &mut self,
-        method: &Method,
-        headers: &mut HeaderMap,
-    ) -> io::Result<bool> {
-        let receiving = self.receiving.as_mut().expect("undispatched HTTP/3 upload");
-        let length = receiving.data.as_ref().and_then(ContentLength::remaining);
-        // only the original length is authoritative, even after header filters.
-        if let Some(length @ 1..) = length {
-            if !headers.contains_key(header::CONTENT_LENGTH) {
-                return Ok(true);
-            }
-            headers.insert(header::CONTENT_LENGTH, length.into());
-            receiving.last = Some(Bytes::new());
-            return Ok(false);
+    /// defer the last bytes until FIN if the consumer stops at the declared length.
+    pub fn use_fixed_length(&mut self) -> Option<u64> {
+        if self.is_end_stream() {
+            return Some(0);
         }
-        // do not delay an open upload or a client waiting for 100 Continue.
-        if headers.contains_key(header::EXPECT)
-            || (length.is_none() && !matches!(*method, Method::GET | Method::HEAD))
-        {
-            return Ok(true);
+        let receiving = self.receiving.as_mut()?;
+        let length = receiving.data.as_ref()?.remaining()?;
+        // there is no last byte to hold back on an open zero-length stream.
+        if length == 0 {
+            return None;
         }
-        // HTTP/3 has no END_STREAM flag on HEADERS. only a validated FIN lets
-        // hyper skip polling the upload, even when Content-Length is zero.
-        self.first = self.frame().await.transpose()?;
-        if self.first.is_some() {
-            return Ok(true);
-        }
-        if length == Some(0) && headers.contains_key(header::CONTENT_LENGTH) {
-            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        } else {
-            headers.remove(header::CONTENT_LENGTH);
-        }
-        Ok(false)
+        receiving.last = Some(Bytes::new());
+        Some(length)
     }
 }
 

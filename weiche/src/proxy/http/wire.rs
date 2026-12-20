@@ -2,7 +2,7 @@
 use super::super::super::log;
 use super::super::{
     super::ir::{ClusterSpec, Protocol},
-    up::{Deadlines, Exchange},
+    up::Exchange,
 };
 use super::{RequestBody, ResponseBody};
 use http::{
@@ -24,8 +24,6 @@ pub enum ProxyError {
     InvalidHost,
     /// the diagnostic hop count was ambiguous or not a decimal integer.
     InvalidMaxForwards,
-    /// the peer failed while determining the upload framing.
-    InvalidBody,
     /// no HTTPS listener on this binding matches the request authority.
     NoHttpsListener,
     /// the authority selects a different listener from the TLS handshake.
@@ -94,7 +92,6 @@ impl ProxyError {
                 None,
             ),
             Self::InvalidMaxForwards => (S::BAD_REQUEST, "invalid Max-Forwards\n", None),
-            Self::InvalidBody => (S::BAD_REQUEST, "invalid request body\n", None),
             Self::NoHttpsListener => (S::NOT_FOUND, "no matching HTTPS listener\n", None),
             Self::Misdirected => (S::MISDIRECTED_REQUEST, "misdirected request\n", None),
             Self::NoRoute => (S::NOT_FOUND, "no matching HTTPRoute\n", Some("12")),
@@ -204,16 +201,16 @@ pub fn normalize_authority<B>(request: &mut Request<B>) -> Result<Authority, Pro
     Ok(host)
 }
 
-/// encode the filtered authority and path for the selected upstream protocol.
+/// encode the filtered target, headers and body framing for one upstream hop.
 pub fn prepare_request(
-    request: &mut Parts,
+    (mut request, mut body): (Parts, RequestBody),
     authority: Authority,
     backend: &ClusterSpec,
     downstream_tls: bool,
     grpc: bool,
     trailers: bool,
     path: Option<PathAndQuery>,
-) -> Result<(), ProxyError> {
+) -> Result<Request<RequestBody>, ProxyError> {
     let headers = &mut request.headers;
     if trailers || grpc {
         headers.insert(header::TE, HeaderValue::from_static("trailers"));
@@ -231,6 +228,19 @@ pub fn prepare_request(
             if trailers {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
             }
+            // trailers require chunked framing. only the original HTTP/3
+            // length can delimit a fixed body after request header filters.
+            if headers.contains_key(header::TRAILER) {
+                set_chunked(headers);
+            } else if let RequestBody::Http3(upload) = &mut body
+                && headers.contains_key(header::CONTENT_LENGTH)
+                && let Some(length) = upload.use_fixed_length()
+            {
+                headers.insert(header::CONTENT_LENGTH, length.into());
+            } else if !body.is_end_stream() && body.size_hint().exact().is_none() {
+                // hyper would otherwise assume an unsized GET or HEAD has no body.
+                set_chunked(headers);
+            }
         }
         Protocol::Http2 => {
             request.version = Version::HTTP_2;
@@ -244,35 +254,7 @@ pub fn prepare_request(
         }
     }
     request.uri = Uri::from_parts(uri).map_err(|_| ProxyError::InvalidTarget)?;
-    Ok(())
-}
-
-/// explicitly frame HTTP/1.1 uploads, including unsized GET and HEAD (RFC 9112 §6.3).
-pub async fn frame_upload(
-    request: &mut Parts,
-    body: &mut RequestBody,
-    budget: Deadlines,
-) -> Result<(), ProxyError> {
-    let headers = &mut request.headers;
-    let chunked = if headers.contains_key(header::TRAILER) {
-        true
-    } else if let RequestBody::Http3(upload) = body {
-        // waiting for a split QUIC FIN counts against the request budget.
-        budget
-            .dispatch(budget.attempt(), async {
-                Ok(upload.needs_chunked(&request.method, headers).await)
-            })
-            .await
-            .map_err(|_| ProxyError::Timeout)?
-            .map_err(|_| ProxyError::InvalidBody)?
-    } else {
-        // hyper would otherwise assume an unsized GET or HEAD has no body.
-        !body.is_end_stream() && body.size_hint().exact().is_none()
-    };
-    if chunked {
-        set_chunked(headers);
-    }
-    Ok(())
+    Ok(Request::from_parts(request, body))
 }
 
 /// transfer coding and content length are mutually exclusive (RFC 9112 §6.2).

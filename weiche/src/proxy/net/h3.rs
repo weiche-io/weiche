@@ -13,8 +13,7 @@ use super::super::{
     },
 };
 use bytes::Bytes;
-use fields::ContentLength;
-use futures::{FutureExt, StreamExt, TryFutureExt, stream::FuturesUnordered};
+use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
 use h3::{
     error::{Code, ConnectionError},
     server::{RequestResolver, RequestStream},
@@ -95,33 +94,23 @@ async fn request(
     peer: SocketAddr,
     trace: &Flow,
 ) -> anyhow::Result<()> {
-    let (req, mut stream) = resolver.resolve_request().await?;
+    let (req, stream) = resolver.resolve_request().await?;
     trace.record(Event::Request, 0);
     let mut access = Access::start(peer, &req);
-    let length = match ContentLength::parse(req.headers()) {
-        Ok(length) => length,
+    let (mut send, recv) = stream.split();
+    let (upload, malformed) = match Upload::new(recv, req.headers(), trace.clone()) {
+        Ok(upload) => upload,
         Err(code) => {
-            stream.stop_sending(code);
-            stream.stop_stream(code);
+            send.stop_stream(code);
             return Ok(());
         }
     };
     let metric = service.measure(req.version());
-    let (mut send, recv) = stream.split();
-    let (upload, malformed) = Upload::new(recv, length, trace.clone());
     let req = req.map(|()| RequestBody::Http3(upload));
-    // preparing a request can detect a length mismatch and return an error
-    // in the same poll. check again before committing any response headers.
-    let mut malformed = malformed.fuse();
-    let reply = tokio::select! {
-        biased;
-        Ok(()) = &mut malformed => {
-            send.stop_stream(Code::H3_MESSAGE_ERROR);
-            return Ok(());
-        }
-        reply = service.call(binding, Some(tls_listener), peer, req, access.as_mut()) => reply,
-    };
     let exchange = async {
+        let reply = service
+            .call(binding, Some(tls_listener), peer, req, access.as_mut())
+            .await;
         let status = reply.response.status();
         if let Some(access) = access {
             access.responded(status);

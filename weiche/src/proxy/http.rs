@@ -303,24 +303,24 @@ impl ProxyService {
         let filters = &backend.filters;
         let cluster = &backend.cluster;
         let upgrade = Upgrade::request(&mut request, cluster.spec.protocol)?;
-        let (mut request, mut body) = request.into_parts();
+        let (mut head, body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
-            &mut request,
+            &mut head,
             peer,
             original,
             listener.tls,
             rule,
             filters,
         )?;
-        hops::forward(&mut request, limit);
+        hops::forward(&mut head, limit);
         let path = filters
             .path
             .as_ref()
             .or(rule.path.as_ref())
-            .map(|p| filter::apply(p, &request.uri))
+            .map(|p| filter::apply(p, &head.uri))
             .transpose()?;
-        prepare_request(
-            &mut request,
+        let mut request = prepare_request(
+            (head, body),
             authority,
             &cluster.spec,
             listener.tls,
@@ -328,13 +328,9 @@ impl ProxyService {
             trailers,
             path,
         )?;
-        if request.version == Version::HTTP_11 {
-            wire::frame_upload(&mut request, &mut body, selection.budget).await?;
-        }
         if let Some(upgrade) = &upgrade {
-            upgrade.restore(&mut request.headers);
+            upgrade.restore(request.headers_mut());
         }
-        let request = Request::from_parts(request, body);
         let mut exchange =
             self.dispatch(cluster, request, upgrade, selection, access).await?;
         strip_hop_headers(exchange.response.headers_mut());
