@@ -3,7 +3,8 @@ use super::super::super::ir::{Binding, Filters, HeaderChange, PathModifier, Redi
 use super::super::up::Exchange;
 use super::router::Selection;
 use super::wire::{
-    ProxyError, header_tokens, host_authority, strip_hop_headers, supply_host,
+    ProxyError, header_tokens, host_authority, join_cookies, strip_hop_headers,
+    supply_host,
 };
 use http::{
     HeaderMap, HeaderValue, Uri, Version, header,
@@ -60,6 +61,8 @@ pub fn request_headers(
     }
     modify(headers, &rule.headers);
     modify(headers, &backend.headers);
+    // request filters can append another cookie field after route matching.
+    join_cookies(headers);
     let authority = host_authority(headers)?;
     let trailers = supports_trailers(headers);
     strip_hop_headers(headers);

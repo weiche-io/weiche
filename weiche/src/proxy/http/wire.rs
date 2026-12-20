@@ -127,6 +127,25 @@ pub fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
     values.next().is_none().then_some(value)
 }
 
+/// undo cookie splitting before routing or forwarding (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
+pub fn join_cookies(headers: &mut HeaderMap) {
+    let mut fields = headers.get_all(header::COOKIE).iter();
+    // only split fields need a new value. preserve their order and raw bytes.
+    let (Some(first), Some(second)) = (fields.next(), fields.next()) else {
+        return;
+    };
+    let mut joined = Vec::with_capacity(first.len() + 2 + second.len());
+    joined.extend_from_slice(first.as_bytes());
+    for field in std::iter::once(second).chain(fields) {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(field.as_bytes());
+    }
+    let mut cookie =
+        HeaderValue::try_from(joined).expect("valid cookie fields and delimiter");
+    cookie.set_sensitive(true);
+    headers.insert(header::COOKIE, cookie);
+}
+
 /// parse the single Host field used by HTTP/1 or supplied by a route filter.
 pub fn host_authority(headers: &HeaderMap) -> Result<Authority, ProxyError> {
     let value = single(headers, header::HOST).ok_or(ProxyError::InvalidHost)?;

@@ -32,7 +32,8 @@ use std::{
     time::{Duration, Instant},
 };
 use wire::{
-    ProxyError, is_grpc, normalize_authority, prepare_request, strip_hop_headers,
+    ProxyError, is_grpc, join_cookies, normalize_authority, prepare_request,
+    strip_hop_headers,
 };
 
 /// routing state installed atomically on one worker.
@@ -242,6 +243,7 @@ impl ProxyService {
             Ok(authority) => authority,
             Err(error) => return advertise(error.response(false)),
         };
+        join_cookies(request.headers_mut());
         let grpc = is_grpc(&request);
         let selection = match self.select(
             listener,
