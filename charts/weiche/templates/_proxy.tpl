@@ -1,5 +1,9 @@
 {{- define "weiche.proxyTemplate" -}}
 {{- $p := .Values.proxy -}}
+{{- $caps := $p.capabilities.add | default (list) -}}
+{{- if $p.hostNetwork -}}
+{{- $caps = append $caps "NET_BIND_SERVICE" | uniq -}}
+{{- end -}}
 {{- $port := $p.http3.advertisedPort -}}
 {{- if and (ne $port nil) (or (not (regexMatch "^[0-9]+$" (toString $port))) (lt (int $port) 1) (gt (int $port) 65535)) -}}
 {{- fail "proxy.http3.advertisedPort must be between 1 and 65535" -}}
@@ -64,6 +68,9 @@ spec:
     - name: proxy
       image: {{ include "weiche.image" . | quote }}
       imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- if and (has "BPF" $caps) (has "PERFMON" $caps) }}
+      command: ["/usr/local/bin/weiche-bpf"]
+      {{- end }}
       args: [proxy]
       {{- if $metrics.enabled }}
       ports:
@@ -88,8 +95,8 @@ spec:
         allowPrivilegeEscalation: false
         capabilities:
           drop: ["ALL"]
-          {{- if $p.hostNetwork }}
-          add: ["NET_BIND_SERVICE"]
+          {{- with $caps }}
+          add: {{ . | toJson }}
           {{- end }}
         seccompProfile: {{ $p.seccompProfile | toJson }}
 {{- end -}}
