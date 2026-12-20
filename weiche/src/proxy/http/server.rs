@@ -165,17 +165,14 @@ impl Worker {
                         request.map(RequestBody::Incoming),
                         access.as_mut(),
                     )
-                    .await;
+                    .await?;
                 if let Some(access) = access {
                     access.responded(exchange.response.status());
                 }
                 if let Some(tunnel) = exchange.tunnel {
                     runtime::spawn(owner.relay(tunnel)).detach();
                 }
-                Ok::<_, std::convert::Infallible>(MeasuredBody::wrap(
-                    exchange.response,
-                    metric,
-                ))
+                Ok::<_, io::Error>(MeasuredBody::wrap(exchange.response, metric))
             }
         });
         /// drive each hyper connection type through the same graceful shutdown path.

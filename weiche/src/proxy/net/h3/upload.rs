@@ -88,7 +88,6 @@ impl Upload {
     ) -> Result<(Self, oneshot::Receiver<()>), Code> {
         let length = ContentLength::parse(headers)
             .inspect_err(|&code| stream.stop_sending(code))?;
-        let maybe_empty = matches!(length.remaining(), None | Some(0));
         let (reject, malformed) = oneshot::channel();
         let receiving = Receiving {
             trace,
@@ -97,16 +96,21 @@ impl Upload {
             last: None,
             reject,
         };
-        let mut upload = Self { receiving: Some(Box::new(receiving)), first: None };
-        // HTTP/3 has no END_STREAM flag. observe an available FIN, but let
-        // the backend respond even if the client leaves its send side open.
-        if maybe_empty && let Some(frame) = upload.frame().now_or_never() {
-            upload.first = frame.transpose().map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData => Code::H3_MESSAGE_ERROR,
-                _ => Code::H3_INTERNAL_ERROR,
-            })?;
-        }
+        let upload = Self { receiving: Some(Box::new(receiving)), first: None };
         Ok((upload, malformed))
+    }
+
+    /// http/3 has no END_STREAM flag. only probe for FIN when forwarding,
+    /// so a local reply can stop the upload without starting a pending read.
+    pub fn probe(&mut self) -> io::Result<()> {
+        let Some(receiving) = &self.receiving else { return Ok(()) };
+        let length = receiving.data.as_ref().and_then(ContentLength::remaining);
+        if matches!(length, None | Some(0))
+            && let Some(frame) = self.frame().now_or_never()
+        {
+            self.first = frame.transpose()?;
+        }
+        Ok(())
     }
 
     /// defer the last bytes until FIN if the consumer stops at the declared length.

@@ -6,16 +6,18 @@ use super::super::{
 };
 use super::{RequestBody, ResponseBody};
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version,
-    header,
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    Version, header,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
 use hyper::body::Body;
 use std::{io, net::SocketAddr};
 
-/// errors mapped to local HTTP responses.
+/// routing, upload and forwarding errors for a single request.
 pub enum ProxyError {
+    /// the downstream codec could not read the upload before dispatch.
+    Upload(io::Error),
     /// request URI cannot be represented for the selected hop.
     InvalidTarget,
     /// unsupported tunnel method or handshake.
@@ -78,10 +80,11 @@ impl ProxyError {
         }
     }
 
-    /// send local HTTP errors or trailers-only status for a native gRPC call.
-    pub fn response(self, grpc: bool) -> Exchange {
+    /// leave stream errors to the downstream codec and translate HTTP or gRPC errors.
+    pub fn response(self, grpc: bool) -> io::Result<Exchange> {
         use StatusCode as S;
         let (status, text, grpc_code) = match self {
+            Self::Upload(error) => return Err(error),
             Self::InvalidTarget => (S::BAD_REQUEST, "invalid request target\n", None),
             Self::UnsupportedUpgrade => {
                 (S::NOT_IMPLEMENTED, "unsupported upgrade or CONNECT request\n", None)
@@ -115,14 +118,14 @@ impl ProxyError {
                 HeaderValue::from_static("application/grpc"),
             );
             headers.insert("grpc-status", HeaderValue::from_static(code));
-            return exchange;
+            return Ok(exchange);
         }
         let mut exchange = Exchange::local(status, text);
         exchange.response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
-        exchange
+        Ok(exchange)
     }
 }
 
@@ -211,6 +214,9 @@ pub fn prepare_request(
     trailers: bool,
     path: Option<PathAndQuery>,
 ) -> Result<Request<RequestBody>, ProxyError> {
+    if let RequestBody::Http3(upload) = &mut body {
+        upload.probe().map_err(ProxyError::Upload)?;
+    }
     let headers = &mut request.headers;
     if trailers || grpc {
         headers.insert(header::TE, HeaderValue::from_static("trailers"));
@@ -228,12 +234,15 @@ pub fn prepare_request(
             if trailers {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
             }
-            // trailers require chunked framing. only the original HTTP/3
-            // length can delimit a fixed body after request header filters.
+            // frame empty submissions explicitly (RFC 9110 §8.6). for a nonempty
+            // upload, only the original length can delimit the body after filters.
+            let submission =
+                matches!(request.method, Method::POST | Method::PUT | Method::PATCH);
             if headers.contains_key(header::TRAILER) {
                 set_chunked(headers);
             } else if let RequestBody::Http3(upload) = &mut body
-                && headers.contains_key(header::CONTENT_LENGTH)
+                && (headers.contains_key(header::CONTENT_LENGTH)
+                    || (submission && upload.is_end_stream()))
                 && let Some(length) = upload.use_fixed_length()
             {
                 headers.insert(header::CONTENT_LENGTH, length.into());

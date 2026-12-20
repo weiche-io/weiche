@@ -21,7 +21,7 @@ use h3::{
 use http::Response;
 use http_body_util::BodyExt;
 use quinn::Connection;
-use std::{net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 use stellio::time::{timeout, timeout_at};
 pub use upload::Upload;
 
@@ -108,9 +108,19 @@ async fn request(
     let metric = service.measure(req.version());
     let req = req.map(|()| RequestBody::Http3(upload));
     let exchange = async {
-        let reply = service
+        let reply = match service
             .call(binding, Some(tls_listener), peer, req, access.as_mut())
-            .await;
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                send.stop_stream(match error.kind() {
+                    io::ErrorKind::InvalidData => Code::H3_MESSAGE_ERROR,
+                    _ => Code::H3_INTERNAL_ERROR,
+                });
+                return Ok(());
+            }
+        };
         let status = reply.response.status();
         if let Some(access) = access {
             access.responded(status);

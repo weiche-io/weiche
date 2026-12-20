@@ -27,6 +27,7 @@ use router::{Hosts, Router, Selection};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
+    io,
     net::SocketAddr,
     rc::Rc,
     sync::Arc,
@@ -216,7 +217,7 @@ impl ProxyService {
         peer: SocketAddr,
         mut request: Request<RequestBody>,
         access: Option<&mut Access>,
-    ) -> Exchange {
+    ) -> io::Result<Exchange> {
         let start = Instant::now();
         let version = request.version();
         let head = request.method() == Method::HEAD;
@@ -237,17 +238,17 @@ impl ProxyService {
                 filter::response(&mut exchange, selection);
             }
             wire::prepare_response(&mut exchange.response, version, head);
-            exchange
+            Ok(exchange)
         };
         if request.method() == Method::CONNECT
             || (version == Version::HTTP_3
                 && request.headers().contains_key(header::UPGRADE))
         {
-            return finish(ProxyError::UnsupportedUpgrade.response(false), None);
+            return finish(ProxyError::UnsupportedUpgrade.response(false)?, None);
         }
         let authority = match normalize_authority(&mut request) {
             Ok(authority) => authority,
-            Err(error) => return finish(error.response(false), None),
+            Err(error) => return finish(error.response(false)?, None),
         };
         join_cookies(request.headers_mut());
         let grpc = is_grpc(&request);
@@ -260,14 +261,14 @@ impl ProxyService {
             grpc,
         ) {
             Ok(selection) => selection,
-            Err(error) => return finish(error.response(grpc), None),
+            Err(error) => return finish(error.response(grpc)?, None),
         };
         let exchange = if selection.cors.as_ref().is_some_and(|c| c.preflight) {
             Exchange::local(StatusCode::NO_CONTENT, "")
         } else {
             self.forward(listener, peer, request, &authority, &selection, access)
                 .await
-                .unwrap_or_else(|error| error.response(selection.grpc))
+                .or_else(|error| error.response(selection.grpc))?
         };
         finish(exchange, Some(selection))
     }
@@ -319,6 +320,10 @@ impl ProxyService {
             .or(rule.path.as_ref())
             .map(|p| filter::apply(p, &head.uri))
             .transpose()?;
+        // decide a local 503 before preparing the upload for an upstream hop.
+        if cluster.spec.endpoints.is_empty() {
+            return Err(ProxyError::NoEndpoints);
+        }
         let mut request = prepare_request(
             (head, body),
             authority,
