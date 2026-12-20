@@ -130,12 +130,15 @@ pub fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
 
 /// undo cookie splitting before routing or forwarding (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
 pub fn join_cookies(headers: &mut HeaderMap) {
-    let mut fields = headers.get_all(header::COOKIE).iter();
+    let cookies = headers.get_all(header::COOKIE);
+    let mut fields = cookies.iter();
     // only split fields need a new value. preserve their order and raw bytes.
     let (Some(first), Some(second)) = (fields.next(), fields.next()) else {
         return;
     };
-    let mut joined = Vec::with_capacity(first.len() + 2 + second.len());
+    // count one separator between fields, with none after the last.
+    let len = cookies.iter().map(|field| field.len() + 2).sum::<usize>() - 2;
+    let mut joined = Vec::with_capacity(len);
     joined.extend_from_slice(first.as_bytes());
     for field in std::iter::once(second).chain(fields) {
         joined.extend_from_slice(b"; ");
