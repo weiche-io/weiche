@@ -3,6 +3,7 @@ mod authority;
 mod compile;
 mod config;
 mod filters;
+mod hub;
 mod manifest;
 mod provision;
 mod reconcile;
