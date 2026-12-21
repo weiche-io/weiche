@@ -12,7 +12,7 @@ use h3::{
 use h3_quinn::RecvStream;
 use http::HeaderMap;
 use http_body_util::BodyExt;
-use hyper::body::{Body, Frame};
+use hyper::body::{Body, Frame, SizeHint};
 use std::{
     io,
     pin::Pin,
@@ -31,6 +31,16 @@ fn receive_error(error: StreamError) -> io::Error {
     }
 }
 
+/// a fixed-length consumer can stop polling as soon as the last byte arrives.
+enum Delivery {
+    /// forward each frame immediately, including any trailers.
+    Streaming,
+    /// the last DATA frame must wait for validation of the entire message.
+    Fixed,
+    /// all declared bytes arrived, but the peer has yet to finish the stream.
+    Last(Bytes),
+}
+
 /// receive half of a request that still has frames to deliver.
 struct Receiving {
     /// share the connection id across the independently owned upload and reply.
@@ -39,8 +49,8 @@ struct Receiving {
     stream: RequestStream<RecvStream, Bytes>,
     /// present during DATA, then cleared while waiting for trailers and FIN.
     data: Option<ContentLength>,
-    /// keep the last bytes until FIN when the consumer stops at the declared length.
-    last: Option<Bytes>,
+    /// when the consumer can safely observe the end of the message.
+    delivery: Delivery,
     /// wake the response writer to reset a malformed message.
     reject: oneshot::Sender<()>,
 }
@@ -55,12 +65,13 @@ impl Receiving {
             let size = chunk.remaining();
             length.consume(size)?;
             self.trace.record(Event::Up, size);
+            if size == 0 {
+                continue;
+            }
             let data = chunk.copy_to_bytes(size);
             // validate excess DATA and trailers before completing a fixed-length body.
-            if let Some(last) = &mut self.last
-                && length.remaining() == Some(0)
-            {
-                *last = data;
+            if matches!(self.delivery, Delivery::Fixed) && length.remaining() == Some(0) {
+                self.delivery = Delivery::Last(data);
                 continue;
             }
             return Poll::Ready(Ok(Some(data)));
@@ -93,36 +104,27 @@ impl Upload {
             trace,
             stream,
             data: Some(length),
-            last: None,
+            delivery: Delivery::Streaming,
             reject,
         };
         let upload = Self { receiving: Some(Box::new(receiving)), first: None };
         Ok((upload, malformed))
     }
 
-    /// probe for FIN only after admission. a pending read prevents an immediate
-    /// stop when a dial fails or the connection pool times out.
-    pub fn probe(&mut self) -> io::Result<()> {
-        let Some(receiving) = &self.receiving else { return Ok(()) };
-        let length = receiving.data.as_ref().and_then(ContentLength::remaining);
-        if matches!(length, None | Some(0))
-            && let Some(frame) = self.frame().now_or_never()
-        {
-            self.first = frame.transpose()?;
+    /// inspect the stream only after admission. a positive length rules out
+    /// immediate EOF, but an open zero-length stream may still carry trailers.
+    pub fn start(&mut self, fixed: bool) -> io::Result<()> {
+        let Some(stream) = &mut self.receiving else { return Ok(()) };
+        match stream.data.as_ref().and_then(ContentLength::remaining) {
+            Some(1..) if fixed => stream.delivery = Delivery::Fixed,
+            Some(1..) => {}
+            _ => {
+                if let Some(frame) = self.frame().now_or_never() {
+                    self.first = frame.transpose()?;
+                }
+            }
         }
         Ok(())
-    }
-
-    /// defer the last bytes until FIN if the consumer stops at the declared length.
-    pub fn use_fixed_length(&mut self) -> Option<u64> {
-        let receiving = self.receiving.as_mut()?;
-        let length = receiving.data.as_ref()?.remaining()?;
-        // there is no last byte to hold back on an open zero-length stream.
-        if length == 0 {
-            return None;
-        }
-        receiving.last = Some(Bytes::new());
-        Some(length)
     }
 }
 
@@ -159,10 +161,10 @@ impl Body for Upload {
         match terminal {
             Ok(trailers) => {
                 // unannounced trailers cannot follow a fixed-length HTTP/1 body.
-                let frame = receiving
-                    .last
-                    .map(Frame::data)
-                    .or_else(|| trailers.map(Frame::trailers));
+                let frame = match receiving.delivery {
+                    Delivery::Last(data) => Some(Frame::data(data)),
+                    _ => trailers.map(Frame::trailers),
+                };
                 Poll::Ready(frame.map(Ok))
             }
             Err(error) => {
@@ -178,5 +180,16 @@ impl Body for Upload {
     /// report completion after trailers, EOF or an error.
     fn is_end_stream(&self) -> bool {
         self.first.is_none() && self.receiving.is_none()
+    }
+
+    /// advertise only a length the consumer can use to terminate the upload.
+    fn size_hint(&self) -> SizeHint {
+        let Some(stream) = &self.receiving else { return SizeHint::default() };
+        let size = match &stream.delivery {
+            Delivery::Streaming => None,
+            Delivery::Fixed => stream.data.as_ref().and_then(ContentLength::remaining),
+            Delivery::Last(data) => Some(data.len() as u64),
+        };
+        size.map(SizeHint::with_exact).unwrap_or_default()
     }
 }

@@ -252,14 +252,17 @@ pub fn prepare_upload(
     request: Request<RequestBody>,
 ) -> Result<Request<RequestBody>, ProxyError> {
     let (mut head, mut body) = request.into_parts();
+    let http1 = head.version == Version::HTTP_11;
+    let headers = &mut head.headers;
+    let trailers = headers.contains_key(header::TRAILER);
     if let RequestBody::Http3(upload) = &mut body {
-        upload.probe().map_err(ProxyError::Upload)?;
+        let fixed = http1 && !trailers && headers.contains_key(header::CONTENT_LENGTH);
+        upload.start(fixed).map_err(ProxyError::Upload)?;
     }
-    if head.version != Version::HTTP_11 {
+    if !http1 {
         return Ok(Request::from_parts(head, body));
     }
 
-    let headers = &mut head.headers;
     if body.is_end_stream() {
         // FIN rules out any announced trailers (RFC 9110 §6.6.2). a replay
         // can also be known empty after the first attempt streamed chunked.
@@ -271,16 +274,12 @@ pub fn prepare_upload(
         {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
-    } else if headers.contains_key(header::TRAILER) {
-        set_chunked(headers);
-    } else if headers.contains_key(header::CONTENT_LENGTH)
-        && let RequestBody::Http3(upload) = &mut body
-        && let Some(length) = upload.use_fixed_length()
-    {
-        // only the original length can delimit a fixed body after header filters.
+    } else if !trailers && let Some(length @ 1..) = body.size_hint().exact() {
+        // only the body can supply a trustworthy length after header filters.
+        headers.remove(header::TRANSFER_ENCODING);
         headers.insert(header::CONTENT_LENGTH, length.into());
-    } else if body.size_hint().exact().is_none() {
-        // hyper would otherwise assume an unsized GET or HEAD has no body.
+    } else {
+        // even an unsized GET or HEAD can carry DATA or trailing fields.
         set_chunked(headers);
     }
     Ok(Request::from_parts(head, body))
