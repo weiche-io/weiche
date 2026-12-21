@@ -16,6 +16,12 @@ use std::{
 };
 use stellio::{self as runtime, time::timeout_at};
 
+enum Admission {
+    Reuse(Rc<Http2Lease>),
+    Wait,
+    Dial,
+}
+
 impl ConnectionPool {
     /// acquire stream capacity or open a new HTTP/2 transport.
     pub async fn acquire_http2(
@@ -24,10 +30,12 @@ impl ConnectionPool {
     ) -> anyhow::Result<Rc<Http2Lease>> {
         loop {
             let changed = self.watch_capacity(endpoint)?;
-            if let Some(lease) = self.reuse_http2(endpoint) {
+            let admission = self.http2_admission(endpoint);
+            if let Admission::Reuse(lease) = admission {
                 return Ok(lease);
             }
-            if !endpoint.connecting.get()
+            if matches!(admission, Admission::Dial)
+                && !endpoint.connecting.get()
                 && let Some(slot) = self.try_reserve()
             {
                 endpoint.connecting.set(true);
@@ -58,23 +66,27 @@ impl ConnectionPool {
     async fn wait_http2(&self, endpoint: &Endpoint) -> anyhow::Result<Rc<Http2Lease>> {
         loop {
             self.watch_capacity(endpoint)?.await;
-            if let Some(lease) = self.reuse_http2(endpoint) {
+            if let Admission::Reuse(lease) = self.http2_admission(endpoint) {
                 return Ok(lease);
             }
         }
     }
 
-    fn reuse_http2(&self, endpoint: &Endpoint) -> Option<Rc<Http2Lease>> {
+    fn http2_admission(&self, endpoint: &Endpoint) -> Admission {
         endpoint.prune(self.idle_timeout);
-        endpoint
-            .http2
-            .borrow()
-            .iter()
-            .find(|connection| {
-                connection.active.get() < self.max_streams
-                    && connection.transport.sender.available()
-            })
-            .map(Http2Connection::lease)
+        let mut admission = Admission::Dial;
+        for connection in endpoint.http2.borrow().iter() {
+            match connection.transport.sender.capacity() {
+                h2::Capacity::Ready if connection.active.get() < self.max_streams => {
+                    return Admission::Reuse(connection.lease());
+                }
+                // use another ready connection if possible, but do not bypass
+                // transport backpressure by opening a fresh socket.
+                h2::Capacity::Blocked => admission = Admission::Wait,
+                _ => {}
+            }
+        }
+        admission
     }
 }
 

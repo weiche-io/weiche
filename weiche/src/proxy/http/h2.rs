@@ -15,13 +15,28 @@ use http_kit_h2::{
     proto::{ClientSide, ProtoConn, ProtoEvent, ServerSide},
 };
 use hyper::body::Body;
-use std::{rc::Rc, time::Instant};
+use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll, time::Instant};
 use stream::Stream;
 
 pub type Receive = stream::Receive<ServerSide>;
 pub type Incoming = stream::Receive<ClientSide>;
 pub type Respond = Rc<Stream<ServerSide>>;
-pub type Client = Rc<Connection<ClientSide>>;
+
+/// published only after the peer grants the first stream.
+pub type Client = Rc<Sender>;
+
+/// distinguish a peer concurrency limit from local write backpressure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Capacity {
+    Ready,
+    Full,
+    Blocked,
+}
+
+pub struct Sender {
+    connection: Rc<Connection<ClientSide>>,
+    waiting: Cell<Option<Capacity>>,
+}
 
 /// only upstream protocol errors establish that a dispatched request was
 /// unprocessed. downstream body errors stay wrapped in io::Error.
@@ -110,68 +125,81 @@ pub async fn connect(
     config.limits.max_header_list_size = limit as u32;
     let mut driver =
         Driver::new(io, ProtoConn::new_client(&config, Instant::now()), limit);
-    let client = driver.connection.clone();
-    while !client.available() {
-        let Some(event) = driver.next(|_| false).await? else {
-            return Err(Error::ConnectionClosed);
-        };
-        client.dispatch(event);
-    }
-    let run = async move {
-        let result = driver.run(&changed).await;
-        drop(driver);
-        changed();
-        result
-    };
-    Ok((client, run))
-}
-
-impl Driver<ClientSide> {
-    async fn run(&mut self, changed: impl Fn()) -> Result<(), Error> {
-        use ProtoEvent::*;
-        while let Some(event) = self.next(|_| false).await? {
-            // a stream can finish on the wire while the downstream still
-            // holds its response lease. wake admissions at both boundaries.
-            let capacity = matches!(
-                event,
-                Response { end_stream: true, .. }
-                    | Data { end_stream: true, .. }
-                    | Trailers { .. }
-                    | StreamReset { .. }
-                    | StreamError { .. }
-                    | SendWindowAvailable { stream_id: None }
-                    | GoAway { .. }
-            );
-            self.connection.dispatch(event);
-            if capacity {
-                changed();
-            }
+    let sender = Rc::new(Sender {
+        connection: driver.connection.clone(),
+        waiting: Cell::new(None),
+    });
+    let mut drive = Box::pin(async move {
+        while let Some(event) = driver.next(|_| false).await? {
+            driver.connection.dispatch(event);
         }
-        Ok(())
-    }
+        Ok::<(), Error>(())
+    });
+
+    // poll through SETTINGS and the initial flush before handing the same
+    // driver to the pool. no request has entered the codec at this point.
+    poll_fn(|cx| match drive.as_mut().poll(cx) {
+        Poll::Ready(result) => Poll::Ready(result.and(Err(Error::ConnectionClosed))),
+        Poll::Pending if sender.state() == Capacity::Ready => Poll::Ready(Ok(())),
+        Poll::Pending => Poll::Pending,
+    })
+    .await?;
+
+    let client = sender.clone();
+    let run = poll_fn(move |cx| {
+        let result = drive.as_mut().poll(cx);
+        // local END_STREAM, remote frames and write completion can all
+        // restore capacity. observe the actual state after driving I/O.
+        if result.is_ready()
+            || client
+                .waiting
+                .get()
+                .is_some_and(|previous| client.closing() || previous != client.state())
+        {
+            client.waiting.set(None);
+            changed();
+        }
+        result
+    });
+    Ok((sender, run))
 }
 
-impl Connection<ClientSide> {
+impl Sender {
     pub fn closing(&self) -> bool {
-        self.closed.get() || self.proto.borrow().is_closing()
+        self.connection.closed.get() || self.connection.proto.borrow().is_closing()
     }
 
-    /// the codec permits speculative streams before the initial SETTINGS.
-    pub fn available(&self) -> bool {
-        let proto = self.proto.borrow();
-        !self.closed.get() && proto.is_handshake_complete() && proto.can_open_stream()
+    fn state(&self) -> Capacity {
+        let proto = self.connection.proto.borrow();
+        if self.connection.output.borrow().room() == 0 {
+            Capacity::Blocked
+        } else if proto.is_handshake_complete()
+            && proto.can_open_stream()
+            && !self.connection.closed.get()
+        {
+            Capacity::Ready
+        } else {
+            Capacity::Full
+        }
+    }
+
+    /// subscribe a failed lookup to the next change in admission policy.
+    pub fn capacity(&self) -> Capacity {
+        let state = self.state();
+        self.waiting.set((state != Capacity::Ready).then_some(state));
+        state
     }
 
     pub fn open(
-        self: &Rc<Self>,
+        &self,
         pending: &mut Option<Request<RequestBody>>,
     ) -> Result<(Rc<Stream<ClientSide>>, RequestBody), Error> {
         let (head, body) = pending.take().expect("pending upload").into_parts();
-        let result = self.update(|proto| {
+        let result = self.connection.update(|proto| {
             proto.open_request(&head, body.size_hint().exact(), body.is_end_stream())
         });
         match result {
-            Ok(id) => Ok((Stream::new(self, id, false), body)),
+            Ok(id) => Ok((Stream::new(&self.connection, id, false), body)),
             Err(error) => {
                 *pending = Some(Request::from_parts(head, body));
                 Err(error)
