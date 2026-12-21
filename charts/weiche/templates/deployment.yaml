@@ -53,17 +53,23 @@ spec:
           image: {{ include "weiche.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: [controller]
-          {{- if $metrics.enabled }}
           ports:
+            - name: control
+              containerPort: 9443
+            {{- if $metrics.enabled }}
             - name: metrics
               containerPort: {{ int $metrics.port }}
               protocol: TCP
-          {{- end }}
+            {{- end }}
           volumeMounts:
             - name: settings
               mountPath: /etc/weiche
               readOnly: true
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: POD_UID
               valueFrom:
                 fieldRef:

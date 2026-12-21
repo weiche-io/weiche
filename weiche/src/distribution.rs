@@ -16,12 +16,19 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 /// a distinct protocol name prevents interpreting an incompatible frame format.
 pub const ALPN: &[u8] = b"weiche/1";
+/// server name verified against the private root even when dialing a pod IP.
 pub const SERVER: &str = "controller.weiche";
+/// control listener advertised with the leader pod address.
 pub const PORT: u16 = 9443;
+/// projected key containing the entire client identity.
 pub const IDENTITY: &str = "identity.v1";
+/// separate control identities from tenant TLS Secrets.
 pub const SECRET: &str = "weiche.io/identity";
+/// keep idle streams live without resending the routing table.
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
-pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// bound a stalled peer to three heartbeat intervals.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// maximum encoded routing table accepted by a proxy.
 pub const MAX_SNAPSHOT: usize = 64 * 1024 * 1024;
 /// sent only for a revoked gateway, never for a transient disconnect.
 pub const REVOKED: &[u8] = b"withdraw";
@@ -29,17 +36,22 @@ pub const REVOKED: &[u8] = b"withdraw";
 /// one atomic projection of the leader address, trust root and gateway client identity.
 #[derive(Serialize, Deserialize)]
 pub struct Identity {
+    /// gateway UID assigned by the controller.
     pub gateway: String,
+    /// current leader socket.
     pub address: SocketAddr,
+    /// issuing CA certificate in DER format.
     pub root: Vec<u8>,
+    /// gateway client certificate in DER format.
     pub certificate: Vec<u8>,
+    /// client signing key in PKCS#8 format.
     pub key: Vec<u8>,
 }
 
 impl Identity {
     /// read the complete projected file on each reconnect, including after election.
     pub async fn connect(uid: &str) -> anyhow::Result<TlsStream<TcpStream>> {
-        let bytes = fs::read("/etc/weiche/control/identity.v1")?;
+        let bytes = fs::read("/etc/weiche-control/identity.v1")?;
         let id: Self =
             rmp_serde::from_slice(&bytes).context("decode proxy credentials")?;
         // a mis-mounted credential must never connect a pod to a different gateway.
@@ -72,8 +84,11 @@ impl Identity {
 /// only the controller interprets Gateway API objects and annotations.
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
+    /// resolved forwarding and TLS configuration.
     pub gateway: GatewaySnapshot,
+    /// listener identity retained through route-only updates.
     pub listeners: String,
+    /// optional timing policy for this gateway.
     pub capture: Option<Config>,
 }
 

@@ -1,6 +1,9 @@
 //! build the Kubernetes resources owned by a gateway.
 use super::{
-    super::ir::Transport,
+    super::{
+        distribution::{IDENTITY, SECRET},
+        ir::Transport,
+    },
     config::{
         IpFamily, IpFamilyPolicy, ProxySettings, ServiceAddresses, ServiceSettings,
         ServiceType, Settings,
@@ -9,10 +12,12 @@ use super::{
 };
 use anyhow::{Context, ensure};
 use k8s_openapi::{
+    ByteString,
     api::{
         apps::v1::{Deployment, DeploymentSpec},
-        core::v1::{Service, ServicePort, ServiceSpec},
-        rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject},
+        core::v1::{
+            Secret, SecretVolumeSource, Service, ServicePort, ServiceSpec, Volume,
+        },
     },
     apimachinery::pkg::{
         apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference},
@@ -29,6 +34,11 @@ type Tags = BTreeMap<String, String>;
 /// omit optional Kubernetes lists when the installation supplies no entries.
 fn nonempty<T>(values: impl ExactSizeIterator<Item = T>) -> Option<Vec<T>> {
     (values.len() != 0).then(|| values.collect())
+}
+
+/// name the credential by UID so a same-name replacement cannot inherit it.
+pub fn identity_name(uid: &str) -> String {
+    format!("weiche-{uid}")
 }
 
 /// common identity and metadata shared by all resources owned by one Gateway.
@@ -75,55 +85,22 @@ impl Target<'_> {
         }
     }
 
-    /// construct a metadata-only resource, leaving report data under proxy ownership.
+    /// attach the gateway identity to a workload.
     pub fn owned<K: Default + Resource>(&self) -> K {
         let mut resource = K::default();
         *resource.meta_mut() = self.metadata(Tags::new());
         resource
     }
 
-    /// allow the proxy to report readiness and check namespace authorization.
-    pub fn role(&self, binding: &str) -> Role {
-        let rule = |group: &str, resource: &str, names: Vec<String>, verbs: &[&str]| {
-            PolicyRule {
-                api_groups: Some(vec![group.into()]),
-                resources: Some(vec![resource.into()]),
-                resource_names: Some(names),
-                verbs: verbs.iter().map(|v| (*v).into()).collect(),
-                ..Default::default()
-            }
-        };
-        let rules = vec![
-            rule("", "configmaps", vec![self.owner.name.clone()], &["patch"]),
-            rule(
-                "rbac.authorization.k8s.io",
-                "rolebindings",
-                vec![binding.into()],
-                &["get"],
-            ),
-        ];
-        Role {
-            metadata: self.metadata(Tags::new()),
-            rules: Some(rules),
-        }
-    }
-
-    /// bind the gateway role to its namespaced proxy service account.
-    pub fn role_binding(&self) -> RoleBinding {
-        RoleBinding {
-            metadata: self.metadata(Tags::new()),
-            role_ref: RoleRef {
-                api_group: Some("rbac.authorization.k8s.io".into()),
-                kind: "Role".into(),
-                name: self.owner.name.clone(),
-            },
-            subjects: Some(vec![Subject {
-                kind: "ServiceAccount".into(),
-                name: self.owner.name.clone(),
-                namespace: Some(self.namespace.into()),
-                ..Default::default()
-            }]),
-        }
+    /// the identity volume carries only control credentials, never tenant TLS material.
+    pub fn identity(&self, bytes: Vec<u8>) -> Secret {
+        // keep tenant-supplied annotations off the private identity Secret.
+        let private = Target { infra: None, ..*self };
+        let mut secret: Secret = private.owned();
+        secret.metadata.name = Some(identity_name(&self.owner.uid));
+        secret.type_ = Some(SECRET.into());
+        secret.data = Some(BTreeMap::from([(IDENTITY.into(), ByteString(bytes))]));
+        secret
     }
 
     /// select only the pods serving this gateway uid.
@@ -147,11 +124,7 @@ impl Target<'_> {
         meta.labels.get_or_insert_default().extend(self.selector());
         let options = &settings.installation;
         let proxy = ProxySettings {
-            gateway_name: self.owner.name.clone(),
             gateway_uid: self.owner.uid.clone(),
-            provisioner_binding: options.provisioner_binding.clone(),
-            bind_address: settings.bind_address,
-            service: options.service.addresses.clone(),
             http3: options.http3,
             http3_port: settings.http3_port.filter(|_| options.http3),
             metrics_port: settings.metrics_port,
@@ -161,8 +134,16 @@ impl Target<'_> {
         annotations
             .insert("weiche.io/proxy-config".into(), serde_json::to_string(&proxy)?);
         meta.annotations = Some(annotations);
-        template.spec.get_or_insert_default().service_account_name =
-            Some(self.owner.name.clone());
+        let pod = template.spec.get_or_insert_default();
+        pod.automount_service_account_token = Some(false);
+        pod.volumes.get_or_insert_default().push(Volume {
+            name: "control".into(),
+            secret: Some(SecretVolumeSource {
+                secret_name: Some(identity_name(&self.owner.uid)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         let mut deployment: Deployment = self.owned();
         deployment.spec = DeploymentSpec {
             replicas: Some(replicas),

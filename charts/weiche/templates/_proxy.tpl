@@ -85,6 +85,7 @@ spec:
       volumeMounts:
         - {name: run, mountPath: /run/weiche}
         - {name: settings, mountPath: /etc/weiche, readOnly: true}
+        - {name: control, mountPath: /etc/weiche-control, readOnly: true}
       readinessProbe:
         exec: {command: ["/usr/local/bin/weiche", "ready"]}
         periodSeconds: 1
