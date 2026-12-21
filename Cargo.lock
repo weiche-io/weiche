@@ -2260,13 +2260,14 @@ dependencies = [
 [[package]]
 name = "stellio"
 version = "0.1.0"
-source = "git+https://github.com/weiche-io/stellio.git?rev=7ae1034ccc31161218fd028931b010d29151a58f#7ae1034ccc31161218fd028931b010d29151a58f"
+source = "git+https://github.com/weiche-io/stellio.git?rev=eb7e485829bea1be129f1419d3c57d605f1e1f28#eb7e485829bea1be129f1419d3c57d605f1e1f28"
 dependencies = [
  "futures-channel",
  "io-uring",
  "libbpf-sys",
  "libc",
  "linux-raw-sys",
+ "slab",
  "socket2",
 ]
 
