@@ -3,6 +3,7 @@
 mod connection;
 mod driver;
 mod inbox;
+mod output;
 mod stream;
 
 use super::{super::io::Io, RequestBody, ResponseBody};

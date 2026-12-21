@@ -1,22 +1,15 @@
 //! drive the HTTP/2 state machine on the socket's owning Stellio worker.
 use super::super::super::io::Io;
-use super::Connection;
-use bytes::{Buf, Bytes, BytesMut};
+use super::{Connection, output::Batch};
+use bytes::BytesMut;
 use http_kit_h2::{
     Error,
     proto::{ProtoConn, ProtoEvent, Side},
 };
 use hyper_util::rt::TokioIo;
-use std::{
-    future::{pending, poll_fn},
-    io::{self, IoSlice},
-    pin::Pin,
-    rc::Rc,
-    task::{Context, Poll, ready},
-    time::Instant,
-};
+use std::{future::pending, rc::Rc, time::Instant};
 use stellio::time::sleep_until;
-use tokio::io::{AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf, split};
+use tokio::io::{AsyncReadExt, ReadHalf, WriteHalf, split};
 
 /// keep partial reads and writes across polls of individual requests.
 pub struct Driver<S: Side> {
@@ -24,8 +17,7 @@ pub struct Driver<S: Side> {
     reader: ReadHalf<TokioIo<Io>>,
     writer: WriteHalf<TokioIo<Io>>,
     input: BytesMut,
-    output: Vec<Bytes>,
-    flush: bool,
+    output: Batch,
     terminal: Option<Result<(), Error>>,
 }
 
@@ -37,8 +29,7 @@ impl<S: Side> Driver<S> {
             reader,
             writer,
             input: BytesMut::new(),
-            output: Vec::new(),
-            flush: false,
+            output: Batch::default(),
             terminal: None,
         }
     }
@@ -50,9 +41,9 @@ impl<S: Side> Driver<S> {
     ) -> Result<Option<ProtoEvent>, Error> {
         let conn = &self.connection;
         loop {
-            if self.terminal.is_none() {
+            if self.terminal.is_none() && !conn.output.borrow().full() {
                 let result =
-                    conn.proto.borrow_mut().poll_recv(&mut self.input, Instant::now());
+                    conn.update(|proto| proto.poll_recv(&mut self.input, Instant::now()));
                 match result {
                     Ok(Some(event)) => return Ok(Some(event)),
                     Ok(None) => {
@@ -70,16 +61,13 @@ impl<S: Side> Driver<S> {
             if self.terminal.is_some() {
                 conn.close();
             }
-            if self.output.is_empty() {
-                conn.take_output(&mut self.output);
-                self.flush |= !self.output.is_empty();
-            }
-            if !self.flush
+            conn.output.borrow_mut().begin(&mut self.output);
+            if self.output.is_empty()
                 && let Some(result) = self.terminal.take()
             {
                 return result.map(|()| None);
             }
-            let read = self.terminal.is_none() && conn.buffer_control();
+            let read = self.terminal.is_none() && !conn.output.borrow().full();
             // DATA slices can retain the backing allocation. without reserving
             // a fresh read window BytesMut can fall back to 64-byte reads.
             if read {
@@ -90,8 +78,9 @@ impl<S: Side> Driver<S> {
             // keep both directions live, including the protocol clock.
             tokio::select! {
                 biased;
-                result = poll_fn(|cx| write(cx, &mut self.writer, &mut self.output)), if self.flush => {
-                    self.flush = !result?;
+                result = self.output.write(&mut self.writer), if !self.output.is_empty() => {
+                    result?;
+                    conn.flushed();
                 }
                 _ = async {
                     match deadline {
@@ -99,7 +88,7 @@ impl<S: Side> Driver<S> {
                         None => pending().await,
                     }
                 }, if self.terminal.is_none() => {
-                    if let Err(error) = conn.proto.borrow_mut().poll_timeout(Instant::now()) {
+                    if let Err(error) = conn.update(|proto| proto.poll_timeout(Instant::now())) {
                         self.terminal = Some(Err(error));
                     }
                 }
@@ -118,37 +107,4 @@ impl<S: Side> Drop for Driver<S> {
     fn drop(&mut self) {
         self.connection.close();
     }
-}
-
-/// write frame headers and payloads together without flattening them.
-fn write(
-    cx: &mut Context<'_>,
-    writer: &mut WriteHalf<TokioIo<Io>>,
-    output: &mut Vec<Bytes>,
-) -> Poll<io::Result<bool>> {
-    let mut writer = Pin::new(writer);
-    if output.is_empty() {
-        return writer.poll_flush(cx).map_ok(|()| true);
-    }
-    let mut slices = [IoSlice::new(&[]); 64];
-    let count = slices.len().min(output.len());
-    for (slice, bytes) in slices.iter_mut().zip(output.iter()) {
-        *slice = IoSlice::new(bytes);
-    }
-    let mut n = ready!(writer.as_mut().poll_write_vectored(cx, &slices[..count]))?;
-    // a zero write on nonempty buffers means the transport stopped accepting data.
-    if n == 0 {
-        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-    }
-    let mut consumed = 0;
-    for bytes in output.iter_mut() {
-        if n < bytes.len() {
-            bytes.advance(n);
-            break;
-        }
-        n -= bytes.len();
-        consumed += 1;
-    }
-    output.drain(..consumed);
-    Poll::Ready(Ok(false))
 }

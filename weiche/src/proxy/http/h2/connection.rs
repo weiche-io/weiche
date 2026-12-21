@@ -1,5 +1,5 @@
 //! a worker-local HTTP/2 connection shared by its active streams.
-use super::Stream;
+use super::{Stream, output::Output};
 use bytes::Bytes;
 use http_kit_h2::{
     Error, StreamId,
@@ -9,7 +9,6 @@ use hyper::body::Frame;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    mem,
     rc::{Rc, Weak},
 };
 use tokio::sync::Notify;
@@ -22,10 +21,7 @@ pub struct Connection<S: Side> {
     pub writable: Notify,
     pub closed: Cell<bool>,
     pub streams: RefCell<HashMap<StreamId, Weak<Stream<S>>>>,
-    output: RefCell<Vec<Bytes>>,
-    queued: Cell<usize>,
-    control: Cell<usize>,
-    limit: usize,
+    pub output: RefCell<Output>,
 }
 
 impl<S: Side> Connection<S> {
@@ -36,66 +32,56 @@ impl<S: Side> Connection<S> {
             writable: Notify::new(),
             closed: Cell::new(false),
             streams: RefCell::default(),
-            output: RefCell::default(),
-            queued: Cell::default(),
-            control: Cell::default(),
-            limit,
+            output: RefCell::new(Output::new(limit)),
         }
     }
 
-    /// queue control frames without passing requests to an asynchronous sender.
+    /// keep control frames in wire order with DATA, even when an operation
+    /// fails after queuing a reset or GOAWAY.
     pub fn update<T>(&self, f: impl FnOnce(&mut ProtoConn<S>) -> T) -> T {
         let mut proto = self.proto.borrow_mut();
         let result = f(&mut proto);
         if proto.has_pending_send() {
+            self.output.borrow_mut().encode(|out| proto.drain_control(out));
             self.dirty.notify_one();
         }
         result
     }
 
-    /// bound each write batch even if the peer advertises a very large window.
+    /// submit one DATA frame at a time so both the codec window and the
+    /// encoded byte budget can stop a large upload.
     pub fn data(&self, id: StreamId, data: &mut Bytes, end: bool) -> Result<bool, Error> {
+        const HEADER: usize = 9;
+        let mut output = self.output.borrow_mut();
         let mut proto = self.proto.borrow_mut();
-        let room = self.limit - self.queued.get();
-        let len = data.len().min(room).min(proto.send_window(id));
-        // an empty END_STREAM consumes no flow-control credit (RFC 9113 §6.9.1).
-        if len == 0 && !data.is_empty() {
-            return Ok(false);
+        loop {
+            // an empty END_STREAM needs a frame header but no window credit.
+            let room = output.room();
+            if room < HEADER {
+                return Ok(false);
+            }
+            let len = data
+                .len()
+                .min(room - HEADER)
+                .min(proto.peer_max_frame_size())
+                .min(proto.send_window(id));
+            if len == 0 && !data.is_empty() {
+                return Ok(false);
+            }
+            let mut chunk = data.split_to(len);
+            self.dirty.notify_one();
+            output.encode(|out| {
+                proto.encode_data(id, &mut chunk, end && data.is_empty(), out)
+            })?;
+            if data.is_empty() {
+                return Ok(true);
+            }
         }
-        let mut chunk = data.split_to(len);
-        proto.encode_data(
-            id,
-            &mut chunk,
-            end && data.is_empty(),
-            &mut self.output.borrow_mut(),
-        )?;
-        self.queued.set(self.queued.get() + len);
-        self.dirty.notify_one();
-        Ok(data.is_empty())
     }
 
-    /// headers and control frames have no HTTP/2 window. pause socket reads
-    /// if a blocked write already has another full control batch behind it.
-    pub fn buffer_control(&self) -> bool {
-        let mut proto = self.proto.borrow_mut();
-        if proto.has_pending_send() {
-            let mut out = self.output.borrow_mut();
-            let start = out.len();
-            proto.drain_control(&mut out);
-            let added: usize = out[start..].iter().map(Bytes::len).sum();
-            self.control.set(self.control.get() + added);
-        }
-        self.control.get() < self.limit
-    }
-
-    /// preserve wire order between HEADERS, DATA and later control frames.
-    pub fn take_output(&self, out: &mut Vec<Bytes>) {
-        mem::swap(out, &mut self.output.borrow_mut());
-        self.control.set(0);
-        self.proto.borrow_mut().drain_control(out);
-        if self.queued.replace(0) != 0 {
-            self.writable.notify_waiters();
-        }
+    pub fn flushed(&self) {
+        self.output.borrow_mut().flushed();
+        self.writable.notify_waiters();
     }
 
     pub fn close(&self) {
@@ -124,7 +110,9 @@ impl<S: Side> Connection<S> {
                 if let Some(stream) = self.stream(stream_id) {
                     stream.push(Frame::data(data), end_stream);
                 } else {
-                    self.proto.borrow_mut().release_recv_capacity(stream_id, data.len());
+                    self.update(|proto| {
+                        proto.release_recv_capacity(stream_id, data.len())
+                    });
                 }
             }
             Trailers { stream_id, trailers } => {
