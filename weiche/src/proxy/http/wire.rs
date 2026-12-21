@@ -12,7 +12,7 @@ use http::{
     uri::{Authority, PathAndQuery, Scheme},
 };
 use hyper::body::Body;
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, time::SystemTime};
 
 /// routing, upload and forwarding errors for a single request.
 pub enum ProxyError {
@@ -357,6 +357,11 @@ pub fn prepare_response(
     head: bool,
 ) {
     *response.version_mut() = version;
+    // a recipient with a clock supplies a missing Date before forwarding
+    // (RFC 9110 §6.6.1). local responses take the same path.
+    response.headers_mut().entry(header::DATE).or_insert_with(|| {
+        httpdate::fmt_http_date(SystemTime::now()).parse().expect("HTTP date")
+    });
     let status = response.status();
     let no_length = status.is_informational() || status == StatusCode::NO_CONTENT;
     if no_length || head || status == StatusCode::NOT_MODIFIED {

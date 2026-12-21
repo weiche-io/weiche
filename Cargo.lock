@@ -2406,6 +2406,7 @@ dependencies = [
  "http",
  "http-body-util",
  "http-serde-ext",
+ "httpdate",
  "hyper",
  "hyper-util",
  "insomnilog",
