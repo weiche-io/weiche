@@ -199,7 +199,10 @@ impl Worker {
             }
         });
         let mut connection = std::pin::pin!(
-            self.server.http1.serve_connection(stream, service).with_upgrades()
+            self.server
+                .http1
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .with_upgrades()
         );
         tokio::select! {
             result = &mut connection => {

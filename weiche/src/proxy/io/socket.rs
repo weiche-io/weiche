@@ -1,6 +1,5 @@
 //! plain HTTP transport on a worker-local nonblocking socket.
 use super::super::super::traffic::{Event, Flow};
-use hyper::rt::{Read, ReadBufCursor, Write};
 use socket2::SockRef;
 use std::{
     io::{self, IoSlice, Write as _},
@@ -9,8 +8,9 @@ use std::{
     task::{Context, Poll, ready},
 };
 use stellio::net::{PollSocket, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// keep independent read and write registrations across Hyper polls.
+/// keep independent read and write registrations across polls.
 pub struct PlainIo {
     /// one worker owns both readiness registrations.
     socket: PollSocket<net::TcpStream>,
@@ -19,35 +19,36 @@ pub struct PlainIo {
 }
 
 impl PlainIo {
-    /// transfer the stream to Hyper without duplicating the file descriptor.
+    /// adopt the stream without duplicating the file descriptor.
     pub fn new(stream: TcpStream) -> Self {
         Self { socket: stream.into_poll(), trace: Flow::default() }
     }
 }
 
-impl Read for PlainIo {
-    /// receive directly into the unfilled portion of Hyper's buffer.
+impl AsyncRead for PlainIo {
+    /// receive directly into the unfilled portion of the read buffer.
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
+        buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         let n = ready!(self.socket.poll_read(cx, |socket| {
             // safety: recv only writes the uninitialized region during this call.
-            SockRef::from(socket).recv(unsafe { buf.as_mut() })
+            SockRef::from(socket).recv(unsafe { buf.unfilled_mut() })
         }))?;
         // safety: recv initialized exactly the prefix it reported.
-        unsafe { buf.advance(n) };
+        unsafe { buf.assume_init(n) };
+        buf.advance(n);
         self.trace.read(n);
         Poll::Ready(Ok(()))
     }
 }
 
-impl Write for PlainIo {
-    /// return partial writes for Hyper to resume.
+impl AsyncWrite for PlainIo {
+    /// report only bytes accepted by the socket.
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

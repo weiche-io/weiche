@@ -6,7 +6,6 @@ use http_kit_h2::{
     Error,
     proto::{ProtoConn, ProtoEvent, Side},
 };
-use hyper_util::rt::TokioIo;
 use std::{future::pending, rc::Rc, time::Instant};
 use stellio::time::sleep_until;
 use tokio::io::{AsyncReadExt, ReadHalf, WriteHalf, split};
@@ -14,8 +13,8 @@ use tokio::io::{AsyncReadExt, ReadHalf, WriteHalf, split};
 /// keep partial reads and writes across polls of individual requests.
 pub struct Driver<S: Side> {
     pub connection: Rc<Connection<S>>,
-    reader: ReadHalf<TokioIo<Io>>,
-    writer: WriteHalf<TokioIo<Io>>,
+    reader: ReadHalf<Io>,
+    writer: WriteHalf<Io>,
     input: BytesMut,
     output: Batch,
     terminal: Option<Result<(), Error>>,
@@ -23,7 +22,7 @@ pub struct Driver<S: Side> {
 
 impl<S: Side> Driver<S> {
     pub fn new(io: Io, proto: ProtoConn<S>, limit: usize) -> Self {
-        let (reader, writer) = split(TokioIo::new(io));
+        let (reader, writer) = split(io);
         Self {
             connection: Rc::new(Connection::new(proto, limit)),
             reader,

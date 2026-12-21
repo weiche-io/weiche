@@ -31,7 +31,7 @@ impl ConnectionPool {
     pub async fn connect(&self, endpoint: &EndpointKey) -> anyhow::Result<Connected> {
         let (sender, connection) = http1::Builder::new()
             .max_buf_size(self.max_buffer)
-            .handshake(open(endpoint, &self.tcp).await?)
+            .handshake(hyper_util::rt::TokioIo::new(open(endpoint, &self.tcp).await?))
             .await?;
         let address = endpoint.address;
         let driver = connection.with_upgrades().unwrap_or_else(move |error| {

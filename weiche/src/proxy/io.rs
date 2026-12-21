@@ -9,7 +9,6 @@ pub use socket::PlainIo;
 pub use tls::TlsIo;
 
 use super::super::traffic::{Flow, Protocol};
-use hyper::rt::{Read, ReadBufCursor, Write};
 use send_wrapper::SendWrapper;
 use std::{
     io::{self, IoSlice},
@@ -17,6 +16,7 @@ use std::{
     task::{Context, Poll},
 };
 use stellio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// worker-local HTTP transport covering plain TCP and io_uring TLS connections.
 pub struct Io(
@@ -52,7 +52,7 @@ impl Io {
     }
 }
 
-/// dispatch hyper operations to the concrete adapter after checking thread ownership.
+/// dispatch I/O operations to the concrete adapter after checking thread ownership.
 macro_rules! transport {
     ($method:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
         #[doc = concat!("forward `", stringify!($method), "` to the pinned socket adapter.")]
@@ -70,11 +70,11 @@ macro_rules! transport {
     };
 }
 
-impl Read for Io {
-    transport!(poll_read(buf: ReadBufCursor<'_>) -> ());
+impl AsyncRead for Io {
+    transport!(poll_read(buf: &mut ReadBuf<'_>) -> ());
 }
 
-impl Write for Io {
+impl AsyncWrite for Io {
     transport!(poll_write(buf: &[u8]) -> usize);
     transport!(poll_write_vectored(bufs: &[IoSlice<'_>]) -> usize);
     transport!(poll_flush() -> ());

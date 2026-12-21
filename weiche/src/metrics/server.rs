@@ -141,7 +141,7 @@ async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
     let render = Rc::new(render);
     loop {
         let stream = match listener.accept().await {
-            Ok((stream, _)) => PlainIo::new(stream),
+            Ok((stream, _)) => hyper_util::rt::TokioIo::new(PlainIo::new(stream)),
             Err(error) => {
                 log!(warn, "metrics accept failed", error = error.to_string());
                 sleep(ACCEPT_RETRY).await;
@@ -154,7 +154,7 @@ async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
 
 /// track reads on the metrics socket until hyper parses a request header.
 struct ScrapeIo<'a> {
-    stream: PlainIo,
+    stream: hyper_util::rt::TokioIo<PlainIo>,
     reads: &'a RefCell<ReadState>,
 }
 
@@ -248,7 +248,10 @@ impl Write for ScrapeIo<'_> {
 }
 
 /// serve one HTTP/1.1 connection and cancel reads that stall mid-header.
-async fn serve_connection(stream: PlainIo, render: Rc<impl Fn() -> String>) {
+async fn serve_connection(
+    stream: hyper_util::rt::TokioIo<PlainIo>,
+    render: Rc<impl Fn() -> String>,
+) {
     // require the first request to arrive promptly on a newly accepted socket.
     let reads = RefCell::new(ReadState {
         header: HeaderRead::Reading(Alarm::at(Instant::now() + HEADER_READ_TIMEOUT)),

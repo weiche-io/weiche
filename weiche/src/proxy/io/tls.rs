@@ -1,6 +1,5 @@
-//! adapt rustls plaintext to Hyper on the same Stellio socket as the handshake.
+//! adapt rustls plaintext on the same Stellio socket as the handshake.
 use super::transport::Transport;
-use hyper::rt::{Read, ReadBufCursor, Write as HyperWrite};
 use rustls::Connection;
 use std::{
     future::poll_fn,
@@ -10,6 +9,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll, ready},
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// convert a rustls protocol failure to an invalid-data socket error.
 pub fn tls_error(error: rustls::Error) -> io::Error {
@@ -112,8 +112,8 @@ impl TlsIo {
     }
 }
 
-/// initialize only the prefix of hyper's buffer that contains decrypted bytes.
-fn copy_plaintext(conn: &mut Connection, buf: &mut ReadBufCursor<'_>) -> io::Result<()> {
+/// initialize only the prefix of the read buffer that contains decrypted bytes.
+fn copy_plaintext(conn: &mut Connection, buf: &mut ReadBuf<'_>) -> io::Result<()> {
     let mut reader = conn.reader();
     let chunk = reader.fill_buf()?;
     let n = chunk.len().min(buf.remaining());
@@ -122,12 +122,12 @@ fn copy_plaintext(conn: &mut Connection, buf: &mut ReadBufCursor<'_>) -> io::Res
     Ok(())
 }
 
-impl Read for TlsIo {
+impl AsyncRead for TlsIo {
     /// deliver buffered plaintext before driving the next record read.
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
+        buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
@@ -137,7 +137,7 @@ impl Read for TlsIo {
             if let Some(error) = &self.read_error {
                 return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
             }
-            match copy_plaintext(&mut self.conn, &mut buf) {
+            match copy_plaintext(&mut self.conn, buf) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return Poll::Ready(result),
             }
@@ -151,7 +151,7 @@ impl Read for TlsIo {
     }
 }
 
-impl HyperWrite for TlsIo {
+impl AsyncWrite for TlsIo {
     /// queue a plaintext slice and drive any pending ciphertext write.
     fn poll_write(
         mut self: Pin<&mut Self>,
