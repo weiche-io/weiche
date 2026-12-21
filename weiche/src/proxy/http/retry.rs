@@ -1,5 +1,6 @@
 //! retry a selected HTTP rule within its request deadline and additional attempt budget.
 use super::{
+    super::up::Outcome,
     Access, Cluster, Exchange, ProxyError, ProxyService, RequestBody, Selection, Upgrade,
     replay::Replay,
     wire::{prepare_upload, timed_out},
@@ -80,10 +81,15 @@ impl ProxyService {
             let (result, unsent) = match budget.dispatch(end, admission).await {
                 Err(error) => (Err(error), Some(next)),
                 Ok(sender) => {
-                    let mut request = Some(next.prepare(&mut replay)?);
-                    let send =
-                        sender.send(&mut request, &mut upgrade, end, policy.is_none());
-                    (budget.dispatch(end, send).await, request.map(Next::Returned))
+                    let request = next.prepare(&mut replay)?;
+                    let send = sender.send(request, &mut upgrade, end, policy.is_none());
+                    match budget.dispatch(end, send).await {
+                        Ok(Outcome::Response(exchange)) => (Ok(exchange), None),
+                        Ok(Outcome::Unsent(request, error)) => {
+                            (Err(error.into()), Some(Next::Returned(request)))
+                        }
+                        Err(error) => (Err(error), None),
+                    }
                 }
             };
             let retry = policy.filter(|p| {

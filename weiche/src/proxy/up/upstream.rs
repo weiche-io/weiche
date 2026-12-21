@@ -3,14 +3,13 @@ use super::super::http::{RequestBody, ResponseBody};
 use super::{
     super::super::ir::Protocol,
     deadline::TimedBody,
-    http1::Lease,
-    http2::Http2Lease,
     pool::{ConnectionPool, Endpoint, PooledBody, ResponseLease},
     upgrade::{Tunnel, Upgrade},
 };
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
+use hyper::client::conn::TrySendError;
 use std::{mem::DropGuard, rc::Rc, time::Instant};
 
 /// a response with its streaming budget and optional upgraded transport.
@@ -47,6 +46,28 @@ impl Exchange {
     }
 }
 
+/// hyper only returns a request when the sender never dispatched it.
+pub enum Outcome {
+    /// the peer returned response headers.
+    Response(Exchange),
+    /// the upload and its framing are intact.
+    Unsent(Request<RequestBody>, hyper::Error),
+}
+
+impl Outcome {
+    /// only an undispatched request can shed the current attempt's timer and guard.
+    fn failed<G: 'static>(
+        mut error: TrySendError<Request<TimedBody<RequestBody, G>>>,
+    ) -> anyhow::Result<Self> {
+        let Some(request) = error.take_message() else {
+            return Err(error.into_error().into());
+        };
+        let (head, body) = request.into_parts();
+        let request = Request::from_parts(head, body.into_inner()?);
+        Ok(Self::Unsent(request, error.into_error()))
+    }
+}
+
 /// a reserved sender bound to the endpoint that supplied it.
 pub struct Sender<'a> {
     pool: &'a ConnectionPool,
@@ -77,98 +98,73 @@ impl ConnectionPool {
 }
 
 impl Sender<'_> {
-    /// without a route retry policy, replace one stale sender under the same deadline.
+    /// replace one stale sender when the route has no retry policy of its own.
     pub async fn send(
         self,
-        pending: &mut Option<Request<RequestBody>>,
+        request: Request<RequestBody>,
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
-        mut recover_stale: bool,
-    ) -> anyhow::Result<Exchange> {
-        let Self { pool, endpoint, lease } = self;
-        let mut lease = DropGuard::dismiss(lease);
-        loop {
-            let response = match lease {
-                ResponseLease::Http1(sender) => {
-                    Self::http1(sender, pending, upgrade, end).await?
-                }
-                ResponseLease::Http2(sender) => {
-                    Self::http2(sender, endpoint, pending, end).await?
-                }
-            };
-            if let Some(exchange) = response {
-                return Ok(exchange);
-            }
-            if !recover_stale {
-                anyhow::bail!("backend closed before dispatch");
-            }
-            recover_stale = false;
-            lease = DropGuard::dismiss(pool.admit(endpoint, false).await?.lease);
+        recover: bool,
+    ) -> anyhow::Result<Outcome> {
+        let pool = self.pool;
+        let endpoint = self.endpoint;
+        let pooled = match &*self.lease {
+            ResponseLease::Http1(lease) => lease.reused,
+            ResponseLease::Http2(_) => true,
+        };
+        let outcome = self.dispatch(request, upgrade, end).await?;
+        if recover
+            && pooled
+            && let Outcome::Unsent(request, _) = outcome
+        {
+            let fresh = pool.admit(endpoint, false).await?;
+            return fresh.dispatch(request, upgrade, end).await;
         }
+        Ok(outcome)
     }
 
-    /// retain the connection slot across an HTTP/1 protocol switch.
-    async fn http1(
-        mut lease: Lease,
-        pending: &mut Option<Request<RequestBody>>,
+    /// dispatch once, retaining the lease across the response or protocol switch.
+    async fn dispatch(
+        self,
+        request: Request<RequestBody>,
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
-    ) -> anyhow::Result<Option<Exchange>> {
-        let request = pending.take().expect("request available for dispatch");
-        let request = request.map(|body| TimedBody::new(body, end));
-        let mut response = match lease.sender().try_send_request(request).await {
-            Ok(response) => response,
-            Err(mut error) => {
-                // hyper returns the message only when no bytes were dispatched.
-                if let Some(request) = error.take_message() {
-                    let (parts, body) = request.into_parts();
-                    *pending = Some(Request::from_parts(parts, body.into_inner()?));
-                    if lease.reused {
-                        return Ok(None);
+    ) -> anyhow::Result<Outcome> {
+        let mut lease = DropGuard::dismiss(self.lease);
+        let mut response = match &mut lease {
+            ResponseLease::Http1(lease) => {
+                let request = request.map(|body| TimedBody::new(body, end));
+                match lease.sender().try_send_request(request).await {
+                    Ok(response) => response,
+                    Err(error) => return Outcome::failed(error),
+                }
+            }
+            ResponseLease::Http2(lease) => {
+                let request = request.map(|body| lease.upload(body, end));
+                match lease.sender().try_send_request(request).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        // retire the shared sender before another stream can select it.
+                        if error.message().is_some() {
+                            self.endpoint.retire_http2(lease);
+                        }
+                        return Outcome::failed(error);
                     }
                 }
-                return Err(error.into_error().into());
             }
         };
-        let (response, tunnel) = if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let offer = upgrade
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("unexpected backend upgrade"))?;
-            let tunnel = offer.accept(&mut response, lease)?;
-            (response.map(PooledBody::upgraded), Some(tunnel))
-        } else {
-            (response.map(|b| PooledBody::new(b, ResponseLease::Http1(lease))), None)
-        };
-        Ok(Some(Exchange::upstream(response, tunnel, end)))
-    }
-
-    /// retire a stale HTTP/2 sender before retrying an undispatched stream.
-    async fn http2(
-        lease: Http2Lease,
-        endpoint: &Endpoint,
-        pending: &mut Option<Request<RequestBody>>,
-        end: Option<Instant>,
-    ) -> anyhow::Result<Option<Exchange>> {
-        let request = pending.take().expect("request available for dispatch");
-        match lease
-            .sender()
-            .try_send_request(request.map(|body| lease.upload(body, end)))
-            .await
-        {
-            Ok(response) => Ok(Some(Exchange::upstream(
-                response.map(|b| PooledBody::new(b, ResponseLease::Http2(lease))),
-                None,
-                end,
-            ))),
-            Err(mut error) => {
-                let Some(request) = error.take_message() else {
-                    return Err(error.into_error().into());
-                };
-                endpoint.retire_http2(&lease);
-                let (parts, body) = request.into_parts();
-                *pending = Some(Request::from_parts(parts, body.into_inner()?));
-                Ok(None)
+        let (response, tunnel) = match lease {
+            ResponseLease::Http1(lease)
+                if response.status() == StatusCode::SWITCHING_PROTOCOLS =>
+            {
+                let offer = upgrade
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("unexpected backend upgrade"))?;
+                let tunnel = offer.accept(&mut response, lease)?;
+                (response.map(PooledBody::upgraded), Some(tunnel))
             }
-        }
+            lease => (response.map(|body| PooledBody::new(body, lease)), None),
+        };
+        Ok(Outcome::Response(Exchange::upstream(response, tunnel, end)))
     }
 }
