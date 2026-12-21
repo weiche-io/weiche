@@ -6,27 +6,23 @@ use super::super::{
     config::RuntimeConfig,
     io::{AcceptedTls, Io, TlsIo},
     net::tcp,
-    stopped,
-    up::Tunnel,
     worker::{HttpListener, Task, Worker},
 };
-use super::{
-    ProxyService, RequestBody, access::Access, h2, timing::MeasuredBody,
-    wire::continue_response,
-};
+use super::{ProxyService, RequestBody, access::Access, h1, h2, wire::continue_response};
 use futures::{
     FutureExt, StreamExt, TryFutureExt,
     future::{Fuse, FusedFuture},
     stream,
 };
 use http::Request;
-use hyper::{server::conn::http1, service::service_fn};
+use http_kit_h1::Limits;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use stellio::{
     self as runtime,
     net::TcpStream,
     time::{timeout, timeout_at},
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 /// downstream HTTP/1 and HTTP/2 server configured for one worker.
@@ -34,7 +30,7 @@ pub struct Server {
     /// worker-local routes and connection pools.
     pub service: Rc<ProxyService>,
     /// HTTP/1 server with upgrade support.
-    http1: http1::Builder,
+    http1: Limits,
     /// HTTP/2 server with per-stream informational responses.
     http2: h2::Server,
 }
@@ -44,10 +40,7 @@ impl Server {
     pub fn new(service: ProxyService, config: &RuntimeConfig) -> Self {
         let http2 =
             h2::Server::new(config.http2_max_concurrent_streams, config.http_max_buffer);
-        let mut http1 = http1::Builder::new();
-        http1
-            .max_headers(config.http_max_headers)
-            .max_buf_size(config.http_max_buffer);
+        let http1 = h1::limits(config);
         Self { http1, service: Rc::new(service), http2 }
     }
 }
@@ -66,7 +59,7 @@ impl Worker {
         let worker = self.clone();
         let task = async move {
             let (connections, _) = watch::channel(false);
-            // hyper connections run independently so upgraded tunnels can finish draining.
+            // track active connections and tunnels through listener shutdown.
             tcp::accept(
                 &worker.admission,
                 &socket,
@@ -151,74 +144,101 @@ impl Worker {
         };
         drop(certs);
         let drain = self.runtime.connection_drain_timeout;
-        let owner = Rc::new(Owner {
+        let owner = Owner {
             _permit: permit,
             tls_listener,
-            shutdown: shutdown.clone(),
             drain,
-        });
-        if h2 {
-            if let Err(error) = self
-                .server
+            shutdown: shutdown.clone(),
+        };
+        let result = if h2 {
+            self.server
                 .serve_http2(stream, &listener, peer, &owner, shutdown)
                 .await
-            {
-                log!(
-                    debug,
-                    "http/2 connection ended",
-                    peer = peer.to_string(),
-                    error = error.to_string()
-                );
-            }
-            return;
-        }
-        let service = service_fn(|request| {
-            let version = request.version();
-            let metric = self.server.service.measure(version);
-            let mut access = Access::start(peer, &request);
-            let service = self.server.service.clone();
-            let listener = listener.clone();
-            let owner = owner.clone();
-            async move {
-                let exchange = service
-                    .call(
-                        &listener,
-                        owner.tls_listener.as_deref(),
-                        peer,
-                        request.map(RequestBody::Incoming),
-                        access.as_mut(),
-                    )
-                    .await?;
-                if let Some(access) = access {
-                    access.responded(exchange.response.status());
-                }
-                if let Some(tunnel) = exchange.tunnel {
-                    runtime::spawn(owner.relay(tunnel)).detach();
-                }
-                Ok::<_, io::Error>(MeasuredBody::wrap(exchange.response, metric))
-            }
-        });
-        let mut connection = std::pin::pin!(
+        } else {
             self.server
-                .http1
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                .with_upgrades()
-        );
-        tokio::select! {
-            result = &mut connection => {
-                if let Err(error) = result {
-                    log!(debug, "http connection ended", peer = peer.to_string(), error = error.to_string());
-                }
-            }
-            _ = shutdown.changed() => {
-                connection.as_mut().graceful_shutdown();
-                let _ = timeout(drain, connection).await;
-            }
+                .serve_http1(stream, &listener, peer, &owner, shutdown)
+                .await
+        };
+        if let Err(error) = result {
+            log!(
+                debug,
+                "http connection ended",
+                peer = peer.to_string(),
+                error = error.to_string()
+            );
         }
     }
 }
 
 impl Server {
+    /// process pipelined requests in order, draining only the active exchange.
+    async fn serve_http1(
+        &self,
+        io: Io,
+        listener: &Binding,
+        peer: SocketAddr,
+        owner: &Owner,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let mut socket = h1::Socket::new(io, self.http1.clone());
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                request = socket.request() => request?,
+            };
+            let Some((info, request)) = next else { break };
+            let mut active = std::pin::pin!(async {
+                let metric = self.service.measure(info.version);
+                let mut access = Access::start(peer, &request);
+                let exchange = {
+                    let mut route = std::pin::pin!(self.service.call(
+                        listener,
+                        owner.tls_listener.as_deref(),
+                        peer,
+                        request.map(RequestBody::Incoming),
+                        access.as_mut(),
+                    ));
+                    // only look ahead when the upload no longer owns the reader.
+                    tokio::select! {
+                        biased;
+                        result = &mut route => result?,
+                        more = socket.readable(), if socket.finished() => {
+                            if !more? {
+                                return Ok::<_, anyhow::Error>(false);
+                            }
+                            route.await?
+                        }
+                    }
+                };
+                let status = exchange.response.status();
+                if let Some(access) = access {
+                    access.responded(status);
+                }
+                let close = *owner.shutdown.borrow();
+                let write = socket.respond(&info, exchange.response, close);
+                let keep_alive = match exchange.deadline {
+                    Some(end) => timeout_at(end, write).await?,
+                    None => write.await,
+                }?;
+                metric.finish(status);
+                if let Some(tunnel) = exchange.tunnel {
+                    tunnel.relay(&mut socket).await?;
+                }
+                Ok(keep_alive)
+            });
+            tokio::select! {
+                result = &mut active => if !result? { break },
+                _ = shutdown.changed() => {
+                    let _ = timeout(owner.drain, active).await;
+                    break;
+                }
+            }
+        }
+        socket.shutdown().await?;
+        Ok(())
+    }
+
     /// keep polling the connection while individual streams wait for capacity.
     async fn serve_http2(
         &self,
@@ -308,23 +328,6 @@ struct Owner {
     shutdown: watch::Receiver<bool>,
     /// grace period for a tunnel that is still transferring bytes.
     drain: Duration,
-}
-
-impl Owner {
-    /// relay locally and preserve the listener's normal drain interval on shutdown.
-    async fn relay(self: Rc<Self>, tunnel: Tunnel) {
-        let mut relay = std::pin::pin!(tunnel.relay());
-        let result = tokio::select! {
-            result = &mut relay => result,
-            _ = stopped(self.shutdown.clone()) => match timeout(self.drain, relay).await {
-                Ok(result) => result,
-                Err(_) => return,
-            },
-        };
-        if let Err(error) = result {
-            log!(debug, "http tunnel ended", error = error.to_string());
-        }
-    }
 }
 
 /// a listener without a hostname also accepts clients that omit SNI.

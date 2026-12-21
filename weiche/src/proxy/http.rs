@@ -11,7 +11,6 @@ mod replay;
 mod retry;
 mod router;
 pub mod server;
-mod timing;
 mod upload;
 pub mod wire;
 
@@ -285,7 +284,7 @@ impl ProxyService {
         &self,
         listener: &Binding,
         peer: SocketAddr,
-        mut request: Request<RequestBody>,
+        request: Request<RequestBody>,
         original: &Authority,
         selection: &Selection,
         mut access: Option<&mut Access>,
@@ -310,7 +309,7 @@ impl ProxyService {
         }
         let filters = &backend.filters;
         let cluster = &backend.cluster;
-        let upgrade = Upgrade::request(&mut request, cluster.spec.protocol)?;
+        let upgrade = Upgrade::request(&request, cluster.spec.protocol)?;
         let (mut head, body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
             &mut head,

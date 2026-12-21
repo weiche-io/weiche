@@ -2,18 +2,17 @@
 use super::{
     super::{
         super::ir::Protocol,
-        http::wire::{ProxyError, header_tokens},
+        http::{
+            h1::Socket,
+            wire::{ProxyError, header_tokens},
+        },
     },
     http1::Lease,
 };
 use http::{HeaderMap, HeaderValue, Request, Response, Version, header};
-use hyper::upgrade::{OnUpgrade, on};
-use hyper_util::rt::TokioIo;
 
-/// the offered protocols and the client's pending HTTP/1 transport.
+/// protocols offered by the downstream client.
 pub struct Upgrade {
-    /// downstream transport after the 101 has been flushed.
-    downstream: OnUpgrade,
     /// validated protocol list as received on the wire.
     protocols: Vec<HeaderValue>,
 }
@@ -44,7 +43,7 @@ fn protocols(headers: &HeaderMap) -> Option<Vec<HeaderValue>> {
 impl Upgrade {
     /// capture a valid client offer before the request extensions reach the upstream.
     pub fn request<B>(
-        request: &mut Request<B>,
+        request: &Request<B>,
         protocol: Protocol,
     ) -> Result<Option<Self>, ProxyError> {
         if !request.headers().contains_key(header::UPGRADE) {
@@ -55,7 +54,7 @@ impl Upgrade {
         }
         let protocols =
             protocols(request.headers()).ok_or(ProxyError::UnsupportedUpgrade)?;
-        Ok(Some(Self { downstream: on(request), protocols }))
+        Ok(Some(Self { protocols }))
     }
 
     /// restore only the handshake fields after stripping hop-by-hop headers.
@@ -80,11 +79,7 @@ impl Upgrade {
                 "backend selected an unoffered protocol"
             );
         }
-        Ok(Tunnel {
-            downstream: self.downstream,
-            protocols: selected,
-            lease,
-        })
+        Ok(Tunnel { protocols: selected, lease })
     }
 }
 
@@ -117,8 +112,6 @@ fn restore(headers: &mut HeaderMap, protocols: &[HeaderValue]) {
 
 /// pending bidirectional tunnel holding the dedicated upstream connection slot.
 pub struct Tunnel {
-    /// client's upgraded transport, including already-buffered bytes.
-    downstream: OnUpgrade,
     /// protocols confirmed by the upstream.
     protocols: Vec<HeaderValue>,
     /// keep the socket and capacity alive until the tunnel closes.
@@ -132,9 +125,8 @@ impl Tunnel {
     }
 
     /// copy both directions with half-closes using poll-trait adapters on the Stellio worker.
-    pub async fn relay(mut self) -> anyhow::Result<()> {
-        let mut down = TokioIo::new(self.downstream.await?);
-        tokio::io::copy_bidirectional(&mut down, self.lease.socket()).await?;
+    pub async fn relay(mut self, down: &mut Socket) -> anyhow::Result<()> {
+        tokio::io::copy_bidirectional(down, self.lease.socket()).await?;
         Ok(())
     }
 }

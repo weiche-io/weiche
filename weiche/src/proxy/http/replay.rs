@@ -31,7 +31,7 @@ impl Replay {
         }
         let (head, body) = request.into_parts();
         let finished = Rc::new(OnceCell::new());
-        // hyper need never poll an empty upload, so mark it complete at selection time.
+        // an empty upload needs no body poll to become replayable.
         let body = if body.is_end_stream() {
             finished.set(Buffered::default()).ok();
             body

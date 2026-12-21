@@ -141,7 +141,7 @@ pub fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
     values.next().is_none().then_some(value)
 }
 
-/// hyper removes one chunked coding. stripping any other coding would
+/// the codec removes one chunked coding. stripping any other coding would
 /// silently change the payload delivered to the next hop (RFC 9112 §6.1).
 pub fn decoded(headers: &HeaderMap) -> bool {
     !headers.contains_key(header::TRANSFER_ENCODING)
@@ -182,7 +182,7 @@ pub fn decode_response(headers: &mut HeaderMap) -> anyhow::Result<()> {
 }
 
 /// multiplexed clients can wait for permission before sending DATA. HTTP/1
-/// gets its interim response from hyper on the first body read (RFC 9110 §10.1.1).
+/// handles the expectation when parsing the head (RFC 9110 §10.1.1).
 pub fn continue_response(request: &Request<RequestBody>) -> Option<Response<()>> {
     if request.body().is_end_stream()
         || !header_tokens(request.headers(), header::EXPECT)
@@ -380,7 +380,6 @@ pub fn prepare_response(
         && response.headers().contains_key(header::TRAILER)
         && !response.body().is_end_stream()
     {
-        // hyper can infer a fixed length even after removing Content-Length.
         // HTTP/1.1 needs chunked encoding to carry the trailing section.
         set_chunked(response.headers_mut());
     }

@@ -4,6 +4,7 @@ use super::super::{
     up::{Http2Lease, PooledBody, TimedBody},
 };
 use super::{
+    h1::Incoming,
     h2::{Incoming as Http2Body, Receive},
     replay::{Buffered, Recording},
     upload::Upload,
@@ -11,7 +12,6 @@ use super::{
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::Full;
-use hyper::body::Incoming;
 use std::{
     io,
     pin::Pin,

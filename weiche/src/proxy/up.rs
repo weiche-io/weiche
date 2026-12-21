@@ -10,5 +10,5 @@ mod upstream;
 pub use deadline::{Deadlines, TimedBody};
 pub use http2::Http2Lease;
 pub use pool::{ConnectionPool, PooledBody};
-pub use upgrade::{Tunnel, Upgrade};
+pub use upgrade::Upgrade;
 pub use upstream::Exchange;
