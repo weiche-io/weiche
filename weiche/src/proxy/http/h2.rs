@@ -2,6 +2,7 @@
 //! stream state and flow control. the worker owns sockets and cancellation.
 mod connection;
 mod driver;
+mod inbox;
 mod stream;
 
 use super::{super::io::Io, RequestBody, ResponseBody};

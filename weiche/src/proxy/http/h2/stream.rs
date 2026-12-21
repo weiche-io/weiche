@@ -1,5 +1,5 @@
 //! one HTTP/2 exchange, shared by independent sending and receiving halves.
-use super::{super::wire::strip_hop_headers, Connection};
+use super::{super::wire::strip_hop_headers, Connection, inbox::Inbox};
 use bytes::Bytes;
 use http::{HeaderMap, Response, header, response::Parts};
 use http_body_util::BodyExt;
@@ -10,7 +10,6 @@ use http_kit_h2::{
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     future::poll_fn,
     io,
     mem::DropGuard,
@@ -26,7 +25,7 @@ pub struct Stream<S: Side> {
     pub id: StreamId,
     pub replied: Cell<bool>,
     head: Cell<Option<(Parts, Option<u64>)>>,
-    frames: RefCell<VecDeque<Frame<Bytes>>>,
+    inbox: RefCell<Option<Inbox>>,
     ended: Cell<bool>,
     reader: Cell<Option<Waker>>,
     failure: RefCell<Option<Error>>,
@@ -40,7 +39,7 @@ impl<S: Side> Stream<S> {
             id,
             replied: Cell::default(),
             head: Cell::default(),
-            frames: RefCell::default(),
+            inbox: RefCell::new(Some(Inbox::default())),
             ended: Cell::new(ended),
             reader: Cell::default(),
             failure: RefCell::default(),
@@ -56,8 +55,27 @@ impl<S: Side> Stream<S> {
     }
 
     pub fn push(&self, frame: Frame<Bytes>, end: bool) {
-        self.frames.borrow_mut().push_back(frame);
+        if let Some(inbox) = self.inbox.borrow_mut().as_mut() {
+            inbox.push(frame);
+        } else if let Some(data) = frame.data_ref() {
+            self.release(data.len());
+        }
         self.wake(end);
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes != 0 {
+            self.conn.update(|proto| proto.release_recv_capacity(self.id, bytes));
+        }
+    }
+
+    /// the response can outlive its request body. release queued credit
+    /// immediately and return future DATA to the window without buffering it.
+    fn discard(&self) {
+        self.reader.take();
+        if let Some(inbox) = self.inbox.take() {
+            self.release(inbox.unread());
+        }
     }
 
     fn wake(&self, end: bool) {
@@ -141,17 +159,9 @@ impl<S: Side> Drop for Stream<S> {
         } else {
             Reason::INTERNAL_ERROR
         };
-        self.conn.update(|proto| {
-            proto.send_reset(self.id, reason);
-            let unread = self
-                .frames
-                .get_mut()
-                .iter()
-                .filter_map(Frame::data_ref)
-                .map(Bytes::len)
-                .sum();
-            proto.release_recv_capacity(self.id, unread);
-        });
+        self.conn.update(|proto| proto.send_reset(self.id, reason));
+        // a cancelled attempt may never have taken its response body.
+        self.discard();
     }
 }
 
@@ -202,6 +212,7 @@ impl<S: Side> Drop for Receive<S> {
         if S::IS_CLIENT && !self.stream.ended.get() {
             self.stream.cancel();
         }
+        self.stream.discard();
     }
 }
 
@@ -215,11 +226,9 @@ impl<S: Side> Body for Receive<S> {
     ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
         let this = self.get_mut();
         let stream = &this.stream;
-        if let Some(frame) = stream.frames.borrow_mut().pop_front() {
+        if let Some(frame) = stream.inbox.borrow_mut().as_mut().and_then(Inbox::pop) {
             if let Some(data) = frame.data_ref() {
-                stream
-                    .conn
-                    .update(|proto| proto.release_recv_capacity(stream.id, data.len()));
+                stream.release(data.len());
                 if let Some(left) = &mut this.remaining {
                     *left = left.saturating_sub(data.len() as u64);
                 }
@@ -237,7 +246,8 @@ impl<S: Side> Body for Receive<S> {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.stream.ended.get() && self.stream.frames.borrow().is_empty()
+        self.stream.ended.get()
+            && self.stream.inbox.borrow().as_ref().is_none_or(Inbox::is_empty)
     }
 
     fn size_hint(&self) -> SizeHint {
