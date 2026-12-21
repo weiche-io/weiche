@@ -38,8 +38,10 @@ missed arrival count, recovery time or sustainable capacity is inferred.
 
 Each profile runs every client workload twice per round. The gateway
 forwards `/h1` over HTTP/1.1 and `/h2` over cleartext HTTP/2 (h2c).
-Both Service ports target the same origin listener. Only the h2c port
-sets `appProtocol: kubernetes.io/h2c`. TLS terminates at the gateway.
+The same origin serves HTTP/1.1 on 8080 and HTTP/2 on 8081. Separate
+destinations prevent TCP port exhaustion on one protocol from consuming
+the other's port space. Only 8081 sets `appProtocol: kubernetes.io/h2c`.
+TLS terminates at the gateway.
 
 | Profile | Client protocol | Clients (-c) | Max streams per client (-m) | Requests (-n) |
 | --- | --- | ---: | ---: | ---: |

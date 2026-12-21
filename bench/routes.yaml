@@ -22,7 +22,7 @@ spec:
   type: NodePort
   ports:
     - {name: http, port: 8080, nodePort: 30083}
-    - {name: h2c, port: 8081, targetPort: 8080, appProtocol: kubernetes.io/h2c}
+    - {name: h2c, port: 8081, appProtocol: kubernetes.io/h2c}
 ---
 apiVersion: v1
 kind: Service
