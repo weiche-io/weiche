@@ -6,15 +6,6 @@ use super::{
 };
 use http::Request;
 
-/// a peer's REFUSED_STREAM guarantees that it did not process this HTTP/2 request.
-fn refused_stream(error: &anyhow::Error) -> bool {
-    // a downstream upload failure can also contain an h2 reset. only a transport
-    // error from the upstream sender establishes that replay is safe.
-    error.downcast_ref::<h2::Error>().is_some_and(|e| {
-        e.is_remote() && e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM)
-    })
-}
-
 /// an upload the route still owns, before handing it to a sender.
 enum Next {
     /// start the original stream or frame a complete replay.
@@ -93,7 +84,7 @@ impl ProxyService {
                         // timeout is ambiguous, so only idempotent requests may be repeated.
                         Err(error) => {
                             unsent.is_some()
-                                || refused_stream(error)
+                                || super::h2::rejected(error)
                                 || (idempotent && timed_out(error))
                         }
                     }

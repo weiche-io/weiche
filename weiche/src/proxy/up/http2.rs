@@ -1,17 +1,11 @@
 //! a shared HTTP/2 connection and its active request and response streams.
 use super::{
-    super::http::{
-        RequestBody, ResponseBody,
-        h2::{Receive, send},
-    },
+    super::http::{RequestBody, ResponseBody, h2},
     connector::Connected,
     deadline::TimedBody,
     pool::{ConnectionPool, Endpoint, Slot},
     upstream::Exchange,
 };
-use bytes::Bytes;
-use futures::FutureExt;
-use h2::client::SendRequest;
 use http::{Request, Response};
 use hyper::body::Body;
 use std::{
@@ -77,8 +71,8 @@ impl ConnectionPool {
             .borrow()
             .iter()
             .find(|connection| {
-                let peer = connection.transport.sender.current_max_send_streams();
-                connection.active.get() < peer.min(self.max_streams)
+                connection.active.get() < self.max_streams
+                    && connection.transport.sender.available()
             })
             .map(Http2Connection::lease)
     }
@@ -87,7 +81,7 @@ impl ConnectionPool {
 /// shared HTTP/2 upstream connection and its active stream counter.
 pub struct Http2Connection {
     /// multiplexed sender and its worker driver.
-    transport: Connected<SendRequest<Bytes>>,
+    transport: Connected<h2::Client>,
     /// reservation for the underlying connection.
     slot: Slot,
     /// streams with either upload or response still active.
@@ -99,14 +93,7 @@ pub struct Http2Connection {
 impl Http2Connection {
     /// check whether the connection closed or sat idle past timeout.
     pub fn expired(&self, timeout: Duration) -> bool {
-        // a fresh handle has no pending open. readiness reports GOAWAY
-        // even while existing streams are still draining.
-        self.transport
-            .sender
-            .clone()
-            .ready()
-            .now_or_never()
-            .is_some_and(|r| r.is_err())
+        self.transport.sender.closing()
             || self.idle_since().is_some_and(|since| since.elapsed() >= timeout)
     }
 
@@ -147,20 +134,18 @@ impl Http2Lease {
         pending: &mut Option<Request<RequestBody>>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
-        let mut sender = self.connection.transport.sender.clone().ready().await?;
-        let (head, body) = pending.take().expect("pending upload").into_parts();
-        let empty = body.is_end_stream();
-        let (mut response, stream) =
-            sender.send_request(Request::from_parts(head, ()), empty)?;
-        let response = if empty {
+        let (stream, body) = self.connection.transport.sender.open(pending)?;
+        let mut response = std::pin::pin!(stream.receive());
+        let response = if body.is_end_stream() {
             response.await?
         } else {
             // a dropped attempt cancels its upload. only after receiving a
             // final response can a duplex upload outlive the header deadline.
             let lease = self.clone();
+            let sender = stream.clone();
             let mut upload = runtime::spawn(async move {
                 let _lease = lease;
-                let write = send(stream, body);
+                let write = sender.send(body);
                 match end {
                     Some(end) => timeout_at(end, write).await?,
                     None => write.await,
@@ -179,8 +164,7 @@ impl Http2Lease {
                 }
             }
         };
-        let (mut head, stream) = response.into_parts();
-        let body = Receive::new(stream, &mut head.headers);
+        let (head, body) = response.into_parts();
         let body = ResponseBody::Http2(TimedBody::guarded(body, self, end));
         Ok(Exchange {
             response: Response::from_parts(head, body),

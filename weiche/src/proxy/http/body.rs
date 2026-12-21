@@ -4,7 +4,7 @@ use super::super::{
     up::{Http2Lease, PooledBody, TimedBody},
 };
 use super::{
-    h2::Receive,
+    h2::{Incoming as Http2Body, Receive},
     replay::{Buffered, Recording},
     upload::Upload,
 };
@@ -58,7 +58,7 @@ pub enum ResponseBody {
         Full<Bytes>,
     ),
     /// one stream whose upload may still be in progress.
-    Http2(TimedBody<Receive, Rc<Http2Lease>>),
+    Http2(TimedBody<Http2Body, Rc<Http2Lease>>),
     /// HTTP/1 response with an exclusive lease.
     Http1(
         /// leased body with its attempt deadline.

@@ -11,27 +11,17 @@ use super::super::{
     worker::{HttpListener, Task, Worker},
 };
 use super::{
-    ProxyService, RequestBody,
-    access::Access,
-    h2::{Receive, send},
-    timing::MeasuredBody,
+    ProxyService, RequestBody, access::Access, h2, timing::MeasuredBody,
     wire::continue_response,
 };
-use bytes::Bytes;
 use futures::{
     FutureExt, StreamExt, TryFutureExt,
     future::{Fuse, FusedFuture},
     stream,
 };
-use h2::{
-    RecvStream,
-    server::{Builder, SendResponse},
-};
-use http::{Request, Response};
-use hyper::body::Body;
+use http::Request;
 use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
-use std::{future::poll_fn, io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use stellio::{
     self as runtime,
     net::TcpStream,
@@ -46,17 +36,14 @@ pub struct Server {
     /// HTTP/1 server with upgrade support.
     http1: http1::Builder,
     /// HTTP/2 server with per-stream informational responses.
-    http2: Builder,
+    http2: h2::Server,
 }
 
 impl Server {
     /// configure protocol limits on cleartext and ALPN-selected servers.
     pub fn new(service: ProxyService, config: &RuntimeConfig) -> Self {
-        let mut http2 = Builder::new();
-        http2
-            .max_concurrent_streams(config.http2_max_concurrent_streams)
-            .max_send_buffer_size(config.http_max_buffer)
-            .max_header_list_size(config.http_max_buffer as u32);
+        let http2 =
+            h2::Server::new(config.http2_max_concurrent_streams, config.http_max_buffer);
         let mut http1 = http1::Builder::new();
         http1
             .max_headers(config.http_max_headers)
@@ -238,22 +225,19 @@ impl Server {
         owner: &Owner,
         mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
-        let mut connection = tokio::select! {
-            _ = shutdown.changed() => return Ok(()),
-            result = self.http2.handshake(TokioIo::new(io)) => result?,
-        };
+        let mut connection = self.http2.serve(io);
         let mut streams = stream::FuturesUnordered::new();
         let mut cutoff = std::pin::pin!(Fuse::terminated());
         loop {
             tokio::select! {
                 _ = shutdown.changed(), if cutoff.is_terminated() => {
-                    connection.graceful_shutdown();
+                    connection.shutdown();
                     cutoff.as_mut().set(runtime::time::sleep(owner.drain).fuse());
                 }
                 _ = &mut cutoff => return Ok(()),
                 Some(()) = streams.next(), if !streams.is_empty() => {},
                 next = connection.accept() => {
-                    let Some((request, respond)) = next.transpose()? else { return Ok(()) };
+                    let Some((request, respond)) = next? else { return Ok(()) };
                     streams.push(self.request_http2(listener, peer, owner, request, respond).unwrap_or_else(move |error| {
                         log!(debug, "http/2 stream ended", peer = peer.to_string(), error = error.to_string());
                     }));
@@ -268,14 +252,12 @@ impl Server {
         listener: &Binding,
         peer: SocketAddr,
         owner: &Owner,
-        request: Request<RecvStream>,
-        mut respond: SendResponse<Bytes>,
+        request: Request<h2::Receive>,
+        stream: h2::Respond,
     ) -> anyhow::Result<()> {
         let metric = self.service.measure(request.version());
         let mut access = Access::start(peer, &request);
-        let (mut head, stream) = request.into_parts();
-        let body = Receive::new(stream, &mut head.headers);
-        let request = Request::from_parts(head, RequestBody::http2(body));
+        let request = request.map(RequestBody::http2);
         let mut interim = continue_response(&request);
         let exchange = {
             let mut route = std::pin::pin!(self.service.call(
@@ -288,10 +270,10 @@ impl Server {
             loop {
                 tokio::select! {
                     biased;
-                    _ = poll_fn(|cx| respond.poll_reset(cx)) => return Ok(()),
+                    _ = stream.failed() => return Ok(()),
                     result = &mut route => break result?,
                     Some(response) = std::future::ready(interim.take()), if interim.is_some() => {
-                        respond.send_informational(response)?;
+                        stream.inform(response)?;
                     }
                 }
             }
@@ -300,16 +282,11 @@ impl Server {
         if let Some(access) = access {
             access.responded(status);
         }
-        let (head, body) = exchange.response.into_parts();
-        let empty = body.is_end_stream();
-        let tx = respond.send_response(Response::from_parts(head, ()), empty)?;
-        if !empty {
-            let write = send(tx, body);
-            match exchange.deadline {
-                Some(end) => timeout_at(end, write).await?,
-                None => write.await,
-            }?;
-        }
+        let write = stream.respond(exchange.response);
+        match exchange.deadline {
+            Some(end) => timeout_at(end, write).await?,
+            None => write.await,
+        }?;
         metric.finish(status);
         Ok(())
     }

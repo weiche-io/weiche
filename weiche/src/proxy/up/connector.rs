@@ -5,7 +5,7 @@ use super::{
         super::ir::Protocol,
         admission::EndpointKey,
         config::TcpConfig,
-        http::RequestBody,
+        http::{RequestBody, h2},
         io::{Io, TlsIo},
         net::tcp,
     },
@@ -13,13 +13,9 @@ use super::{
     pool::{ConnectionPool, Endpoint},
 };
 use anyhow::ensure;
-use bytes::Bytes;
 use futures::TryFutureExt;
-use h2::client as http2;
 use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use std::{future::poll_fn, pin::Pin, task::Poll};
 use stellio as runtime;
 
 /// request sender paired with its worker-local connection driver.
@@ -49,49 +45,19 @@ impl ConnectionPool {
         Ok(Connected { sender, _driver: runtime::spawn(driver) })
     }
 
-    /// wait for peer SETTINGS before handing out the first stream reservation.
+    /// keep the first request out of the codec until the peer advertises capacity.
     pub async fn connect_http2(
         &self,
         endpoint: &Endpoint,
-    ) -> anyhow::Result<Connected<http2::SendRequest<Bytes>>> {
+    ) -> anyhow::Result<Connected<h2::Client>> {
         let io = open(&endpoint.key, &self.tcp).await?;
-        let (sender, mut connection) = http2::Builder::new()
-            .enable_push(false)
-            .initial_max_send_streams(0)
-            .max_send_buffer_size(self.max_buffer)
-            .max_header_list_size(self.max_buffer as u32)
-            .handshake(TokioIo::new(io))
-            .await?;
-        // h2 permits queueing requests beyond the peer limit. retain the
-        // request in admission instead so its deadline can still cancel it.
-        poll_fn(|cx| {
-            if let Poll::Ready(result) = Pin::new(&mut connection).poll(cx) {
-                result?;
-                return Poll::Ready(Err(anyhow::anyhow!(
-                    "backend closed during HTTP/2 handshake"
-                )));
-            }
-            if sender.current_max_send_streams() > 0 {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
-        })
-        .await?;
         let budget = endpoint.budget.clone();
         let address = endpoint.key.address;
-        let mut limit = sender.current_max_send_streams();
-        let driver = poll_fn(move |cx| {
-            let result = Pin::new(&mut connection).poll(cx);
-            let updated = connection.max_concurrent_send_streams();
-            // a SETTINGS increase can unblock a waiter without ending a stream.
-            if result.is_ready() || limit != updated {
-                limit = updated;
-                budget.changed.notify_waiters();
-            }
-            result
+        let (sender, driver) = h2::connect(io, self.max_buffer, move || {
+            budget.changed.notify_waiters();
         })
-        .unwrap_or_else(move |error| {
+        .await?;
+        let driver = driver.unwrap_or_else(move |error| {
             log!(
                 debug,
                 "upstream HTTP/2 connection ended",

@@ -1,114 +1,178 @@
-//! HTTP/2 stream adapters shared by client and server.
-use super::wire::strip_hop_headers;
-use bytes::Bytes;
-use h2::{RecvStream, SendStream};
-use http::{HeaderMap, header};
-use http_body_util::BodyExt;
-use hyper::body::{Body, Frame, SizeHint};
-use std::{
-    future::poll_fn,
-    io,
-    pin::Pin,
-    task::{Context, Poll, ready},
+//! the HTTP/2 boundary for both sides of the proxy. the codec owns framing,
+//! stream state and flow control. the worker owns sockets and cancellation.
+mod connection;
+mod driver;
+mod stream;
+
+use super::{super::io::Io, RequestBody, ResponseBody};
+use connection::Connection;
+use driver::Driver;
+use http::{Request, Response};
+use http_kit_h2::{
+    ClientConfig, Error, Reason, ServerConfig,
+    proto::{ClientSide, ProtoConn, ProtoEvent, ServerSide},
 };
+use hyper::body::Body;
+use std::{rc::Rc, time::Instant};
+use stream::Stream;
 
-/// h2 validates the declared size, including duplicate values, as frames arrive.
-pub struct Receive {
-    /// DATA and trailers for one request or response.
-    stream: RecvStream,
-    /// track the size hint independently of END_STREAM.
-    remaining: Option<u64>,
+pub type Receive = stream::Receive<ServerSide>;
+pub type Incoming = stream::Receive<ClientSide>;
+pub type Respond = Rc<Stream<ServerSide>>;
+pub type Client = Rc<Connection<ClientSide>>;
+
+/// only upstream protocol errors establish that a dispatched request was
+/// unprocessed. downstream body errors stay wrapped in io::Error.
+pub fn rejected(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::StreamReset(Reason::REFUSED_STREAM) | Error::RequestRejected)
+    )
 }
 
-impl Receive {
-    /// expose a single decimal field to other protocols.
-    pub fn new(stream: RecvStream, headers: &mut HeaderMap) -> Self {
-        let remaining = headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
-        if let Some(length) = remaining
-            && headers.get_all(header::CONTENT_LENGTH).iter().nth(1).is_some()
-        {
-            headers.insert(header::CONTENT_LENGTH, length.into());
-        }
-        Self { stream, remaining }
-    }
+/// configure downstream protocol limits once for the worker.
+pub struct Server {
+    config: ServerConfig,
+    buffer: usize,
 }
 
-impl Body for Receive {
-    type Data = Bytes;
-    type Error = h2::Error;
-
-    /// return window credit only once the next hop takes a chunk.
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        if let Some(data) = ready!(self.stream.poll_data(cx)).transpose()? {
-            self.stream.flow_control().release_capacity(data.len())?;
-            if let Some(left) = &mut self.remaining {
-                // HEAD and 304 lengths can describe a representation instead of DATA.
-                *left = left.saturating_sub(data.len() as u64);
-            }
-            return Poll::Ready(Some(Ok(Frame::data(data))));
-        }
-        let trailers = ready!(self.stream.poll_trailers(cx))?;
-        Poll::Ready(trailers.map(|fields| Ok(Frame::trailers(fields))))
+impl Server {
+    pub fn new(streams: u32, buffer: usize) -> Self {
+        let mut config = ServerConfig::default();
+        config.enable_connect_protocol = false;
+        config.limits.max_concurrent_streams = Some(streams);
+        config.limits.max_header_list_size = buffer as u32;
+        Self { config, buffer }
     }
 
-    fn is_end_stream(&self) -> bool {
-        self.stream.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        if self.is_end_stream() {
-            return SizeHint::with_exact(0);
-        }
-        self.remaining.map(SizeHint::with_exact).unwrap_or_default()
+    pub fn serve(&self, io: Io) -> Driver<ServerSide> {
+        Driver::new(io, ProtoConn::new_server(&self.config, Instant::now()), self.buffer)
     }
 }
 
-/// forward with bounded buffering even if the peer stops reading. a reset
-/// must interrupt a wait for the next frame as well as a flow-control stall.
-pub async fn send(
-    mut stream: SendStream<Bytes>,
-    mut body: impl Body<Data = Bytes, Error = io::Error> + Unpin,
-) -> anyhow::Result<()> {
-    loop {
-        let frame = tokio::select! {
-            biased;
-            reset = poll_fn(|cx| stream.poll_reset(cx)) => anyhow::bail!("HTTP/2 stream reset: {:?}", reset?),
-            frame = body.frame() => frame.transpose()?,
-        };
-        let Some(frame) = frame else {
-            stream.send_data(Bytes::new(), true)?;
-            return Ok(());
-        };
-        let mut data = match frame.into_data() {
-            Ok(data) => data,
-            Err(frame) => {
-                if let Ok(mut fields) = frame.into_trailers() {
-                    strip_hop_headers(&mut fields);
-                    stream.send_trailers(fields)?;
-                    return Ok(());
-                }
-                continue;
+impl Driver<ServerSide> {
+    pub fn shutdown(&self) {
+        self.connection
+            .update(|proto| proto.initiate_graceful_shutdown(Instant::now()));
+    }
+
+    /// hand a validated request to the service before parsing its DATA.
+    pub async fn accept(&mut self) -> Result<Option<(Request<Receive>, Respond)>, Error> {
+        while let Some(event) = self.next(ProtoConn::is_gracefully_drained).await? {
+            if let ProtoEvent::Request {
+                stream_id,
+                mut parts,
+                end_stream,
+                content_length,
+            } = event
+            {
+                let stream = Stream::new(&self.connection, stream_id, end_stream);
+                let body =
+                    Receive::new(stream.clone(), &mut parts.headers, content_length);
+                return Ok(Some((Request::from_parts(parts, body), stream)));
             }
+            self.connection.dispatch(event);
+        }
+        Ok(None)
+    }
+}
+
+impl Stream<ServerSide> {
+    pub fn inform(&self, response: Response<()>) -> Result<(), Error> {
+        let (head, ()) = response.into_parts();
+        self.conn.update(|proto| proto.send_informational(self.id, &head))
+    }
+
+    pub async fn respond(&self, response: Response<ResponseBody>) -> anyhow::Result<()> {
+        let (head, body) = response.into_parts();
+        let empty = body.is_end_stream();
+        self.conn.update(|proto| {
+            proto.send_response(self.id, &head, body.size_hint().exact(), empty, None)
+        })?;
+        if !empty {
+            self.send(body).await?;
+        }
+        self.replied.set(true);
+        Ok(())
+    }
+}
+
+/// complete SETTINGS before reserving the first stream. cancellation here
+/// drops just the socket, with the original request still in admission.
+pub async fn connect(
+    io: Io,
+    limit: usize,
+    changed: impl Fn(),
+) -> Result<(Client, impl Future<Output = Result<(), Error>>), Error> {
+    let mut config = ClientConfig::default();
+    config.limits.max_header_list_size = limit as u32;
+    let mut driver =
+        Driver::new(io, ProtoConn::new_client(&config, Instant::now()), limit);
+    let client = driver.connection.clone();
+    while !client.available() {
+        let Some(event) = driver.next(|_| false).await? else {
+            return Err(Error::ConnectionClosed);
         };
-        let end = body.is_end_stream();
-        while !data.is_empty() {
-            stream.reserve_capacity(data.len());
-            if stream.capacity() == 0 {
-                poll_fn(|cx| stream.poll_capacity(cx))
-                    .await
-                    .transpose()?
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-                continue;
+        client.dispatch(event);
+    }
+    let run = async move {
+        let result = driver.run(&changed).await;
+        drop(driver);
+        changed();
+        result
+    };
+    Ok((client, run))
+}
+
+impl Driver<ClientSide> {
+    async fn run(&mut self, changed: impl Fn()) -> Result<(), Error> {
+        use ProtoEvent::*;
+        while let Some(event) = self.next(|_| false).await? {
+            // a stream can finish on the wire while the downstream still
+            // holds its response lease. wake admissions at both boundaries.
+            let capacity = matches!(
+                event,
+                Response { end_stream: true, .. }
+                    | Data { end_stream: true, .. }
+                    | Trailers { .. }
+                    | StreamReset { .. }
+                    | StreamError { .. }
+                    | SendWindowAvailable { stream_id: None }
+                    | GoAway { .. }
+            );
+            self.connection.dispatch(event);
+            if capacity {
+                changed();
             }
-            let chunk = data.split_to(stream.capacity().min(data.len()));
-            stream.send_data(chunk, end && data.is_empty())?;
-            if end && data.is_empty() {
-                return Ok(());
+        }
+        Ok(())
+    }
+}
+
+impl Connection<ClientSide> {
+    pub fn closing(&self) -> bool {
+        self.closed.get() || self.proto.borrow().is_closing()
+    }
+
+    /// the codec permits speculative streams before the initial SETTINGS.
+    pub fn available(&self) -> bool {
+        let proto = self.proto.borrow();
+        !self.closed.get() && proto.is_handshake_complete() && proto.can_open_stream()
+    }
+
+    pub fn open(
+        self: &Rc<Self>,
+        pending: &mut Option<Request<RequestBody>>,
+    ) -> Result<(Rc<Stream<ClientSide>>, RequestBody), Error> {
+        let (head, body) = pending.take().expect("pending upload").into_parts();
+        let result = self.update(|proto| {
+            proto.open_request(&head, body.size_hint().exact(), body.is_end_stream())
+        });
+        match result {
+            Ok(id) => Ok((Stream::new(self, id, false), body)),
+            Err(error) => {
+                *pending = Some(Request::from_parts(head, body));
+                Err(error)
             }
         }
     }
