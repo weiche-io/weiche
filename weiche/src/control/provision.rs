@@ -210,7 +210,8 @@ pub async fn reconcile(
     let acknowledgements = report.data.as_ref();
     let service_uid = service.uid().context("missing service uid")?;
     let mut members = BTreeSet::new();
-    let mut acknowledged = false;
+    let mut serving = false;
+    let mut all_current = true;
     for slice in stores.endpoint_slices.state() {
         if slice.namespace().as_deref() != Some(&ns)
             || slice.metadata.deletion_timestamp.is_some()
@@ -219,18 +220,22 @@ pub async fn reconcile(
             continue;
         }
         for ep in slice.endpoints.iter().flatten() {
-            let Some(pod) = ep.target_ref.as_ref().and_then(|r| r.uid.as_ref()) else {
-                continue;
-            };
-            members.insert(pod.clone());
+            let pod = ep.target_ref.as_ref().and_then(|r| r.uid.as_ref());
+            if let Some(uid) = pod {
+                members.insert(uid.clone());
+            }
+            // a service can still route to an endpoint with unspecified readiness.
+            // every eligible endpoint must identify a pod running these listeners.
             if ep
                 .conditions
                 .as_ref()
-                .is_some_and(|c| c.ready == Some(true) && c.terminating != Some(true))
-                && acknowledgements.and_then(|a| a.get(pod)) == Some(&listener_revision)
+                .is_some_and(|c| c.ready == Some(false) || c.terminating == Some(true))
             {
-                acknowledged = true;
+                continue;
             }
+            serving = true;
+            let revision = pod.and_then(|uid| acknowledgements?.get(uid));
+            all_current &= revision == Some(&listener_revision);
         }
     }
     // compact departed pods' entries after EndpointSlices have caught up.
@@ -256,7 +261,8 @@ pub async fn reconcile(
     plan.programmed = plan.accepted()
         && !snapshot.is_empty()
         && !plan.addresses.is_empty()
-        && acknowledged;
+        && serving
+        && all_current;
     Ok(())
 }
 
