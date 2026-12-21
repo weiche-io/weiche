@@ -47,7 +47,7 @@ impl Exchange {
 }
 
 /// hyper only returns a request when the sender never dispatched it.
-pub enum Outcome {
+enum Outcome {
     /// the peer returned response headers.
     Response(Exchange),
     /// the upload and its framing are intact.
@@ -101,26 +101,34 @@ impl Sender<'_> {
     /// replace one stale sender when the route has no retry policy of its own.
     pub async fn send(
         self,
-        request: Request<RequestBody>,
+        pending: &mut Option<Request<RequestBody>>,
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
         recover: bool,
-    ) -> anyhow::Result<Outcome> {
-        let pool = self.pool;
-        let endpoint = self.endpoint;
-        let pooled = match &*self.lease {
-            ResponseLease::Http1(lease) => lease.reused,
-            ResponseLease::Http2(_) => true,
-        };
-        let outcome = self.dispatch(request, upgrade, end).await?;
-        if recover
-            && pooled
-            && let Outcome::Unsent(request, _) = outcome
-        {
-            let fresh = pool.admit(endpoint, false).await?;
-            return fresh.dispatch(request, upgrade, end).await;
+    ) -> anyhow::Result<Exchange> {
+        let mut sender = self;
+        let mut recover = recover
+            && match &*sender.lease {
+                ResponseLease::Http1(lease) => lease.reused,
+                ResponseLease::Http2(_) => true,
+            };
+        loop {
+            let pool = sender.pool;
+            let endpoint = sender.endpoint;
+            // leave ownership with the route until this future actually runs.
+            let request = pending.take().expect("pending upload");
+            match sender.dispatch(request, upgrade, end).await? {
+                Outcome::Response(exchange) => return Ok(exchange),
+                Outcome::Unsent(request, error) => {
+                    *pending = Some(request);
+                    if !recover {
+                        return Err(error.into());
+                    }
+                    recover = false;
+                    sender = pool.admit(endpoint, false).await?;
+                }
+            }
         }
-        Ok(outcome)
     }
 
     /// dispatch once, retaining the lease across the response or protocol switch.
@@ -163,7 +171,7 @@ impl Sender<'_> {
                 let tunnel = offer.accept(&mut response, lease)?;
                 (response.map(PooledBody::upgraded), Some(tunnel))
             }
-            lease => (response.map(|body| PooledBody::new(body, lease)), None),
+            lease => (PooledBody::attach(response, lease), None),
         };
         Ok(Outcome::Response(Exchange::upstream(response, tunnel, end)))
     }

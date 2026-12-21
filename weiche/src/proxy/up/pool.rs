@@ -10,6 +10,7 @@ use super::{
     http2::{Http2Connection, Http2Lease},
 };
 use bytes::Bytes;
+use http::{Response, Version};
 use hyper::body::Incoming;
 use std::{
     cell::{Cell, RefCell},
@@ -293,27 +294,35 @@ pub struct PooledBody {
     body: Incoming,
     /// live transport guard until EOF or error.
     lease: Option<ResponseLease>,
+    /// hyper remembers a peer downgrade for subsequent writes on this socket.
+    reusable: bool,
 }
 
 impl PooledBody {
     /// upgraded transports hand their connection lease to the tunnel.
     pub fn upgraded(body: Incoming) -> Self {
-        Self { body, lease: None }
+        Self { body, lease: None, reusable: false }
     }
 
     /// attach the lease and release it immediately for empty bodies.
-    pub fn new(body: Incoming, lease: ResponseLease) -> Self {
-        let mut body = Self { body, lease: Some(lease) };
+    pub fn attach(response: Response<Incoming>, lease: ResponseLease) -> Response<Self> {
+        // HTTP/1.0 cannot frame a later chunked upload. keep the driver alive
+        // for this response, then close even if the peer offered keep-alive.
+        let reusable = response.version() == Version::HTTP_11;
+        let (head, body) = response.into_parts();
+        let mut body = Self { body, lease: Some(lease), reusable };
         // responses to HEAD, status 204 and empty bodies may never be polled by the downstream.
         if hyper::body::Body::is_end_stream(&body.body) {
             body.complete();
         }
-        body
+        Response::from_parts(head, body)
     }
 
     /// return capacity after the final data or trailer frame.
     fn complete(&mut self) {
-        if let Some(lease) = self.lease.take() {
+        if let Some(lease) = self.lease.take()
+            && self.reusable
+        {
             lease.release();
         }
     }
