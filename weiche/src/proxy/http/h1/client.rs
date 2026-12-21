@@ -44,10 +44,12 @@ impl Socket {
         self.flush().await?;
         drop(buf);
 
-        let mut receive = pin!(self.response(&method, plan.keep_alive));
         if body.is_end_stream() {
-            return receive.await;
+            // even an empty chunked message needs its terminating chunk.
+            self.write_body(plan.encoder, body).await?;
+            return self.response(&method, plan.keep_alive).await;
         }
+        let mut receive = pin!(self.response(&method, plan.keep_alive));
         let mut writer = self.clone();
         let mut send =
             Box::pin(async move { writer.write_body(plan.encoder, body).await });

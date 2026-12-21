@@ -67,9 +67,9 @@ pub enum ResponseBody {
     ),
 }
 
-/// forward inline body variants and normalize the first variant's transport error.
+/// preserve I/O errors and convert only bodies with a foreign error type.
 macro_rules! forward_body {
-    ($name:ident, $first:ident, $($rest:ident),+) => {
+    ($name:ident, $($variant:ident $(=> $convert:path)?),+) => {
         impl Body for $name {
             type Data = Bytes;
             type Error = io::Error;
@@ -80,32 +80,27 @@ macro_rules! forward_body {
                 cx: &mut Context<'_>,
             ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
                 match self.get_mut() {
-                    Self::$first(body) => {
-                        Pin::new(body).poll_frame(cx).map_err(io::Error::other)
-                    }
-                    $(Self::$rest(body) => Pin::new(body).poll_frame(cx),)+
+                    $(Self::$variant(body) => Pin::new(body).poll_frame(cx)$(.map_err($convert))?,)+
                 }
             }
 
             /// report whether the active body has finished.
             fn is_end_stream(&self) -> bool {
                 match self {
-                    Self::$first(body) => body.is_end_stream(),
-                    $(Self::$rest(body) => body.is_end_stream(),)+
+                    $(Self::$variant(body) => body.is_end_stream(),)+
                 }
             }
 
             /// preserve the active body's framing estimate.
             fn size_hint(&self) -> SizeHint {
                 match self {
-                    Self::$first(body) => body.size_hint(),
-                    $(Self::$rest(body) => body.size_hint(),)+
+                    $(Self::$variant(body) => body.size_hint(),)+
                 }
             }
         }
     };
 }
 
-forward_body!(Source, Http2, Http3);
+forward_body!(Source, Http2 => io::Error::other, Http3);
 forward_body!(RequestBody, Incoming, Stream, Recording, Buffered);
-forward_body!(ResponseBody, Full, Http1, Http2);
+forward_body!(ResponseBody, Full => io::Error::other, Http1, Http2);

@@ -187,7 +187,7 @@ impl Server {
                 _ = shutdown.changed() => break,
                 request = socket.request() => request?,
             };
-            let Some((info, request)) = next else { break };
+            let Some((mut info, request)) = next else { break };
             let mut active = std::pin::pin!(async {
                 let metric = self.service.measure(info.version);
                 let mut access = Access::start(peer, &request);
@@ -204,9 +204,9 @@ impl Server {
                         biased;
                         result = &mut route => result?,
                         more = socket.readable(), if socket.finished() => {
-                            if !more? {
-                                return Ok::<_, anyhow::Error>(false);
-                            }
+                            // FIN ends the request side only. the peer can still
+                            // read the current response (RFC 9112 §9.6).
+                            info.keep_alive &= more?;
                             route.await?
                         }
                     }
@@ -225,7 +225,7 @@ impl Server {
                 if let Some(tunnel) = exchange.tunnel {
                     tunnel.relay(&mut socket).await?;
                 }
-                Ok(keep_alive)
+                Ok::<_, anyhow::Error>(keep_alive)
             });
             tokio::select! {
                 result = &mut active => if !result? { break },

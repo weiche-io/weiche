@@ -18,6 +18,8 @@ use std::{io, net::SocketAddr, time::SystemTime};
 pub enum ProxyError {
     /// the downstream codec could not read the upload before dispatch.
     Upload(io::Error),
+    /// the client sent malformed framing while the backend was reading the upload.
+    InvalidBody(StatusCode),
     /// the HTTP/1 decoder removed chunking but cannot remove other codings.
     UnsupportedCoding,
     /// request URI cannot be represented for the selected hop.
@@ -69,7 +71,15 @@ pub fn timed_out(error: &anyhow::Error) -> bool {
 impl ProxyError {
     /// distinguish an expired dispatch from a failed backend transport.
     pub fn backend(address: SocketAddr, error: anyhow::Error) -> Self {
-        if timed_out(&error) {
+        // HTTP/1 upload errors travel through the body as I/O errors. a malformed
+        // upstream head comes directly from the client codec and remains a 502.
+        if let Some(parse) = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .and_then(|cause| cause.downcast_ref::<http_kit_h1::ParseError>())
+        {
+            Self::InvalidBody(parse.status().unwrap_or(StatusCode::BAD_REQUEST))
+        } else if timed_out(&error) {
             Self::Timeout
         } else {
             log!(
@@ -87,6 +97,7 @@ impl ProxyError {
         use StatusCode as S;
         let (status, text, grpc_code) = match self {
             Self::Upload(error) => return Err(error),
+            Self::InvalidBody(status) => (status, "invalid request body\n", None),
             Self::UnsupportedCoding => {
                 (S::NOT_IMPLEMENTED, "unsupported transfer coding\n", None)
             }

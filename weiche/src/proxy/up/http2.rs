@@ -165,14 +165,16 @@ impl Http2Lease {
             });
             tokio::select! {
                 biased;
+                // a failed upload also cancels the stream. preserve its original
+                // error if the cancellation wakes both halves together.
+                result = &mut upload => {
+                    result??;
+                    response.await?
+                }
                 result = &mut response => {
                     let response = result?;
                     upload.detach();
                     response
-                }
-                result = &mut upload => {
-                    result??;
-                    response.await?
                 }
             }
         };
