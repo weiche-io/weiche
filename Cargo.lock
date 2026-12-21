@@ -779,6 +779,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-kit-h1"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c765300e33c9d51379544f201cd2f21620de3d63bc6edb1f13682595d29d6fc"
+dependencies = [
+ "bytes",
+ "http",
+ "http-kit",
+ "httparse",
+ "thiserror",
+]
+
+[[package]]
 name = "http-kit-h2"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2481,6 +2494,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "http-kit-h1",
  "http-kit-h2",
  "http-serde-ext",
  "httpdate",

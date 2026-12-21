@@ -4,6 +4,7 @@ mod batch;
 mod body;
 mod cors;
 mod filter;
+pub mod h1;
 pub mod h2;
 mod hops;
 mod replay;
