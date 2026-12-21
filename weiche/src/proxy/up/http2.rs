@@ -30,23 +30,24 @@ impl ConnectionPool {
     ) -> anyhow::Result<Rc<Http2Lease>> {
         loop {
             let changed = self.watch_capacity(endpoint)?;
-            endpoint.prune(self.idle_timeout);
-            if let Some(connection) = endpoint.http2.borrow().iter().find(|connection| {
-                let peer = connection.transport.sender.current_max_send_streams();
-                connection.active.get() < peer.min(self.max_streams)
-            }) {
-                return Ok(connection.lease());
+            if let Some(lease) = self.reuse_http2(endpoint) {
+                return Ok(lease);
             }
             if !endpoint.connecting.get()
                 && let Some(slot) = self.try_reserve()
             {
-                // one dial per endpoint, even when many streams arrive together.
                 endpoint.connecting.set(true);
                 let _connecting = DropGuard::new(endpoint, |endpoint| {
                     endpoint.connecting.set(false);
                     endpoint.budget.changed.notify_waiters();
                 });
-                let transport = self.dial(endpoint, self.connect_http2(endpoint)).await?;
+                // an existing connection can regain capacity while a
+                // new socket is still waiting on TCP, TLS or SETTINGS.
+                let transport = tokio::select! {
+                    biased;
+                    lease = self.wait_http2(endpoint) => return lease,
+                    result = self.dial(endpoint, self.connect_http2(endpoint)) => result?,
+                };
                 let connection = Rc::new(Http2Connection {
                     transport,
                     slot,
@@ -58,6 +59,28 @@ impl ConnectionPool {
             }
             changed.await;
         }
+    }
+
+    async fn wait_http2(&self, endpoint: &Endpoint) -> anyhow::Result<Rc<Http2Lease>> {
+        loop {
+            self.watch_capacity(endpoint)?.await;
+            if let Some(lease) = self.reuse_http2(endpoint) {
+                return Ok(lease);
+            }
+        }
+    }
+
+    fn reuse_http2(&self, endpoint: &Endpoint) -> Option<Rc<Http2Lease>> {
+        endpoint.prune(self.idle_timeout);
+        endpoint
+            .http2
+            .borrow()
+            .iter()
+            .find(|connection| {
+                let peer = connection.transport.sender.current_max_send_streams();
+                connection.active.get() < peer.min(self.max_streams)
+            })
+            .map(Http2Connection::lease)
     }
 }
 
