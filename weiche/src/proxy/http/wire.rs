@@ -18,6 +18,8 @@ use std::{io, net::SocketAddr};
 pub enum ProxyError {
     /// the downstream codec could not read the upload before dispatch.
     Upload(io::Error),
+    /// the HTTP/1 decoder removed chunking but cannot remove other codings.
+    UnsupportedCoding,
     /// request URI cannot be represented for the selected hop.
     InvalidTarget,
     /// unsupported tunnel method or handshake.
@@ -85,6 +87,9 @@ impl ProxyError {
         use StatusCode as S;
         let (status, text, grpc_code) = match self {
             Self::Upload(error) => return Err(error),
+            Self::UnsupportedCoding => {
+                (S::NOT_IMPLEMENTED, "unsupported transfer coding\n", None)
+            }
             Self::InvalidTarget => (S::BAD_REQUEST, "invalid request target\n", None),
             Self::UnsupportedUpgrade => {
                 (S::NOT_IMPLEMENTED, "unsupported upgrade or CONNECT request\n", None)
@@ -134,6 +139,46 @@ pub fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     values.next().is_none().then_some(value)
+}
+
+/// hyper removes one chunked coding. stripping any other coding would
+/// silently change the payload delivered to the next hop (RFC 9112 §6.1).
+pub fn decoded(headers: &HeaderMap) -> bool {
+    !headers.contains_key(header::TRANSFER_ENCODING)
+        || single(headers, header::TRANSFER_ENCODING)
+            .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked"))
+}
+
+/// translate HTTP/1 response framing before filters or connection reuse.
+pub fn decode_response(headers: &mut HeaderMap) -> anyhow::Result<()> {
+    anyhow::ensure!(decoded(headers), "unsupported backend transfer coding");
+    // transfer coding overrides a conflicting length (RFC 9112 §6.3).
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        headers.remove(header::CONTENT_LENGTH);
+        return Ok(());
+    }
+    // identical decimal lengths may be combined into one field. a list
+    // cannot be forwarded as a decimal length, even on HEAD and 304.
+    let mut length = None;
+    let mut repeated = false;
+    for field in headers.get_all(header::CONTENT_LENGTH) {
+        for token in field.to_str()?.split(',') {
+            let token = token.trim_matches([' ', '\t']);
+            anyhow::ensure!(
+                token.bytes().all(|b| b.is_ascii_digit()),
+                "invalid backend length"
+            );
+            let value = token.parse::<u64>()?;
+            if let Some(previous) = length.replace(value) {
+                anyhow::ensure!(previous == value, "conflicting backend lengths");
+                repeated = true;
+            }
+        }
+    }
+    if repeated && let Some(length) = length {
+        headers.insert(header::CONTENT_LENGTH, length.into());
+    }
+    Ok(())
 }
 
 /// undo cookie splitting before routing or forwarding (RFC 9113 §8.2.3, RFC 9114 §4.2.1).

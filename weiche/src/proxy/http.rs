@@ -246,6 +246,9 @@ impl ProxyService {
         {
             return finish(ProxyError::UnsupportedUpgrade.response(false)?, None);
         }
+        if !wire::decoded(request.headers()) {
+            return finish(ProxyError::UnsupportedCoding.response(false)?, None);
+        }
         let authority = match normalize_authority(&mut request) {
             Ok(authority) => authority,
             Err(error) => return finish(error.response(false)?, None),

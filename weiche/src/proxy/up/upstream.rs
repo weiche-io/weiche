@@ -1,5 +1,5 @@
 //! request dispatch and conservative retry over the worker's connection pool.
-use super::super::http::{RequestBody, ResponseBody};
+use super::super::http::{RequestBody, ResponseBody, wire::decode_response};
 use super::{
     super::super::ir::Protocol,
     deadline::TimedBody,
@@ -143,7 +143,10 @@ impl Sender<'_> {
             ResponseLease::Http1(lease) => {
                 let request = request.map(|body| TimedBody::new(body, end));
                 match lease.sender().try_send_request(request).await {
-                    Ok(response) => response,
+                    Ok(mut response) => {
+                        decode_response(response.headers_mut())?;
+                        response
+                    }
                     Err(error) => return Outcome::failed(error),
                 }
             }
