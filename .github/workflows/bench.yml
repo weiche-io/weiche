@@ -26,6 +26,8 @@ jobs:
           cache: false
       - name: Build the checked-out Stellio gateway
         uses: ./.github/actions/docker-build
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
         with:
           tags: localhost/weiche:${{ github.sha }}
           platforms: linux/amd64
@@ -86,30 +88,21 @@ jobs:
           PROFILE: ${{ inputs.profile }}
         run: |
           target/runner -kind docker -ca "$RUNNER_TEMP/cert.pem" -out target/bench -profile "$PROFILE"
-      - name: Save deployment diagnostics if setup failed
+      - name: Log deployment diagnostics if setup failed
         if: ${{ failure() && hashFiles('target/bench.kubeconfig') != '' }}
         run: |
           test "$(kubectl config current-context)" = kind-weiche-bench
-          mkdir -p target/bench
-          kubectl get pods,services,gatewayclasses,gateways,httproutes -o wide > target/bench/status.txt
-      - name: Audit the h2load logs and build the offline report
+          kubectl get pods,services,gatewayclasses,gateways,httproutes -o wide
+      - name: Audit h2load trials and export CSV
         if: ${{ always() && hashFiles('target/bench/manifest.json') != '' }}
-        run: |
-          mkdir -p target/bench
-          cp bench/*.yaml bench/method.md target/bench/
-          result=0
-          python3 -B bench/report.py target/bench || result=$?
-          if test -f target/bench/summary.md; then
-            cat target/bench/summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$result"
-      - name: Keep all available evidence including rejected trials
+        run: python3 -B bench/results.py target/bench
+      - name: Upload trial results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() }}
+        if: ${{ always() && hashFiles('target/bench/manifest.json') != '' }}
         with:
-          name: bench-${{ github.run_id }}-${{ github.run_attempt }}
-          path: target/bench/
-          if-no-files-found: warn
+          path: target/bench/results.csv
+          archive: false
+          if-no-files-found: error
       - name: Remove disposable cluster
         if: ${{ always() && hashFiles('target/bench.kubeconfig') != '' }}
         run: '"$KIND" delete cluster --name weiche-bench'
