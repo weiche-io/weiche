@@ -5,13 +5,15 @@ use super::{
         super::ir::Protocol,
         admission::EndpointKey,
         config::{RuntimeConfig, TcpConfig},
+        http::h1::{self, Incoming},
     },
     http1::{Idle, Lease},
     http2::Http2Connection,
 };
 use bytes::Bytes;
-use http::{Response, Version};
-use hyper::body::Incoming;
+use http::Response;
+use http_body::{Body, Frame, SizeHint};
+use http_kit_h1::Limits;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -123,6 +125,8 @@ pub struct ConnectionPool {
     pub idle_timeout: Duration,
     /// maximum HTTP connection buffer size for fresh handshakes.
     pub max_buffer: usize,
+    /// HTTP/1 response head and trailer limits.
+    pub http1: Limits,
     /// shared socket capacity on this worker.
     budget: Rc<Budget>,
     /// whether the worker has stopped accepting new connections.
@@ -141,6 +145,7 @@ impl ConnectionPool {
             max_streams: config.http2_max_concurrent_streams as usize,
             idle_timeout: config.upstream_idle_timeout,
             max_buffer: config.http_max_buffer,
+            http1: h1::limits(config),
             budget: Rc::new(Budget::default()),
             closed: Cell::new(false),
             reaper: RefCell::new(None),
@@ -277,7 +282,7 @@ pub struct PooledBody {
     body: Incoming,
     /// live transport guard until EOF or error.
     lease: Option<Lease>,
-    /// hyper remembers a peer downgrade for subsequent writes on this socket.
+    /// both sides agreed to keep this connection open.
     reusable: bool,
 }
 
@@ -288,14 +293,15 @@ impl PooledBody {
     }
 
     /// attach the lease and release it immediately for empty bodies.
-    pub fn attach(response: Response<Incoming>, lease: Lease) -> Response<Self> {
-        // HTTP/1.0 cannot frame a later chunked upload. keep the driver alive
-        // for this response, then close even if the peer offered keep-alive.
-        let reusable = response.version() == Version::HTTP_11;
+    pub fn attach(
+        response: Response<Incoming>,
+        lease: Lease,
+        reusable: bool,
+    ) -> Response<Self> {
         let (head, body) = response.into_parts();
         let mut body = Self { body, lease: Some(lease), reusable };
         // responses to HEAD, status 204 and empty bodies may never be polled by the downstream.
-        if http_body::Body::is_end_stream(&body.body) {
+        if body.body.is_end_stream() {
             body.complete();
         }
         Response::from_parts(head, body)
@@ -311,15 +317,15 @@ impl PooledBody {
     }
 }
 
-impl http_body::Body for PooledBody {
+impl Body for PooledBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = std::io::Error;
 
     /// release the response lease on completion or failure.
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         match &frame {
             Poll::Ready(Some(Err(_))) => {
@@ -342,7 +348,7 @@ impl http_body::Body for PooledBody {
     }
 
     /// forward the size estimate of the upstream response.
-    fn size_hint(&self) -> http_body::SizeHint {
+    fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
     }
 }

@@ -7,10 +7,7 @@ use super::{
     http1::Lease,
 };
 use http::{HeaderMap, HeaderValue, Request, Response, Version, header};
-use hyper::{
-    body::Incoming,
-    upgrade::{OnUpgrade, on},
-};
+use hyper::upgrade::{OnUpgrade, on};
 use hyper_util::rt::TokioIo;
 
 /// the offered protocols and the client's pending HTTP/1 transport.
@@ -67,9 +64,9 @@ impl Upgrade {
     }
 
     /// the 101 response may switch only to protocols offered by the downstream client.
-    pub fn accept(
+    pub fn accept<B>(
         self,
-        response: &mut Response<Incoming>,
+        response: &Response<B>,
         lease: Lease,
     ) -> anyhow::Result<Tunnel> {
         let selected = protocols(response.headers())
@@ -85,9 +82,8 @@ impl Upgrade {
         }
         Ok(Tunnel {
             downstream: self.downstream,
-            upstream: on(response),
             protocols: selected,
-            _lease: lease,
+            lease,
         })
     }
 }
@@ -123,12 +119,10 @@ fn restore(headers: &mut HeaderMap, protocols: &[HeaderValue]) {
 pub struct Tunnel {
     /// client's upgraded transport, including already-buffered bytes.
     downstream: OnUpgrade,
-    /// backend's upgraded transport, including already-buffered bytes.
-    upstream: OnUpgrade,
     /// protocols confirmed by the upstream.
     protocols: Vec<HeaderValue>,
-    /// keep the handshake driver and capacity alive until the tunnel closes.
-    _lease: Lease,
+    /// keep the socket and capacity alive until the tunnel closes.
+    lease: Lease,
 }
 
 impl Tunnel {
@@ -138,10 +132,9 @@ impl Tunnel {
     }
 
     /// copy both directions with half-closes using poll-trait adapters on the Stellio worker.
-    pub async fn relay(self) -> anyhow::Result<()> {
-        let (down, up) = futures::try_join!(self.downstream, self.upstream)?;
-        tokio::io::copy_bidirectional(&mut TokioIo::new(down), &mut TokioIo::new(up))
-            .await?;
+    pub async fn relay(mut self) -> anyhow::Result<()> {
+        let mut down = TokioIo::new(self.downstream.await?);
+        tokio::io::copy_bidirectional(&mut down, self.lease.socket()).await?;
         Ok(())
     }
 }

@@ -1,11 +1,10 @@
 //! exclusive HTTP/1 leases and idle connection reuse.
 use super::{
-    super::http::RequestBody,
-    connector::Connected,
-    deadline::TimedBody,
+    super::http::h1::Socket,
+    connector::open,
     pool::{ConnectionPool, Endpoint, Slot},
 };
-use hyper::client::conn::http1::SendRequest;
+use futures::FutureExt;
 use std::{
     rc::Rc,
     time::{Duration, Instant},
@@ -14,8 +13,8 @@ use stellio as runtime;
 
 /// a transport and its exclusive connection slot.
 struct Connection {
-    /// upstream HTTP/1 sender and its driver.
-    transport: Connected,
+    /// upstream HTTP/1 socket and its read-ahead buffer.
+    socket: Socket,
     /// reserved worker capacity.
     _slot: Slot,
 }
@@ -31,14 +30,16 @@ pub struct Idle {
 impl Idle {
     /// check whether this idle connection is still open and within the idle timeout.
     pub fn reusable(&self, timeout: Duration) -> bool {
-        self.since.elapsed() < timeout && !self.connection.transport.sender.is_closed()
+        // EOF, errors and unsolicited bytes all invalidate an idle HTTP/1 socket.
+        self.since.elapsed() < timeout
+            && self.connection.socket.readable().now_or_never().is_none()
     }
 }
 
 impl Endpoint {
     /// publish a reusable connection and notify waiting requests.
     fn put(&self, connection: Connection) {
-        if self.enabled.get() && connection.transport.sender.is_ready() {
+        if self.enabled.get() && connection.socket.finished() {
             self.idle
                 .borrow_mut()
                 .push(Idle { connection, since: Instant::now() });
@@ -57,23 +58,22 @@ impl ConnectionPool {
         loop {
             let changed = self.watch_capacity(&endpoint)?;
             let idle = if reuse { endpoint.idle.borrow_mut().pop() } else { None };
-            if let Some(mut idle) = idle {
-                if idle.reusable(self.idle_timeout)
-                    && idle.connection.transport.sender.ready().await.is_ok()
-                    && endpoint.enabled.get()
-                {
+            if let Some(idle) = idle {
+                if idle.reusable(self.idle_timeout) && endpoint.enabled.get() {
                     return Ok(Lease {
                         connection: idle.connection,
                         endpoint,
                         reused: true,
+                        upload: None,
                     });
                 }
                 continue;
             }
             if let Some(slot) = self.try_reserve() {
-                let transport = self.dial(&endpoint, self.connect(&endpoint.key)).await?;
-                let connection = Connection { transport, _slot: slot };
-                return Ok(Lease { connection, endpoint, reused: false });
+                let io = self.dial(&endpoint, open(&endpoint.key, &self.tcp)).await?;
+                let socket = Socket::new(io, self.http1.clone());
+                let connection = Connection { socket, _slot: slot };
+                return Ok(Lease { connection, endpoint, reused: false, upload: None });
             }
             changed.await;
         }
@@ -88,41 +88,20 @@ pub struct Lease {
     endpoint: Rc<Endpoint>,
     /// whether this request acquired an idle socket.
     pub reused: bool,
+    /// cancel a concurrent upload when the response is abandoned.
+    pub upload: Option<runtime::Task<()>>,
 }
 
 impl Lease {
-    /// borrow the sender for dispatch.
-    pub fn sender(&mut self) -> &mut SendRequest<TimedBody<RequestBody>> {
-        &mut self.connection.transport.sender
+    /// borrow the connection for one exchange or an upgraded tunnel.
+    pub fn socket(&mut self) -> &mut Socket {
+        &mut self.connection.socket
     }
 
-    /// return an idle HTTP/1 connection to its endpoint pool once framing completes.
+    /// only a complete exchange can release its transport for another request.
     pub fn recycle(self) {
-        if !self.endpoint.enabled.get() || self.connection.transport.sender.is_closed() {
-            return;
-        }
-        if self.connection.transport.sender.is_ready() {
+        if self.upload.is_none() {
             self.endpoint.put(self.connection);
-        } else {
-            // response EOF alone does not prove that an upload has finished or
-            // that hyper has completed HTTP framing. wait before publishing idle.
-            runtime::spawn(async move {
-                if !self.endpoint.enabled.get() {
-                    return;
-                }
-                let mut connection = self.connection;
-                // a slow upload still owns its slot; closing the endpoint must
-                // cancel this wait without imposing a new request body timeout.
-                tokio::select! {
-                    ready = connection.transport.sender.ready() => {
-                        if ready.is_ok() {
-                            self.endpoint.put(connection);
-                        }
-                    },
-                    _ = self.endpoint.closed.notified() => {},
-                }
-            })
-            .detach();
         }
     }
 }

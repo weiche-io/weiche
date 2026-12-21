@@ -93,7 +93,7 @@ impl ConnectionPool {
 /// shared HTTP/2 upstream connection and its active stream counter.
 pub struct Http2Connection {
     /// multiplexed sender and its worker driver.
-    transport: Connected<h2::Client>,
+    transport: Connected,
     /// reservation for the underlying connection.
     slot: Slot,
     /// streams with either upload or response still active.

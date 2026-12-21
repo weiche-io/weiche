@@ -78,7 +78,7 @@ pub enum TimedBody<B, G = ()> {
     ),
     /// allow the worker to release a stalled upload or pool lease at its deadline.
     Limited {
-        /// transport body, taken by the timer even if hyper has stopped polling.
+        /// transport body, taken by the timer even when the consumer stops polling.
         body: Rc<RefCell<Option<(B, G)>>>,
         /// absolute limit used when a frame and its timer become ready together.
         end: Instant,
@@ -109,19 +109,6 @@ impl<B: Body + 'static, G: 'static> TimedBody<B, G> {
             pending.borrow_mut().take();
         });
         Self::Limited { body, end, alarm }
-    }
-
-    /// recover an undispatched upload unless its original attempt has already expired.
-    pub fn into_inner(self) -> io::Result<B> {
-        match self {
-            Self::Direct(body, _) => Ok(body),
-            Self::Limited { body, .. } => body
-                .borrow_mut()
-                .take()
-                .map(|(body, _)| body)
-                .ok_or(io::ErrorKind::TimedOut.into()),
-            Self::Done => Err(io::ErrorKind::UnexpectedEof.into()),
-        }
     }
 }
 

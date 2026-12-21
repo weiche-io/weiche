@@ -1,5 +1,5 @@
 //! request dispatch and conservative retry over the worker's connection pool.
-use super::super::http::{RequestBody, ResponseBody, wire::decode_response};
+use super::super::http::{RequestBody, ResponseBody, h1::Reply, wire::decode_response};
 use super::{
     super::super::ir::Protocol,
     deadline::TimedBody,
@@ -11,7 +11,6 @@ use super::{
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use hyper::body::Incoming;
 use std::{mem::DropGuard, rc::Rc, time::Instant};
 
 /// a response with its streaming budget and optional upgraded transport.
@@ -80,7 +79,7 @@ impl Sender<'_> {
             Self::Http1 { pool, endpoint, lease } => {
                 let mut lease = DropGuard::dismiss(lease);
                 loop {
-                    match lease.send(pending, end).await {
+                    match lease.socket().send(pending).await {
                         Ok(response) => return lease.response(response, upgrade, end),
                         Err(error) => {
                             if !replace_stale || !lease.reused || pending.is_none() {
@@ -98,46 +97,23 @@ impl Sender<'_> {
 }
 
 impl Lease {
-    /// decode response framing before the socket can become idle.
-    async fn send(
-        &mut self,
-        pending: &mut Option<Request<RequestBody>>,
-        end: Option<Instant>,
-    ) -> anyhow::Result<Response<Incoming>> {
-        let request = pending
-            .take()
-            .expect("pending upload")
-            .map(|body| TimedBody::new(body, end));
-        let mut response = match self.sender().try_send_request(request).await {
-            Ok(response) => response,
-            Err(mut error) => {
-                // hyper returns a message only if it never dispatched it.
-                if let Some(request) = error.take_message() {
-                    let (head, body) = request.into_parts();
-                    *pending = Some(Request::from_parts(head, body.into_inner()?));
-                }
-                return Err(error.into_error().into());
-            }
-        };
-        decode_response(response.headers_mut())?;
-        Ok(response)
-    }
-
-    /// a successful upgrade transfers the driver to the tunnel instead of the body.
+    /// a successful upgrade transfers the socket to the tunnel instead of the body.
     fn response(
-        self,
-        mut response: Response<Incoming>,
+        mut self,
+        Reply { mut response, keep_alive, upload }: Reply,
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
+        self.upload = upload;
+        decode_response(response.headers_mut())?;
         let (response, tunnel) = if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let offer = upgrade
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("unexpected backend upgrade"))?;
-            let tunnel = offer.accept(&mut response, self)?;
+            let tunnel = offer.accept(&response, self)?;
             (response.map(PooledBody::upgraded), Some(tunnel))
         } else {
-            (PooledBody::attach(response, self), None)
+            (PooledBody::attach(response, self, keep_alive), None)
         };
         Ok(Exchange {
             response: response.map(|body| ResponseBody::Http1(TimedBody::new(body, end))),
