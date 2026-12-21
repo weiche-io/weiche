@@ -118,13 +118,19 @@ def snapshot(previous):
                if ready(route, p["conditions"], "Accepted", "ResolvedRefs")}
     if parents != {(f"{g}-bench", controller) for g, controller in CONTROLLERS.items()}:
         return
+    upstream = get("upstreamsettingspolicy", "bench-origin")
+    if not any(a["controllerName"] == CONTROLLERS["nginx"]
+               and a["ancestorRef"]["name"] == "nginx-bench"
+               and ready(upstream, a["conditions"], "Accepted", "Programmed")
+               for a in upstream.get("status", {}).get("ancestors", [])):
+        return
     return dict(runtime=runtime(proxy, pods, previous), pods=pods,
                 gateways={g["metadata"]["name"]: g["spec"] for g in gateways},
                 route=route["spec"], attached=sorted(map(list, parents)),
                 services={s["metadata"]["name"]: s["spec"] for s in
                           get("services", "origin", *(g + "-entry" for g in CONTROLLERS))["items"]},
                 envoy=get("envoyproxy", "bench")["spec"],
-                nginx=get("nginxproxy")["items"][0]["spec"],
+                nginx=get("nginxproxy")["items"][0]["spec"], nginx_upstream=upstream["spec"],
                 charts={c["name"]: c["chart"] for c in json.loads(output("helm", "list", "-o", "json"))},
                 gateway_api=get("crd", "gateways.gateway.networking.k8s.io")
                 ["metadata"]["annotations"]["gateway.networking.k8s.io/bundle-version"],

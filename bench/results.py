@@ -11,6 +11,7 @@ from replay import replay
 
 COLUMNS = """
 run_id recorded_at profile weiche_revision stellio_revision h2load
+nginx_worker_connections nginx_upstream_keepalive
 trial block gateway gateway_image scenario client_alpn upstream clients streams
 verified valid passed paired issues
 requested started unstarted done recorded http200 other_http_statuses stream_errors
@@ -35,6 +36,8 @@ def export(root):
 
     run = dict(run_id=plan["ID"], recorded_at=plan["Recorded"], profile=plan["Profile"],
                weiche_revision=plan["Revision"], stellio_revision=plan["StellioRevision"],
+               nginx_worker_connections=config["nginx"].get("workerConnections"),
+               nginx_upstream_keepalive=config.get("nginx_upstream", {}).get("keepAlive", {}).get("connections"),
                h2load=plan["H2load"], verified=not issues)
     trials = list(replay(root, plan, config))
     # A failed trial disqualifies its entire four-gateway comparison.
