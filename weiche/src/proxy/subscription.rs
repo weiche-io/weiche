@@ -47,7 +47,10 @@ async fn session(
             let bytes = distribution::read(&mut reader, MAX_SNAPSHOT).await?;
             let next = match bytes.as_slice() {
                 [] => Update::Heartbeat,
-                REVOKED => Update::Withdraw,
+                REVOKED => {
+                    updates.send(Update::Withdraw).await?;
+                    return Ok(());
+                }
                 _ => Update::Snapshot(
                     digest::version(&bytes),
                     rmp_serde::from_slice(&bytes)?,
