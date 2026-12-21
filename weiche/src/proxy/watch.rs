@@ -3,12 +3,12 @@ use super::super::log;
 use super::{
     super::{
         control::{GatewayWatch, Plan, ProxySettings, requested_addresses},
-        ir::{GatewaySnapshot, Transport},
+        ir::{GatewaySnapshot, Revision},
         metrics::ProxyMetrics,
         traffic::{Capture, Config},
     },
     config,
-    net::{WorkerGroupState, WorkerStatus},
+    net::WorkerGroupState,
     stopped,
 };
 use anyhow::{Context, ensure};
@@ -19,8 +19,11 @@ use kube::{
     runtime::reflector::ObjectRef,
 };
 use serde_json::json;
-use std::{collections::BTreeSet, fs, io, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::watch;
+use std::{fs, io, sync::Arc, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep_until},
+};
 
 /// readiness marker containing the last applied local revision.
 const READY: &str = "/run/weiche/ready";
@@ -43,41 +46,62 @@ fn pending() -> io::Result<()> {
     }
 }
 
-/// snapshot identity and exact set of sockets that every worker must bind.
-struct Desired {
-    /// gateway-owned listener digest acknowledged back to the controller.
+/// pair the local publication with the listener version known to the controller.
+#[derive(Clone)]
+struct Version {
     listeners: String,
-    /// local publication sequence reported by workers.
-    revision: usize,
-    /// expected transport and address pairs.
-    sockets: BTreeSet<(Transport, SocketAddr)>,
+    revision: Revision,
 }
 
-impl Desired {
-    /// publish the locally compiled configuration to the workers.
-    fn apply(
+impl Version {
+    fn publish(
         snapshot: GatewaySnapshot,
         tx: &mut config::Writer,
-        http3: bool,
     ) -> anyhow::Result<Self> {
         let listeners = snapshot.listener_version()?;
-        let mut sockets: BTreeSet<_> = snapshot.streams.keys().copied().collect();
-        sockets.extend(snapshot.tls.keys().map(|&addr| (Transport::Tcp, addr)));
-        for (&addr, routes) in &snapshot.sockets {
-            sockets.insert((Transport::Tcp, addr));
-            if http3 && !routes.listener.tls.is_empty() {
-                sockets.insert((Transport::Udp, addr));
-            }
+        Ok(Self { listeners, revision: tx.publish(snapshot) })
+    }
+}
+
+/// last fully installed configuration and the deadline for a route-only reload.
+#[derive(Default)]
+struct Readiness {
+    serving: Option<Version>,
+    deadline: Option<Instant>,
+}
+
+impl Readiness {
+    fn update(&mut self, desired: Option<&Version>, workers: &[Option<Revision>]) {
+        // a missing listener on any worker invalidates the old revision immediately.
+        let Some(next) = desired.filter(|_| workers.iter().all(Option::is_some)) else {
+            *self = Self::default();
+            return;
+        };
+        if workers.iter().all(|&rev| rev == Some(next.revision)) {
+            self.serving = Some(next.clone());
+            self.deadline = None;
+            return;
         }
-        Ok(Self { listeners, revision: tx.publish(snapshot), sockets })
+        // allow one probe period for route-only changes. further updates
+        // must not extend a stalled worker's deadline.
+        let now = Instant::now();
+        let until = self.deadline.get_or_insert(now + Duration::from_secs(1));
+        if now >= *until
+            || self
+                .serving
+                .as_ref()
+                .is_none_or(|old| old.listeners != next.listeners)
+        {
+            *self = Self::default();
+        }
     }
 
-    /// check every expected socket against its worker acknowledgements.
-    fn applied(&self, workers: &[WorkerStatus]) -> bool {
-        !workers.is_empty()
-            && workers.iter().all(|worker| {
-                worker.revision == self.revision && self.sockets == worker.bound
-            })
+    /// a stalled worker may never wake the monitor with another report.
+    async fn expired(&self) {
+        match self.deadline {
+            Some(until) => sleep_until(until).await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -170,8 +194,8 @@ pub async fn run(
     let (changed, mut changes) = watch::channel(());
     tokio::spawn(resources.run(changed));
     let gateway_ref = ObjectRef::new(name).within(ns);
-    let mut desired: Option<Desired> = None;
-    let mut serving = None;
+    let mut desired: Option<Version> = None;
+    let mut readiness = Readiness::default();
     let mut local = None;
     let (ack, updates) = watch::channel(None);
     let reporting =
@@ -227,7 +251,7 @@ pub async fn run(
                 desired = None;
                 tx.publish(snapshot);
             } else {
-                match Desired::apply(snapshot, &mut tx, settings.http3) {
+                match Version::publish(snapshot, &mut tx) {
                     Ok(next) => {
                         if desired
                             .as_ref()
@@ -248,21 +272,8 @@ pub async fn run(
                 }
             }
         }
-        {
-            let group = workers.borrow();
-            match &desired {
-                Some(next) if next.applied(&group) => {
-                    serving = Some((next.revision, next.listeners.clone()));
-                }
-                // keep the last acknowledgement while workers converge on a nonempty snapshot.
-                Some(next)
-                    if !next.sockets.is_empty()
-                        && !group.is_empty()
-                        && group.iter().all(|w| !w.bound.is_empty()) => {}
-                _ => serving = None,
-            }
-        }
-        let next_local = serving.as_ref().map(|(revision, _)| *revision);
+        readiness.update(desired.as_ref(), &workers.borrow_and_update());
+        let next_local = readiness.serving.as_ref().map(|v| v.revision);
         if local != next_local {
             if let Some(revision) = next_local {
                 fs::write("/run/weiche/ready.tmp", revision.to_string())?;
@@ -273,7 +284,7 @@ pub async fn run(
             metrics.set_ready(next_local.is_some());
             local = next_local;
         }
-        let next_ack = serving.as_ref().map(|(_, listeners)| listeners);
+        let next_ack = readiness.serving.as_ref().map(|v| &v.listeners);
         if ack.borrow().as_ref() != next_ack {
             ack.send_replace(next_ack.cloned());
         }
@@ -287,6 +298,7 @@ pub async fn run(
                 reload = true;
             }
             _ = &mut reporting => break,
+            _ = readiness.expired() => {},
         }
     }
     pending()?;

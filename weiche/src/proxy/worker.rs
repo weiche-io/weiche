@@ -11,7 +11,7 @@ use super::{
     admission::Admission,
     config::{Reader, RuntimeConfig},
     http::{ProxyService, server::Server},
-    net::{ListenerGroup, WorkerStatus, quic, tcp, udp},
+    net::{ListenerGroup, quic, tcp, udp},
     stopped,
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
@@ -182,8 +182,12 @@ impl Listeners {
                 }
             },
         );
-        worker.group.report(worker.id, self.status(snapshot.revision));
-        Ok(retry_http || retry_quic || retry_tls || retry_streams)
+        // only the binding paths know which listeners are required, including
+        // explicit udp routes that take precedence over http/3.
+        let retry = retry_http || retry_quic || retry_tls || retry_streams;
+        let ready = !retry && !gateway.is_empty();
+        worker.group.report(worker.id, ready.then_some(snapshot.revision));
+        Ok(retry)
     }
 
     /// follow terminating HTTP bindings unless an explicit UDP route owns the address.
@@ -232,29 +236,14 @@ impl Listeners {
         )
     }
 
-    /// report only sockets this worker has successfully bound at the current revision.
-    fn status(&self, revision: Revision) -> WorkerStatus {
-        WorkerStatus {
-            revision,
-            bound: self
-                .http
-                .keys()
-                .chain(self.tls.keys())
-                .map(|a| (Transport::Tcp, *a))
-                .chain(self.quic.keys().map(|a| (Transport::Udp, *a)))
-                .chain(self.streams.keys().copied())
-                .collect(),
-        }
-    }
-
-    /// withdraw advertisements and routes, then drain before clearing status and closing upstreams.
+    /// withdraw readiness before draining connections and closing upstreams.
     async fn drain(mut self, worker: &Worker) {
+        worker.group.report(worker.id, None);
         self.quic.clear();
         self.http.clear();
         self.streams.clear();
         self.tls.clear();
         while self.serving.next().await.is_some() {}
-        worker.group.report(worker.id, WorkerStatus::default());
         worker.server.service.close();
     }
 }

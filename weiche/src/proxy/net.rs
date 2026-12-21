@@ -10,26 +10,18 @@ pub mod udp;
 
 use super::super::log;
 use super::{
-    super::ir::{Revision, Transport},
+    super::ir::Revision,
     config::{RuntimeConfig, SocketBuffers, TcpConfig},
 };
 pub use group::BoundUdp;
 use group::DatagramMode;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::{collections::BTreeSet, io, net::SocketAddr};
+use std::{io, net::SocketAddr};
 use stellio::net::TcpListener;
 use tokio::sync::watch;
 
-/// sockets successfully applied at one worker revision.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WorkerStatus {
-    /// snapshot revision installed by this worker.
-    pub revision: Revision,
-    /// transport and address pairs the worker successfully bound.
-    pub bound: BTreeSet<(Transport, SocketAddr)>,
-}
-/// latest binding reports indexed by worker.
-pub type WorkerGroupState = Vec<WorkerStatus>;
+/// fully bound revision per worker, or none while a listener is missing.
+pub type WorkerGroupState = Vec<Option<Revision>>;
 
 /// publish consistent binding reports for the worker group.
 pub struct ListenerGroup {
@@ -43,9 +35,9 @@ pub struct ListenerGroup {
     state: watch::Sender<WorkerGroupState>,
 }
 impl ListenerGroup {
-    /// start an empty watch and reserve one report index for each configured worker.
+    /// reserve a report for every worker so a late start keeps the pod pending.
     pub fn new(count: usize) -> (Self, watch::Receiver<WorkerGroupState>) {
-        let (state, reports) = watch::channel(Vec::new());
+        let (state, reports) = watch::channel(vec![None; count]);
         (
             Self {
                 steering: std::sync::Arc::new(steering::Directory::new(count)),
@@ -86,19 +78,9 @@ impl ListenerGroup {
     }
 
     /// publish a fresh group report when a worker changes state.
-    pub fn report(&self, id: usize, status: WorkerStatus) {
+    pub fn report(&self, id: usize, revision: Option<Revision>) {
         self.state.send_if_modified(|workers| {
-            if workers.is_empty() {
-                if status == WorkerStatus::default() {
-                    return false;
-                }
-                workers.resize(self.count, WorkerStatus::default());
-            }
-            if workers[id] == status {
-                return false;
-            }
-            workers[id] = status;
-            true
+            std::mem::replace(&mut workers[id], revision) != revision
         });
     }
 }
