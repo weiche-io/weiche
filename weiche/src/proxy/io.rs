@@ -9,7 +9,6 @@ pub use socket::PlainIo;
 pub use tls::TlsIo;
 
 use super::super::traffic::{Flow, Protocol};
-use send_wrapper::SendWrapper;
 use std::{
     io::{self, IoSlice},
     pin::Pin,
@@ -19,14 +18,7 @@ use stellio::net::TcpStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// worker-local HTTP transport covering plain TCP and io_uring TLS connections.
-pub struct Io(
-    /// transport restricted to the thread that created it.
-    SendWrapper<Transport>,
-);
-
-/// hyper erases upgraded transports behind a Send bound. all polling and destruction
-/// stays on the owning Stellio worker, enforced by the wrapper's thread check.
-enum Transport {
+pub enum Io {
     /// cleartext socket adapter.
     Plain(PlainIo),
     /// encrypted socket adapter.
@@ -36,36 +28,36 @@ enum Transport {
 impl Io {
     /// build a plain HTTP transport over an established socket.
     pub fn plain(stream: TcpStream) -> Self {
-        Self(SendWrapper::new(Transport::Plain(PlainIo::new(stream))))
+        Self::Plain(PlainIo::new(stream))
     }
 
     /// keep upstream connections and metrics sockets outside downstream sampling.
     pub fn downstream(stream: TcpStream) -> Self {
         let mut socket = PlainIo::new(stream);
         socket.trace = Flow::open(Protocol::Http);
-        Self(SendWrapper::new(Transport::Plain(socket)))
+        Self::Plain(socket)
     }
 
     /// wrap a completed io_uring TLS transport.
     pub fn tls(stream: TlsIo) -> Self {
-        Self(SendWrapper::new(Transport::Tls(Box::new(stream))))
+        Self::Tls(Box::new(stream))
     }
 }
 
-/// dispatch I/O operations to the concrete adapter after checking thread ownership.
+/// dispatch I/O operations to the concrete adapter.
 macro_rules! transport {
     ($method:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
         #[doc = concat!("forward `", stringify!($method), "` to the pinned socket adapter.")]
         fn $method(self: Pin<&mut Self>, cx: &mut Context<'_>, $($arg: $ty),*)
             -> Poll<io::Result<$result>>
         {
-            transport!(&mut *self.get_mut().0, |stream| Pin::new(stream).$method(cx, $($arg),*))
+            transport!(self.get_mut(), |stream| Pin::new(stream).$method(cx, $($arg),*))
         }
     };
     ($io:expr, |$stream:ident| $call:expr) => {
         match $io {
-            Transport::Plain($stream) => $call,
-            Transport::Tls($stream) => $call,
+            Io::Plain($stream) => $call,
+            Io::Tls($stream) => $call,
         }
     };
 }
@@ -82,6 +74,6 @@ impl AsyncWrite for Io {
 
     /// report vectored write support on the owning worker.
     fn is_write_vectored(&self) -> bool {
-        transport!(&*self.0, |stream| stream.is_write_vectored())
+        transport!(self, |stream| stream.is_write_vectored())
     }
 }
