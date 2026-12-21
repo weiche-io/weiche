@@ -9,7 +9,9 @@ use super::super::super::{
 use super::super::{
     super::ir::Binding,
     http::{
-        ProxyService, RequestBody, ResponseBody, access::Access, wire::strip_hop_headers,
+        ProxyService, RequestBody, ResponseBody,
+        access::Access,
+        wire::{continue_response, strip_hop_headers},
     },
 };
 use bytes::Bytes;
@@ -108,10 +110,26 @@ async fn request(
     let metric = service.measure(req.version());
     let req = req.map(|()| RequestBody::http3(upload));
     let exchange = async {
-        let reply = match service
-            .call(binding, Some(tls_listener), peer, req, access.as_mut())
-            .await
-        {
+        let mut interim = continue_response(&req);
+        let reply = {
+            let mut route = std::pin::pin!(service.call(
+                binding,
+                Some(tls_listener),
+                peer,
+                req,
+                access.as_mut()
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut route => break result,
+                    Some(response) = std::future::ready(interim.take()), if interim.is_some() => {
+                        send.send_response(response).await?;
+                    }
+                }
+            }
+        };
+        let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 send.stop_stream(match error.kind() {

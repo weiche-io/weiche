@@ -181,6 +181,21 @@ pub fn decode_response(headers: &mut HeaderMap) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// multiplexed clients can wait for permission before sending DATA. HTTP/1
+/// gets its interim response from hyper on the first body read (RFC 9110 §10.1.1).
+pub fn continue_response(request: &Request<RequestBody>) -> Option<Response<()>> {
+    if request.body().is_end_stream()
+        || !header_tokens(request.headers(), header::EXPECT)
+            .any(|expect| expect.eq_ignore_ascii_case("100-continue"))
+    {
+        return None;
+    }
+    let mut response = Response::new(());
+    *response.status_mut() = StatusCode::CONTINUE;
+    *response.version_mut() = request.version();
+    Some(response)
+}
+
 /// undo cookie splitting before routing or forwarding (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
 pub fn join_cookies(headers: &mut HeaderMap) {
     let cookies = headers.get_all(header::COOKIE);
