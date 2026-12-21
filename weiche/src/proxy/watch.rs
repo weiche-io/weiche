@@ -19,7 +19,7 @@ use kube::{
     runtime::reflector::ObjectRef,
 };
 use serde_json::json;
-use std::{fs, io, sync::Arc, time::Duration};
+use std::{fs, io, mem::DropGuard, sync::Arc, time::Duration};
 use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
@@ -176,6 +176,13 @@ pub async fn run(
     traffic: Arc<Capture>,
 ) -> anyhow::Result<()> {
     pending()?;
+    // workers may still be draining when the watch exits on an error.
+    let _withdraw = DropGuard::new(&metrics, |metrics| {
+        metrics.set_ready(false);
+        if let Err(error) = pending() {
+            log!(error, "could not withdraw readiness", error = error.to_string());
+        }
+    });
     let client = Client::try_default().await?;
     let ns = client.default_namespace();
     let pod_uid =
@@ -262,6 +269,8 @@ pub async fn run(
                         desired = Some(next);
                     }
                     Err(error) => {
+                        // the old revision cannot acknowledge an unpublished configuration.
+                        desired = None;
                         metrics.snapshot_reloaded(None);
                         log!(
                             error,
@@ -301,6 +310,5 @@ pub async fn run(
             _ = readiness.expired() => {},
         }
     }
-    pending()?;
     Ok(())
 }
