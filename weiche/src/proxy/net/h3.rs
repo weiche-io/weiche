@@ -15,7 +15,7 @@ use super::super::{
     },
 };
 use bytes::Bytes;
-use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, TryFutureExt, stream::FuturesUnordered};
 use h3::{
     error::{Code, ConnectionError},
     server::{RequestResolver, RequestStream},
@@ -110,7 +110,7 @@ async fn request(
     let metric = service.measure(req.version());
     let req = req.map(|()| RequestBody::http3(upload));
     let exchange = async {
-        let mut interim = continue_response(&req);
+        let interim = continue_response(&req);
         let reply = {
             let mut route = std::pin::pin!(service.call(
                 binding,
@@ -119,14 +119,30 @@ async fn request(
                 req,
                 access.as_mut()
             ));
-            loop {
+            // skip 100 for an immediate final response. once a write starts
+            // it must finish before the final headers, even if routing wins.
+            if let Some(reply) = route.as_mut().now_or_never() {
+                reply
+            } else if let Some(response) = interim {
+                let mut write = std::pin::pin!(send.send_response(response));
                 tokio::select! {
                     biased;
-                    result = &mut route => break result,
-                    Some(response) = std::future::ready(interim.take()), if interim.is_some() => {
-                        send.send_response(response).await?;
+                    sent = &mut write => {
+                        sent?;
+                        route.await
+                    }
+                    reply = &mut route => {
+                        // a blocked QUIC write must not suspend admission or its timer.
+                        let reply = reply?;
+                        match reply.deadline {
+                            Some(end) => timeout_at(end, write).await?,
+                            None => write.await,
+                        }?;
+                        Ok(reply)
                     }
                 }
+            } else {
+                route.await
             }
         };
         let reply = match reply {
