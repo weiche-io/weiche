@@ -2,7 +2,9 @@
 use super::super::http::{RequestBody, ResponseBody};
 use super::{
     super::super::ir::Protocol,
-    deadline::{Deadlines, TimedBody},
+    deadline::TimedBody,
+    http1::Lease,
+    http2::Http2Lease,
     pool::{ConnectionPool, Endpoint, PooledBody, ResponseLease},
     upgrade::{Tunnel, Upgrade},
 };
@@ -46,51 +48,59 @@ impl Exchange {
 }
 
 impl ConnectionPool {
-    /// leave the request with the caller until a sender accepts it. without a
-    /// route retry policy, transparently replace one stale pooled connection.
+    /// reserve a sender before inspecting any downstream body frames.
+    pub async fn admit(
+        &self,
+        endpoint: &Rc<Endpoint>,
+        reuse: bool,
+    ) -> anyhow::Result<ResponseLease> {
+        match endpoint.key.protocol {
+            Protocol::Http1 => {
+                self.acquire(endpoint.clone(), reuse).await.map(ResponseLease::Http1)
+            }
+            Protocol::Http2 => {
+                self.acquire_http2(endpoint).await.map(ResponseLease::Http2)
+            }
+        }
+    }
+
+    /// without a route retry policy, replace one stale sender under the same deadline.
     pub async fn send(
         &self,
         endpoint: Rc<Endpoint>,
+        mut lease: ResponseLease,
         pending: &mut Option<Request<RequestBody>>,
         upgrade: &mut Option<Upgrade>,
-        budget: Deadlines,
-        recover_stale: bool,
+        end: Option<Instant>,
+        mut recover_stale: bool,
     ) -> anyhow::Result<Exchange> {
-        let end = budget.attempt();
-        budget
-            .dispatch(end, async {
-                for first in [true, false] {
-                    let response = match endpoint.key.protocol {
-                        Protocol::Http2 => self.http2(&endpoint, pending, end).await?,
-                        Protocol::Http1 => {
-                            self.http1(endpoint.clone(), pending, upgrade, first, end)
-                                .await?
-                        }
-                    };
-                    if let Some(exchange) = response {
-                        return Ok(exchange);
-                    }
-                    // a configured route accounts for stale senders in its own retry budget.
-                    if !recover_stale {
-                        break;
-                    }
+        loop {
+            let response = match lease {
+                ResponseLease::Http1(sender) => {
+                    Self::http1(sender, pending, upgrade, end).await?
                 }
-                anyhow::bail!("backend closed before dispatch")
-            })
-            .await
+                ResponseLease::Http2(sender) => {
+                    Self::http2(sender, &endpoint, pending, end).await?
+                }
+            };
+            if let Some(exchange) = response {
+                return Ok(exchange);
+            }
+            if !recover_stale {
+                anyhow::bail!("backend closed before dispatch");
+            }
+            recover_stale = false;
+            lease = self.admit(&endpoint, false).await?;
+        }
     }
 
-    /// dial a fresh connection for every upgrade, retaining its slot across the switch.
+    /// retain the connection slot across an HTTP/1 protocol switch.
     async fn http1(
-        &self,
-        endpoint: Rc<Endpoint>,
+        mut lease: Lease,
         pending: &mut Option<Request<RequestBody>>,
         upgrade: &mut Option<Upgrade>,
-        first: bool,
         end: Option<Instant>,
     ) -> anyhow::Result<Option<Exchange>> {
-        let mut lease = self.acquire(endpoint, first && upgrade.is_none()).await?;
-        // acquiring a lease can fail or time out without touching a streaming upload.
         let request = pending.take().expect("request available for dispatch");
         let request = request.map(|body| TimedBody::new(body, end));
         let mut response = match lease.sender().try_send_request(request).await {
@@ -121,13 +131,11 @@ impl ConnectionPool {
 
     /// retire a stale HTTP/2 sender before retrying an undispatched stream.
     async fn http2(
-        &self,
+        lease: Http2Lease,
         endpoint: &Endpoint,
         pending: &mut Option<Request<RequestBody>>,
         end: Option<Instant>,
     ) -> anyhow::Result<Option<Exchange>> {
-        let lease = self.acquire_http2(endpoint).await?;
-        // the caller retains the original body until admission and dialing succeed.
         let request = pending.take().expect("request available for dispatch");
         match lease
             .sender()

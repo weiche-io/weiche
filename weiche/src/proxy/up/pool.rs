@@ -270,12 +270,21 @@ impl Drop for ConnectionPool {
     }
 }
 
-/// transport-specific ownership retained by an ordinary response.
+/// transport capacity held from admission through response completion.
 pub enum ResponseLease {
     /// exclusive HTTP/1 transport.
     Http1(Lease),
     /// one stream on a shared HTTP/2 transport.
     Http2(Http2Lease),
+}
+
+impl ResponseLease {
+    /// reuse a clean HTTP/1 connection or release the HTTP/2 stream reservation.
+    pub fn release(self) {
+        if let Self::Http1(lease) = self {
+            lease.recycle();
+        }
+    }
 }
 
 /// upstream body retaining capacity until framing completes.
@@ -304,10 +313,8 @@ impl PooledBody {
 
     /// return capacity after the final data or trailer frame.
     fn complete(&mut self) {
-        match self.lease.take() {
-            Some(ResponseLease::Http1(lease)) => lease.recycle(),
-            Some(ResponseLease::Http2(lease)) => drop(lease),
-            None => {}
+        if let Some(lease) = self.lease.take() {
+            lease.release();
         }
     }
 }

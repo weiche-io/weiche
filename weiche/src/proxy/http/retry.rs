@@ -45,17 +45,28 @@ impl ProxyService {
             if let Some(access) = access.as_deref_mut() {
                 access.forwarding(&endpoint.key);
             }
-            pending.prepare()?;
-            let result = self
-                .pool
-                .send(
-                    endpoint,
-                    &mut pending.request,
-                    &mut upgrade,
-                    budget,
-                    policy.is_none(),
-                )
-                .await;
+            // connection setup and response headers share one absolute deadline.
+            let end = budget.attempt();
+            let admission = self.pool.admit(&endpoint, upgrade.is_none());
+            let result = match budget.dispatch(end, admission).await {
+                Err(error) => Err(error),
+                Ok(lease) => {
+                    if let Err(error) = pending.prepare() {
+                        // no bytes reached the backend, so the sender is still clean.
+                        lease.release();
+                        return Err(error);
+                    }
+                    let send = self.pool.send(
+                        endpoint,
+                        lease,
+                        &mut pending.request,
+                        &mut upgrade,
+                        end,
+                        policy.is_none(),
+                    );
+                    budget.dispatch(end, send).await
+                }
+            };
             let retry = policy.filter(|p| {
                 remaining > 0
                     && match &result {

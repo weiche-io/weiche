@@ -100,8 +100,8 @@ impl Upload {
         Ok((upload, malformed))
     }
 
-    /// http/3 has no END_STREAM flag. only probe for FIN when forwarding,
-    /// so a local reply can stop the upload without starting a pending read.
+    /// probe for FIN only after admission. a pending read prevents an immediate
+    /// stop when a dial fails or the connection pool times out.
     pub fn probe(&mut self) -> io::Result<()> {
         let Some(receiving) = &self.receiving else { return Ok(()) };
         let length = receiving.data.as_ref().and_then(ContentLength::remaining);

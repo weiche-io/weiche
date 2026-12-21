@@ -23,7 +23,7 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// defer framing until the initial endpoint has been selected.
+    /// leave the downstream stream untouched until a sender is available.
     pub fn new(request: Request<RequestBody>, limit: Option<usize>) -> Self {
         Self {
             request: Some(request),
