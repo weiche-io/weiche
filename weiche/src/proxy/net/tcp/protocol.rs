@@ -33,32 +33,17 @@ pub async fn read(
     let Ok(result) = timeout_at(probe, stream.peek(&mut bytes)).await else {
         return Ok(peer);
     };
-    let mut used = result?;
+    let used = result?;
     let signature = match bytes[..used].first() {
         Some(b'P') => V1_SIGNATURE,
         Some(b'\r') => V2_SIGNATURE,
         _ => return Ok(peer),
     };
 
-    while used < signature.len() && signature.starts_with(&bytes[..used]) {
-        // peek leaves the old bytes readable. wait for one more byte or EOF.
-        // restore the watermark before the application reads from the socket.
-        set_low_water(stream, used as libc::c_int + 1)?;
-        let _restore = DropGuard::new(stream, |stream| {
-            let _ = set_low_water(stream, 1);
-        });
-        let Ok(result) = timeout_at(deadline, stream.readable()).await else {
-            return Ok(peer);
-        };
-        result?;
-        let count = stream.peek(&mut bytes).await?;
-        // a readable socket without additional bytes has reached EOF.
-        if count <= used {
-            return Ok(peer);
-        }
-        used = count;
-    }
-    if !bytes[..used].starts_with(signature) {
+    if !timeout_at(deadline, matches(stream, signature, &mut bytes, used))
+        .await
+        .unwrap_or(Ok(false))?
+    {
         return Ok(peer);
     }
     // a recognized signature commits the connection to parsing its header.
@@ -66,6 +51,39 @@ pub async fn read(
         V1_SIGNATURE => timeout_at(deadline, read_v1(stream, peer)).await,
         _ => timeout_at(deadline, read_v2(stream, peer)).await,
     }?
+}
+
+/// detect the cleartext HTTP/2 preface without consuming bytes from either codec.
+pub async fn http2(stream: &TcpStream) -> io::Result<bool> {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut bytes = [0; PREFACE.len()];
+    let used = stream.peek(&mut bytes).await?;
+    matches(stream, PREFACE, &mut bytes, used).await
+}
+
+/// a partial prefix can span TCP segments, even on a loopback connection.
+async fn matches(
+    stream: &TcpStream,
+    signature: &[u8],
+    bytes: &mut [u8],
+    mut used: usize,
+) -> io::Result<bool> {
+    while used < signature.len() && signature.starts_with(&bytes[..used]) {
+        // peek leaves the old bytes readable. wait for one more byte or EOF.
+        // restore the watermark before the application reads from the socket.
+        set_low_water(stream, used as libc::c_int + 1)?;
+        let _restore = DropGuard::new(stream, |stream| {
+            let _ = set_low_water(stream, 1);
+        });
+        stream.readable().await?;
+        let count = stream.peek(bytes).await?;
+        // a readable socket without additional bytes has reached EOF.
+        if count <= used {
+            return Ok(false);
+        }
+        used = count;
+    }
+    Ok(bytes[..used].starts_with(signature))
 }
 
 /// set the Linux TCP receive watermark used by readiness polling.

@@ -1,6 +1,7 @@
 //! accept Gateway TCP connections and relay streams with bidirectional half-close.
 mod protocol;
 use super::steering::Ingress;
+pub use protocol::http2;
 
 use super::super::super::{
     log,
