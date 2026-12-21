@@ -7,7 +7,7 @@ use super::{
         config::{RuntimeConfig, TcpConfig},
     },
     http1::{Idle, Lease},
-    http2::{Http2Connection, Http2Lease},
+    http2::Http2Connection,
 };
 use bytes::Bytes;
 use http::{Response, Version};
@@ -271,29 +271,12 @@ impl Drop for ConnectionPool {
     }
 }
 
-/// transport capacity held from admission through response completion.
-pub enum ResponseLease {
-    /// exclusive HTTP/1 transport.
-    Http1(Lease),
-    /// one stream on a shared HTTP/2 transport.
-    Http2(Http2Lease),
-}
-
-impl ResponseLease {
-    /// reuse a clean HTTP/1 connection or release the HTTP/2 stream reservation.
-    pub fn release(self) {
-        if let Self::Http1(lease) = self {
-            lease.recycle();
-        }
-    }
-}
-
 /// upstream body retaining capacity until framing completes.
 pub struct PooledBody {
     /// incoming body carrying data and trailers.
     body: Incoming,
     /// live transport guard until EOF or error.
-    lease: Option<ResponseLease>,
+    lease: Option<Lease>,
     /// hyper remembers a peer downgrade for subsequent writes on this socket.
     reusable: bool,
 }
@@ -305,7 +288,7 @@ impl PooledBody {
     }
 
     /// attach the lease and release it immediately for empty bodies.
-    pub fn attach(response: Response<Incoming>, lease: ResponseLease) -> Response<Self> {
+    pub fn attach(response: Response<Incoming>, lease: Lease) -> Response<Self> {
         // HTTP/1.0 cannot frame a later chunked upload. keep the driver alive
         // for this response, then close even if the peer offered keep-alive.
         let reusable = response.version() == Version::HTTP_11;
@@ -323,7 +306,7 @@ impl PooledBody {
         if let Some(lease) = self.lease.take()
             && self.reusable
         {
-            lease.release();
+            lease.recycle();
         }
     }
 }

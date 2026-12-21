@@ -10,22 +10,16 @@ use http::Request;
 fn refused_stream(error: &anyhow::Error) -> bool {
     // a downstream upload failure can also contain an h2 reset. only a transport
     // error from the upstream sender establishes that replay is safe.
-    error.downcast_ref::<hyper::Error>().is_some_and(|e| !e.is_user())
-        && error
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<h2::Error>())
-            .any(|e| {
-                e.is_remote()
-                    && e.is_reset()
-                    && e.reason() == Some(h2::Reason::REFUSED_STREAM)
-            })
+    error.downcast_ref::<h2::Error>().is_some_and(|e| {
+        e.is_remote() && e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM)
+    })
 }
 
 /// an upload the route still owns, before handing it to a sender.
 enum Next {
     /// start the original stream or frame a complete replay.
     New(Request<RequestBody>, Option<usize>),
-    /// hyper returned the framed request with its recorder intact.
+    /// a prepared upload whose recorder is still intact.
     Returned(Request<RequestBody>),
 }
 

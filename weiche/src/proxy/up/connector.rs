@@ -1,6 +1,5 @@
 //! upstream HTTP client handshakes and connections on the owning Stellio runtime.
 use super::super::super::log;
-use super::super::driver::Driver;
 use super::{
     super::{
         super::ir::Protocol,
@@ -11,18 +10,21 @@ use super::{
         net::tcp,
     },
     deadline::TimedBody,
-    http2::Upload,
-    pool::ConnectionPool,
+    pool::{ConnectionPool, Endpoint},
 };
 use anyhow::ensure;
+use bytes::Bytes;
 use futures::TryFutureExt;
-use hyper::client::conn::{http1, http2};
+use h2::client as http2;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
+use std::{future::poll_fn, pin::Pin, task::Poll};
 use stellio as runtime;
 
 /// request sender paired with its worker-local connection driver.
 pub struct Connected<S = http1::SendRequest<TimedBody<RequestBody>>> {
-    /// hyper handle for dispatching requests.
+    /// client handle for dispatching requests.
     pub sender: S,
     /// cancelling a lease also cancels its driver on the owning runtime.
     _driver: runtime::Task<()>,
@@ -47,19 +49,49 @@ impl ConnectionPool {
         Ok(Connected { sender, _driver: runtime::spawn(driver) })
     }
 
-    /// perform an HTTP/2 handshake on the worker executor.
+    /// wait for peer SETTINGS before handing out the first stream reservation.
     pub async fn connect_http2(
         &self,
-        endpoint: &EndpointKey,
-    ) -> anyhow::Result<Connected<http2::SendRequest<Upload>>> {
-        let (sender, connection) = http2::Builder::new(Driver)
-            .timer(Driver)
-            .max_send_buf_size(self.max_buffer)
+        endpoint: &Endpoint,
+    ) -> anyhow::Result<Connected<http2::SendRequest<Bytes>>> {
+        let io = open(&endpoint.key, &self.tcp).await?;
+        let (sender, mut connection) = http2::Builder::new()
+            .enable_push(false)
+            .initial_max_send_streams(0)
+            .max_send_buffer_size(self.max_buffer)
             .max_header_list_size(self.max_buffer as u32)
-            .handshake(open(endpoint, &self.tcp).await?)
+            .handshake(TokioIo::new(io))
             .await?;
-        let address = endpoint.address;
-        let driver = connection.unwrap_or_else(move |error| {
+        // h2 permits queueing requests beyond the peer limit. retain the
+        // request in admission instead so its deadline can still cancel it.
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = Pin::new(&mut connection).poll(cx) {
+                result?;
+                return Poll::Ready(Err(anyhow::anyhow!(
+                    "backend closed during HTTP/2 handshake"
+                )));
+            }
+            if sender.current_max_send_streams() > 0 {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await?;
+        let budget = endpoint.budget.clone();
+        let address = endpoint.key.address;
+        let mut limit = sender.current_max_send_streams();
+        let driver = poll_fn(move |cx| {
+            let result = Pin::new(&mut connection).poll(cx);
+            let updated = connection.max_concurrent_send_streams();
+            // a SETTINGS increase can unblock a waiter without ending a stream.
+            if result.is_ready() || limit != updated {
+                limit = updated;
+                budget.changed.notify_waiters();
+            }
+            result
+        })
+        .unwrap_or_else(move |error| {
             log!(
                 debug,
                 "upstream HTTP/2 connection ended",

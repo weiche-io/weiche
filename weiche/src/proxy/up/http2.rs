@@ -1,40 +1,40 @@
 //! a shared HTTP/2 connection and its active request and response streams.
 use super::{
-    super::http::RequestBody,
+    super::http::{
+        RequestBody, ResponseBody,
+        h2::{Receive, send},
+    },
     connector::Connected,
     deadline::TimedBody,
     pool::{ConnectionPool, Endpoint, Slot},
+    upstream::Exchange,
 };
-use hyper::client::conn::http2;
+use bytes::Bytes;
+use futures::FutureExt;
+use h2::client::SendRequest;
+use http::{Request, Response};
+use hyper::body::Body;
 use std::{
     cell::Cell,
     mem::DropGuard,
-    rc::{Rc, Weak},
+    rc::Rc,
     time::{Duration, Instant},
 };
-
-impl Endpoint {
-    /// remove a stale connection from future stream selection.
-    pub fn retire_http2(&self, lease: &Http2Lease) {
-        self.http2
-            .borrow_mut()
-            .retain(|connection| !Rc::ptr_eq(connection, &lease.connection));
-        self.budget.changed.notify_waiters();
-    }
-}
+use stellio::{self as runtime, time::timeout_at};
 
 impl ConnectionPool {
     /// acquire stream capacity or open a new HTTP/2 transport.
-    pub async fn acquire_http2(&self, endpoint: &Endpoint) -> anyhow::Result<Http2Lease> {
+    pub async fn acquire_http2(
+        &self,
+        endpoint: &Endpoint,
+    ) -> anyhow::Result<Rc<Http2Lease>> {
         loop {
             let changed = self.watch_capacity(endpoint)?;
             endpoint.prune(self.idle_timeout);
-            if let Some(connection) = endpoint
-                .http2
-                .borrow()
-                .iter()
-                .find(|connection| connection.active.get() < self.max_streams)
-            {
+            if let Some(connection) = endpoint.http2.borrow().iter().find(|connection| {
+                let peer = connection.transport.sender.current_max_send_streams();
+                connection.active.get() < peer.min(self.max_streams)
+            }) {
                 return Ok(connection.lease());
             }
             if !endpoint.connecting.get()
@@ -46,8 +46,7 @@ impl ConnectionPool {
                     endpoint.connecting.set(false);
                     endpoint.budget.changed.notify_waiters();
                 });
-                let transport =
-                    self.dial(endpoint, self.connect_http2(&endpoint.key)).await?;
+                let transport = self.dial(endpoint, self.connect_http2(endpoint)).await?;
                 let connection = Rc::new(Http2Connection {
                     transport,
                     slot,
@@ -65,7 +64,7 @@ impl ConnectionPool {
 /// shared HTTP/2 upstream connection and its active stream counter.
 pub struct Http2Connection {
     /// multiplexed sender and its worker driver.
-    transport: Connected<http2::SendRequest<Upload>>,
+    transport: Connected<SendRequest<Bytes>>,
     /// reservation for the underlying connection.
     slot: Slot,
     /// streams with either upload or response still active.
@@ -77,7 +76,14 @@ pub struct Http2Connection {
 impl Http2Connection {
     /// check whether the connection closed or sat idle past timeout.
     pub fn expired(&self, timeout: Duration) -> bool {
-        self.transport.sender.is_closed()
+        // a fresh handle has no pending open. readiness reports GOAWAY
+        // even while existing streams are still draining.
+        self.transport
+            .sender
+            .clone()
+            .ready()
+            .now_or_never()
+            .is_some_and(|r| r.is_err())
             || self.idle_since().is_some_and(|since| since.elapsed() >= timeout)
     }
 
@@ -87,54 +93,76 @@ impl Http2Connection {
     }
 
     /// reserve a stream slot across both halves.
-    fn lease(self: &Rc<Self>) -> Http2Lease {
+    fn lease(self: &Rc<Self>) -> Rc<Http2Lease> {
         self.active.set(self.active.get() + 1);
-        Http2Lease {
-            connection: self.clone(),
-            stream: Rc::new(Stream(Rc::downgrade(self))),
-        }
+        Rc::new(Http2Lease { connection: self.clone() })
     }
 }
 
-/// upload and response share this guard. the upload must not keep its driver alive.
-pub struct Stream(
-    /// weak reference used to return stream capacity on completion.
-    Weak<Http2Connection>,
-);
-
-impl Drop for Stream {
-    /// release stream capacity and record when the connection becomes idle.
-    fn drop(&mut self) {
-        if let Some(connection) = self.0.upgrade() {
-            let remaining = connection.active.get() - 1;
-            connection.active.set(remaining);
-            if remaining == 0 {
-                connection.idle_since.set(Instant::now());
-            }
-            connection.slot.budget.changed.notify_waiters();
-        }
-    }
-}
-
-/// ownership of an active response stream.
+/// the connection remains live while either half is still transferring frames.
 pub struct Http2Lease {
-    /// shared connection on which the request travels.
+    /// shared transport retained by the upload and the response.
     connection: Rc<Http2Connection>,
-    /// stream accounting shared with the upload.
-    stream: Rc<Stream>,
+}
+
+impl Drop for Http2Lease {
+    fn drop(&mut self) {
+        let connection = &self.connection;
+        let remaining = connection.active.get() - 1;
+        connection.active.set(remaining);
+        if remaining == 0 {
+            connection.idle_since.set(Instant::now());
+        }
+        connection.slot.budget.changed.notify_waiters();
+    }
 }
 
 impl Http2Lease {
-    /// clone the request sender for this stream.
-    pub fn sender(&self) -> http2::SendRequest<Upload> {
-        self.connection.transport.sender.clone()
-    }
-
-    /// retain stream capacity with the upload until it finishes or its deadline expires.
-    pub fn upload(&self, body: RequestBody, end: Option<Instant>) -> Upload {
-        TimedBody::guarded(body, self.stream.clone(), end)
+    /// open the stream on this worker without handing it to a dispatch queue.
+    pub async fn send(
+        self: Rc<Self>,
+        pending: &mut Option<Request<RequestBody>>,
+        end: Option<Instant>,
+    ) -> anyhow::Result<Exchange> {
+        let mut sender = self.connection.transport.sender.clone().ready().await?;
+        let (head, body) = pending.take().expect("pending upload").into_parts();
+        let empty = body.is_end_stream();
+        let (mut response, stream) =
+            sender.send_request(Request::from_parts(head, ()), empty)?;
+        let response = if empty {
+            response.await?
+        } else {
+            // a dropped attempt cancels its upload. only after receiving a
+            // final response can a duplex upload outlive the header deadline.
+            let lease = self.clone();
+            let mut upload = runtime::spawn(async move {
+                let _lease = lease;
+                let write = send(stream, body);
+                match end {
+                    Some(end) => timeout_at(end, write).await?,
+                    None => write.await,
+                }
+            });
+            tokio::select! {
+                biased;
+                result = &mut response => {
+                    let response = result?;
+                    upload.detach();
+                    response
+                }
+                result = &mut upload => {
+                    result??;
+                    response.await?
+                }
+            }
+        };
+        let (mut head, stream) = response.into_parts();
+        let body = Receive::new(stream, &mut head.headers);
+        let body = ResponseBody::Http2(TimedBody::guarded(body, self, end));
+        Ok(Exchange {
+            response: Response::from_parts(head, body),
+            tunnel: None,
+            deadline: end,
+        })
     }
 }
-
-/// the upload holds its share of the stream reservation independently of the response.
-pub type Upload = TimedBody<RequestBody, Rc<Stream>>;

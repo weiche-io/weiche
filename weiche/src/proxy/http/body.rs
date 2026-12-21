@@ -1,7 +1,7 @@
 //! adapt worker-local transport bodies for proxy dispatch.
 use super::super::{
     net::h3,
-    up::{PooledBody, TimedBody},
+    up::{Http2Lease, PooledBody, TimedBody},
 };
 use super::{
     h2::Receive,
@@ -14,6 +14,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use std::{
     io,
     pin::Pin,
+    rc::Rc,
     task::{Context, Poll},
 };
 
@@ -56,8 +57,10 @@ pub enum ResponseBody {
         /// buffered bytes for the response.
         Full<Bytes>,
     ),
-    /// response streamed from the selected backend.
-    Upstream(
+    /// one stream whose upload may still be in progress.
+    Http2(TimedBody<Receive, Rc<Http2Lease>>),
+    /// HTTP/1 response with an exclusive lease.
+    Http1(
         /// leased body with its attempt deadline.
         TimedBody<PooledBody>,
     ),
@@ -104,4 +107,4 @@ macro_rules! forward_body {
 
 forward_body!(Source, Http2, Http3);
 forward_body!(RequestBody, Incoming, Stream, Recording, Buffered);
-forward_body!(ResponseBody, Full, Upstream);
+forward_body!(ResponseBody, Full, Http1, Http2);
