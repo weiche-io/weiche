@@ -3,6 +3,7 @@
 from html import escape
 from shlex import join
 
+from comparison import UPSTREAMS
 from overview import overview, versions
 
 
@@ -50,8 +51,8 @@ def section(i, group, trials, specs, root):
     problems = "".join(f'<li>Trial {t["trial"]} · {escape(", ".join(t["issues"]))}</li>'
                        for t in trials if t["issues"])
     commands = "\n".join(escape(join(t["Command"])) for t in specs)
-    return f"""<section id="{s['Name']}">
-    <h2><small>{i:02d}</small>{title(s)}</h2>
+    return f"""<section id="{s['Name']}-{group['upstream']}">
+    <h2><small>{i:02d}</small>{title(s)} → {UPSTREAMS[group['upstream']]} upstream</h2>
     <p>{s['Requests']:,} requests per trial · {s['Clients']} clients ·
     {s['Clients'] * s['Streams']:,} maximum in flight · {sum(t['passed'] for t in trials)}/{len(trials)} passed</p>
     {overview(group)}
@@ -72,8 +73,9 @@ def section(i, group, trials, specs, root):
 def render(plan, config, data, root):
     sections = ""
     for i, group in enumerate(data["groups"], 1):
-        specs = [t for t in plan["Trials"] if t["Scenario"]["Name"] == group["name"]]
-        trials = [t for t in data["trials"] if t["scenario"] == group["name"]]
+        key = group["name"], group["upstream"]
+        specs = [t for t in plan["Trials"] if (t["Scenario"]["Name"], t["Upstream"]) == key]
+        trials = [t for t in data["trials"] if (t["scenario"], t["upstream"]) == key]
         sections += section(i, group, trials, specs, root)
     totals = data["totals"]
     files = ["method.md", "manifest.json", "config.json", "post.txt", "observations.jsonl",
@@ -95,7 +97,7 @@ def render(plan, config, data, root):
 <h1>HTTPS gateway comparison</h1>
 <p class="intro">{escape(plan['H2load'])} · Fixed request counts · Closed loop</p>
 <p class="config">{versions(config)}</p>
-<p>2 vCPU · 1 GiB per proxy · TLS 1.3 · 1 KiB · HTTP/1.1 upstream</p>
+<p>2 vCPU · 1 GiB per proxy · TLS 1.3 · 1 KiB · HTTP/1.1 and HTTP/2 (h2c) upstreams</p>
 <p class="note"><b>Diagnostic only.</b> {status}. Shared host results cannot establish capacity or product rankings.</p>
 <dl>{''.join(f'<dt>{label}</dt><dd>{totals[key]:,}</dd>' for label, key in
     [('Planned','requested'), ('Logged','recorded'), ('HTTP 200','http200'), ('Valid trials','valid'), ('Passed trials','passed')])}</dl>
@@ -106,7 +108,8 @@ Only fully paired, successful workloads have comparison ranges.</p>
 <p>{escape(config['topology'])}. Weiche runs two Stellio workers. HTTP routing with TLS termination
 does not exercise transparent TCP relay.</p>
 <p>One separate preflight verifies the certificate, protocol, route, origin and full response.
-Under load we check HTTP status, aggregate body size and origin attempts. Status −1 means stream failure.</p>
+The origin checks the upstream protocol on each POST. Under load we check HTTP status, aggregate body size
+and origin attempts. Status −1 means stream failure.</p>
 <p>Requests/s comes from h2load. Percentiles use logged HTTP 200 durations, excluding connection setup.
 Mean in flight estimates aggregate overlap from client timestamps. The log does not identify individual connections.</p>
 <p>CPU s/M counts proxy container CPU seconds per million HTTP 200 responses across the h2load process.

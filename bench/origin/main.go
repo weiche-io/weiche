@@ -1,4 +1,4 @@
-// Command origin serves an uncached, per-request response over HTTP/1.1.
+// Command origin serves the same uncached response over HTTP/1.1 and h2c.
 package main
 
 import (
@@ -16,8 +16,14 @@ func main() {
 	http.HandleFunc("GET /attempts", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, attempts.Load())
 	})
-	http.HandleFunc("POST /echo/{id}", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("POST /{upstream}/echo/{id}", func(w http.ResponseWriter, r *http.Request) {
 		attempts.Add(1)
+		w.Header().Set("X-Bench-Upstream", r.Proto)
+		// h2load records status only. Reject protocol fallback even after preflight.
+		if r.Proto != payload.Protocol[r.PathValue("upstream")] {
+			http.Error(w, "wrong upstream protocol", http.StatusHTTPVersionNotSupported)
+			return
+		}
 		data, err := io.ReadAll(io.LimitReader(r.Body, 2))
 		id := r.PathValue("id")
 		if err != nil || string(data) != "!" || len(id) > 96 {
@@ -26,8 +32,11 @@ func main() {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Bench-Origin", "echo")
-		w.Header().Set("X-Bench-Upstream", r.Proto)
 		io.WriteString(w, payload.Body(id))
 	})
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	server := http.Server{Addr: ":8080", Protocols: &protocols}
+	log.Fatal(server.ListenAndServe())
 }

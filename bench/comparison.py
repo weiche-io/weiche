@@ -1,13 +1,15 @@
 """Audit workload pairing and control which results may appear side by side."""
 
 from collections import Counter, defaultdict
-from itertools import permutations
+from itertools import permutations, product
 
 from cluster import check_workers
 
 PORTS = {"Weiche": 30081, "Traefik": 30082, "Envoy": 30084, "NGINX": 30085}
 GATEWAYS = list(PORTS)
-SCHEMA = "weiche.bench.h2load.v1"
+SCHEMA = "weiche.bench.h2load.v2"
+SUMMARY_SCHEMA = "weiche.bench.h2load.summary.v2"
+UPSTREAMS = {"h1": "HTTP/1.1", "h2": "HTTP/2 (h2c)"}
 
 
 def audit(plan, config):
@@ -26,8 +28,8 @@ def audit(plan, config):
     if blocks < count or blocks % count:
         raise ValueError("incomplete order cycle")
     required = {
-        "smoke": {"persistent-h1", "persistent-h2", "parallel-h2", "fresh-h1"},
-        "sweep": {"h2-m1", "h2-m4", "h2-m16", "h2-m64"},
+        "protocol-matrix": {"persistent-h1", "persistent-h2", "parallel-h2", "fresh-h1"},
+        "http2-stream-limits": {"h2-m1", "h2-m4", "h2-m16", "h2-m64"},
     }[plan["Profile"]]
     cells = defaultdict(lambda: defaultdict(list))
     shapes = {}
@@ -36,18 +38,22 @@ def audit(plan, config):
         name = s["Name"]
         if shapes.setdefault(name, s) != s:
             raise ValueError(f"unmatched workloads at {name}")
-        cells[name][t["Block"]].append(t["Gateway"])
+        upstream = t["Upstream"]
+        cells[name, upstream][t["Block"]].append(t["Gateway"])
         # Bind each log to the advertised parameters, endpoint and POST.
         stem = f"trial-{i:04d}"
         protocol = {"http/1.1": "--h1", "h2": "--alpn-list=h2"}[s["ALPN"]]
         if t["ID"] != i or t["Command"] != [
             "h2load", "-t", "1", "-c", str(s["Clients"]), "-m", str(s["Streams"]),
             "-n", str(s["Requests"]), protocol, f'--connect-to=127.0.0.1:{PORTS[t["Gateway"]]}',
-            "-d", "post.txt", f"--log-file={stem}.tsv", f"https://bench.example.test/echo/{stem}",
+            "-d", "post.txt", f"--log-file={stem}.tsv", f"https://bench.example.test/{upstream}/echo/{stem}",
         ]:
             raise ValueError(f"command and workload differ for {stem}")
-    if set(cells) != required:
+    if set(cells) != set(product(required, UPSTREAMS)):
         raise ValueError("incomplete scenario grid")
+    for name in required:
+        if cells[name, "h1"] != cells[name, "h2"]:
+            raise ValueError(f"unmatched gateway order between upstreams at {name}")
     repeats = blocks // count
     for point, rows in cells.items():
         if set(rows) != set(range(1, blocks + 1)) or any(
@@ -65,8 +71,8 @@ def compare(trials, verified):
     """A missing final deployment check or one broken pair withholds all four ranges."""
     groups = defaultdict(list)
     for trial in trials:
-        groups[trial["scenario"]].append(trial)
-    for name, rows in groups.items():
+        groups[trial["scenario"], trial["upstream"]].append(trial)
+    for (name, upstream), rows in groups.items():
         paired = verified and all(t["passed"] for t in rows)
         points = []
         for gateway in GATEWAYS:
@@ -77,4 +83,4 @@ def compare(trials, verified):
                     values = [t[key] for t in group]
                     p[key] = [min(values), max(values)]
             points.append(p)
-        yield dict(name=name, paired=paired, points=points)
+        yield dict(name=name, upstream=upstream, paired=paired, points=points)

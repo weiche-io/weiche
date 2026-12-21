@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: h2load diagnostic (smoke or HTTP/2 concurrency sweep)
+        description: Workload for both HTTP/1.1 and HTTP/2 upstreams
         type: choice
-        options: [smoke, sweep]
-        default: smoke
+        options: [protocol-matrix, http2-stream-limits]
+        default: protocol-matrix
 permissions:
   contents: read
 jobs:
@@ -44,13 +44,13 @@ jobs:
           go vet ./...
           CGO_ENABLED=0 go build -o ../target/runner .
           CGO_ENABLED=0 go build -o ../target/origin/origin ./origin
-          docker build -f origin/Dockerfile -t localhost/bench-origin:smoke ../target/origin
+          docker build -f origin/Dockerfile -t localhost/bench-origin:local ../target/origin
       - name: Prepare isolated kind node
         run: |
           "$KIND" create cluster --name weiche-bench --config bench/kind.yaml \
             --image docker.io/kindest/node:v1.35.0 --wait 2m --kubeconfig "$KUBECONFIG"
           test "$(kubectl config current-context)" = kind-weiche-bench
-          "$KIND" load docker-image "localhost/weiche:$GITHUB_SHA" localhost/bench-origin:smoke --name weiche-bench
+          "$KIND" load docker-image "localhost/weiche:$GITHUB_SHA" localhost/bench-origin:local --name weiche-bench
           docker cp target/runner weiche-bench-control-plane:/bench
           kubectl apply --server-side -f weiche-gtwapi/manifests/standard-install.yaml
           kubectl wait --for=condition=Established crd --all --timeout=2m

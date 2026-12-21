@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from comparison import audit, compare
+from comparison import SUMMARY_SCHEMA, UPSTREAMS, audit, compare
 from page import render
 from replay import replay
 
@@ -29,12 +29,11 @@ def summary(root):
         issues.append(f'{len(trials) - totals["valid"]} incomplete or inconsistent trials')
     if totals["passed"] < totals["valid"]:
         issues.append(f'{totals["valid"] - totals["passed"]} trials with request failures')
-    # A sweep can expose genuine overload with complete evidence. Keep that
-    # diagnostic distinct from a broken recorder or a failing smoke check.
+    # Only the stream limit experiment permits documented overload.
     failed = not verified or totals["valid"] != len(trials) or (
-        plan["Profile"] == "smoke" and totals["passed"] != len(trials))
+        plan["Profile"] == "protocol-matrix" and totals["passed"] != len(trials))
     groups = list(compare(trials, verified))
-    data = dict(schema="weiche.bench.h2load.summary.v1", runtime=config["runtime"], id=plan["ID"],
+    data = dict(schema=SUMMARY_SCHEMA, runtime=config["runtime"], id=plan["ID"],
                 profile=plan["Profile"], verified=verified, issues=issues, totals=totals,
                 groups=groups, trials=trials)
     (root / "summary.json").write_text(json.dumps(data, indent=2) + "\n")
@@ -43,12 +42,13 @@ def summary(root):
 
     counts = (f'{totals["passed"]}/{len(trials)} trials passed. '
               f'{totals["http200"]:,} HTTP 200 responses for {totals["requested"]:,} requests.')
-    lines = ["## HTTPS gateway diagnostics", "",
+    lines = [f'## HTTPS gateway diagnostics · {plan["Profile"]}', "",
              f'{plan["H2load"]} · Weiche {plan["Revision"][:12]} · Stellio {plan["StellioRevision"][:12]}',
-             "", counts, "", "| Workload | Paired | Passed |", "|---|---|---|"]
+             "", counts, "", "| Client workload | Upstream | Paired | Passed |", "|---|---|---|---|"]
     for group in groups:
         n = sum(p["passed"] for p in group["points"])
-        lines.append(f'| {group["name"]} | {"yes" if group["paired"] else "withheld"} | '
+        lines.append(f'| {group["name"]} | {UPSTREAMS[group["upstream"]]} | '
+                     f'{"yes" if group["paired"] else "withheld"} | '
                      f'{n}/{sum(p["rounds"] for p in group["points"])} |')
     unstarted = sum(t.get("unstarted", 0) for t in trials)
     lines += ["", f"{unstarted:,} requests reported unstarted by h2load.",

@@ -36,15 +36,22 @@ and a fixed request count. This is a closed-loop load. As responses slow
 down the client issues fewer requests per second. No fixed arrival rate,
 missed arrival count, recovery time or sustainable capacity is inferred.
 
-| Profile | Protocol | Clients (-c) | Max streams per client (-m) | Requests (-n) |
-| --- | --- | ---: | ---: | ---: |
-| smoke | HTTP/1.1 keep-alive | 8 | 1 | 1,024 |
-| smoke | HTTP/2 | 8 | 1 | 1,024 |
-| smoke | HTTP/2 | 8 | 16 | 1,024 |
-| smoke | HTTP/1.1 fresh connections | 64 | 1 | 64 |
-| sweep | HTTP/2 | 32 | 1, 4, 16, 64 | 16,384 per setting |
+Each profile runs every client workload twice per round. The gateway
+forwards `/h1` over HTTP/1.1 and `/h2` over cleartext HTTP/2 (h2c).
+Both Service ports target the same origin listener. Only the h2c port
+sets `appProtocol: kubernetes.io/h2c`. TLS terminates at the gateway.
 
-Each workload runs in four balanced orders. The Williams design gives
+| Profile | Client protocol | Clients (-c) | Max streams per client (-m) | Requests (-n) |
+| --- | --- | ---: | ---: | ---: |
+| protocol-matrix | HTTP/1.1 keep-alive | 8 | 1 | 1,024 |
+| protocol-matrix | HTTP/2 | 8 | 1 | 1,024 |
+| protocol-matrix | HTTP/2 | 8 | 16 | 1,024 |
+| protocol-matrix | HTTP/1.1 fresh connections | 64 | 1 | 64 |
+| http2-stream-limits | HTTP/2 | 32 | 1, 4, 16, 64 | 16,384 per setting |
+
+The two upstreams use the same gateway order in each round and alternate
+which runs first. Results are grouped by client workload and upstream.
+Each combination runs in four balanced orders. The Williams design gives
 each gateway every position once and every directed pair of distinct
 gateways one turn as adjacent neighbors. The offline audit checks order,
 pairing, command arguments and workload identity. A trial includes
@@ -57,11 +64,12 @@ An overloaded client, origin or host can limit all four products.
 
 Before each process, the runner sends a separate one-byte POST. It checks
 certificate trust, TLS 1.3, ALPN, response status, route and origin headers,
-the upstream HTTP/1.1 marker and the entire 1 KiB trial-specific body.
+the observed upstream protocol and the entire 1 KiB trial-specific body.
 Preflight connections are closed before the measured process starts.
 
 Under load every request in a trial uses that same path and body. The
-report checks h2load's reported TLS and application protocol, per-request
+origin rejects a protocol mismatch with HTTP 505, invalidating the trial
+in either profile. The report checks h2load's TLS and ALPN, per-request
 status, summary counts, and total data bytes for all-200 batches. A direct
 origin counter brackets the batch. It must see between the number of
 HTTP 200 responses and the number of started requests. These checks
@@ -76,9 +84,10 @@ requests separately. The runner stops an individual process after 30 s.
 
 The report withholds a workload's four ranges if any round failed or
 the final deployment check is missing. Trial details remain visible.
-Missing evidence, inconsistent counters, a failed preflight or a failed
-smoke request cause the job to fail. A fully documented overload in
-sweep remains a diagnostic result. CI retains available files on failure.
+Missing evidence, inconsistent counters or a failed preflight fail the
+job. The `protocol-matrix` profile also requires every request to pass.
+In `http2-stream-limits`, a fully documented overload remains a diagnostic
+result. CI retains available files on failure.
 
 ## Reading the measurements
 
@@ -119,13 +128,13 @@ python3 -B bench/catalog.py SITE
 ```
 
 To repeat a command, use the same live cluster and a new working
-directory. h2load appends to existing log files. The first smoke trial
-against Weiche can be reproduced with these arguments.
+directory. h2load appends to existing log files. Reproduce the first
+`protocol-matrix` trial against Weiche with these arguments.
 
 ```sh
 printf '!' > post.txt
 h2load -t 1 -c 8 -m 1 -n 1024 --h1 --connect-to=127.0.0.1:30081 \
-  -d post.txt --log-file=trial-0001.tsv https://bench.example.test/echo/trial-0001
+  -d post.txt --log-file=trial-0001.tsv https://bench.example.test/h1/echo/trial-0001
 ```
 
 For the entire experiment, the bench workflow installs nghttp2-client
@@ -134,10 +143,10 @@ On an identically prepared kind-weiche-bench cluster, with the runner
 also copied into the node as /bench, run from the checkout root.
 
 ```sh
-target/runner -kind docker -ca "$CERT" -profile sweep -out target/my-sweep
-python3 -B bench/report.py target/my-sweep
+target/runner -kind docker -ca "$CERT" -profile http2-stream-limits -out target/stream-limits
+python3 -B bench/report.py target/stream-limits
 ```
 
 Use -kind podman for a Podman cluster. Each run requires a new output
-directory. The h2load schema supersedes the former Go request records.
-Older HTML reports can still be opened directly.
+directory. The v2 h2load manifest and summary record the upstream per
+trial. Older HTML reports can still be opened directly.

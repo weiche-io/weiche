@@ -27,6 +27,9 @@ def replay(root, plan, config):
         stem = f"trial-{tid:04d}"
         issues = set()
         result = requests(root / f"{stem}.tsv", issues)
+        # The origin rejects fallback with 505. This invalidates even a stream limit trial.
+        if 505 in result["status"]:
+            issues.add("unexpected upstream protocol (HTTP 505)")
         output(root / f"{stem}.txt", scenario, plan["PayloadBytes"], result, issues)
         costs = resources(samples[tid], config["pods"], plan["TicksPerSecond"], issues)
         attempts = None
@@ -51,7 +54,7 @@ def replay(root, plan, config):
         proxy = costs.get(gateway.lower())
         ok = result["http200"]
         result.update(trial=tid, gateway=gateway, block=spec["Block"], scenario=scenario["Name"],
-                      requested=scenario["Requests"], attempts=attempts, resources=costs,
+                      upstream=spec["Upstream"], requested=scenario["Requests"], attempts=attempts, resources=costs,
                       cpu_per_million=proxy["cpu_seconds"] * 1e6 / ok if proxy and ok else None,
                       valid=not issues, issues=sorted(issues), passed=not issues and ok == scenario["Requests"])
         yield result
