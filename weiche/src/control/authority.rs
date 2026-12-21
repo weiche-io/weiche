@@ -1,75 +1,161 @@
-//! ephemeral credentials scoped to one elected writer.
+//! keep the controller's trust root and leaf keys in its memory-backed pod volume.
 use super::super::distribution::{ALPN, Identity, SERVER};
+use anyhow::ensure;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+    KeyPair, KeyUsagePurpose,
 };
 use rustls::{
     RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer,
     server::WebPkiClientVerifier,
 };
-use std::{net::SocketAddr, sync::Arc};
-use time::{Duration, OffsetDateTime};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, Write},
+    net::SocketAddr,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::Arc,
+};
 use tokio_rustls::TlsAcceptor;
 
-/// the signing key never leaves the elected controller.
-pub struct Authority(CertifiedIssuer<'static, KeyPair>);
+/// only the controller mounts this emptyDir.
+const DIRECTORY: &str = "/run/weiche";
+/// distinguish client keys from the pod's own credentials.
+const CLIENT: &str = "gateway-";
 
-/// backdate for small differences between node clocks and renew before expiry.
-fn parameters(name: &str) -> anyhow::Result<CertificateParams> {
-    let mut params = CertificateParams::new(Vec::new())?;
+/// the signing key never leaves the controller pod.
+pub struct Authority {
+    issuer: Issuer<'static, KeyPair>,
+    root: Vec<u8>,
+    /// require a client certificate under this pod's root.
+    pub acceptor: TlsAcceptor,
+}
+
+/// preserve the original signed DER as well as its PKCS#8 key across restarts.
+#[derive(Serialize, Deserialize)]
+struct Credential {
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+}
+
+/// the controller has one writer. publish a complete file before using a new key.
+fn load<T: Serialize + DeserializeOwned>(
+    name: &str,
+    generate: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let path = Path::new(DIRECTORY).join(name);
+    match fs::read(&path) {
+        Ok(bytes) => return Ok(rmp_serde::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let value = generate()?;
+    let tmp = Path::new(DIRECTORY).join(".pending");
+    let mut file = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&rmp_serde::to_vec(&value)?)?;
+    fs::rename(tmp, path)?;
+    Ok(value)
+}
+
+/// use the library's long validity window. the pod and gateway lifetimes bound trust.
+fn parameters(name: &str) -> CertificateParams {
+    let mut params = CertificateParams::default();
     params.distinguished_name.push(DnType::CommonName, name);
     params.use_authority_key_identifier_extension = true;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::minutes(5);
-    params.not_after = now + Duration::days(1);
-    Ok(params)
+    params
+}
+
+impl Credential {
+    /// sign a fresh leaf with a distinct key for each role and gateway.
+    fn sign(params: CertificateParams, issuer: &Issuer<KeyPair>) -> anyhow::Result<Self> {
+        let key = KeyPair::generate()?;
+        let cert = params.signed_by(&key, issuer)?;
+        Ok(Self {
+            certificate: cert.der().to_vec(),
+            key: key.serialize_der(),
+        })
+    }
 }
 
 impl Authority {
-    /// require client certificates under this private root and only negotiate TLS 1.3.
-    pub fn new() -> anyhow::Result<(Self, TlsAcceptor)> {
-        let mut ca = parameters("weiche controller authority")?;
+    /// load both controller credentials from the pod volume.
+    pub fn load() -> anyhow::Result<Self> {
+        let mut ca = parameters("weiche controller authority");
         ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let issuer = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
+        let (root, server): (Credential, Credential) = load("controller", || {
+            let key = KeyPair::generate()?;
+            let root = Credential {
+                certificate: ca.self_signed(&key)?.der().to_vec(),
+                key: key.serialize_der(),
+            };
+            let mut params = parameters(SERVER);
+            params.subject_alt_names = vec![rcgen::SanType::DnsName(SERVER.try_into()?)];
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let server = Credential::sign(params, &Issuer::from_params(&ca, key))?;
+            Ok((root, server))
+        })?;
+        let issuer = Issuer::new(ca, KeyPair::try_from(root.key.as_slice())?);
         let mut roots = RootCertStore::empty();
-        roots.add(issuer.der().clone())?;
+        roots.add(root.certificate.clone().into())?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
         )
         .build()?;
-        let mut params = parameters(SERVER)?;
-        params.subject_alt_names = vec![rcgen::SanType::DnsName(SERVER.try_into()?)];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let key = KeyPair::generate()?;
-        let cert = params.signed_by(&key, &issuer)?;
         let mut tls = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier)
             .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                vec![server.certificate.into()],
+                PrivatePkcs8KeyDer::from(server.key).into(),
             )?;
         tls.alpn_protocols = vec![ALPN.to_vec()];
-        Ok((Self(issuer), TlsAcceptor::from(Arc::new(tls))))
+        Ok(Self {
+            issuer,
+            root: root.certificate,
+            acceptor: TlsAcceptor::from(Arc::new(tls)),
+        })
     }
 
-    /// client-only leaf, matched byte for byte to the registered gateway on admission.
-    pub fn issue(&self, address: SocketAddr, uid: &str) -> anyhow::Result<Identity> {
-        let mut params = parameters(uid)?;
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let key = KeyPair::generate()?;
-        let cert = params.signed_by(&key, &self.0)?;
+    /// restore a gateway's original leaf without trusting tenant-writable Secrets.
+    pub fn identity(&self, address: SocketAddr, uid: &str) -> anyhow::Result<Identity> {
+        // a gateway UID from the API must stay inside the pod credential directory.
+        ensure!(!uid.contains('/'), "invalid gateway UID");
+        let client = load(&format!("{CLIENT}{uid}"), || {
+            let mut params = parameters(uid);
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            Credential::sign(params, &self.issuer)
+        })?;
         Ok(Identity {
             gateway: uid.to_owned(),
             address,
-            root: self.0.der().to_vec(),
-            certificate: cert.der().to_vec(),
-            key: key.serialize_der(),
+            root: self.root.clone(),
+            certificate: client.certificate,
+            key: client.key,
         })
+    }
+
+    /// forget retired identities even if a gateway disappeared between terms.
+    pub fn retain(&self, active: &BTreeSet<String>) -> io::Result<()> {
+        for entry in fs::read_dir(DIRECTORY)? {
+            let entry = entry?;
+            if let Some(uid) = entry.file_name().to_string_lossy().strip_prefix(CLIENT)
+                && !active.contains(uid)
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 }

@@ -45,6 +45,8 @@ spec:
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
+        - name: credentials
+          emptyDir: {medium: Memory}
         - name: settings
           configMap:
             name: {{ include "weiche.settingsName" . | quote }}
@@ -62,6 +64,7 @@ spec:
               protocol: TCP
             {{- end }}
           volumeMounts:
+            - {name: credentials, mountPath: /run/weiche}
             - name: settings
               mountPath: /etc/weiche
               readOnly: true

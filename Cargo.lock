@@ -2720,7 +2720,6 @@ dependencies = [
  "serde_json",
  "socket2",
  "stellio",
- "time",
  "tokio",
  "tokio-rustls",
  "tracing",

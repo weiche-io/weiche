@@ -89,7 +89,6 @@ async fn lead(
         .parse()?;
     let listener = TcpListener::bind(("::", PORT)).await?;
     loop {
-        // renew the one-day credentials halfway through their lifetime.
         let hub = Hub::new(SocketAddr::new(ip, PORT))?;
         tokio::select! {
             result = hub.serve(&listener) => return result,
@@ -125,6 +124,7 @@ async fn reconcile(
     hub: &Hub,
 ) -> anyhow::Result<()> {
     let mut applied = Applied::default();
+    let mut previous = None;
     let mut allowed = BTreeSet::new();
     let mut refresh = tokio::time::Instant::now();
     loop {
@@ -193,11 +193,15 @@ async fn reconcile(
             // give lease renewal and watch delivery time during a large cached resync.
             tokio::task::yield_now().await;
         }
-        hub.retain(|uid| {
-            plans
-                .iter()
-                .any(|p| p.eligible() && p.gateway.metadata.uid.as_deref() == Some(uid))
-        });
+        let active = plans
+            .iter()
+            .filter(|p| p.eligible())
+            .filter_map(|p| p.gateway.uid())
+            .collect();
+        if previous.as_ref() != Some(&active) {
+            hub.retain(&active)?;
+            previous = Some(active);
+        }
         if let Err(error) = update_status(client, stores, &plans).await {
             log!(warn, "could not update gateway status", error = error.to_string());
             retry = true;

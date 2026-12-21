@@ -11,7 +11,7 @@ use anyhow::{Context, ensure};
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     mem::DropGuard,
     net::SocketAddr,
     rc::Rc,
@@ -23,7 +23,6 @@ use tokio::{
     sync::{Notify, Semaphore, SemaphorePermit, watch},
     time::{sleep, timeout},
 };
-use tokio_rustls::TlsAcceptor;
 
 /// only the newest connection for a pod may acknowledge a publication.
 type Confirmation = Rc<RefCell<Vec<u8>>>;
@@ -56,10 +55,10 @@ struct Gateway {
     publication: Publication,
 }
 
-/// all connections and credentials are dropped together on lease loss.
+/// connections and publications belong to a single term of leadership.
 pub struct Hub {
     authority: Authority,
-    acceptor: TlsAcceptor,
+    initialized: Notify,
     address: SocketAddr,
     gateways: RefCell<BTreeMap<String, Gateway>>,
     /// wake reconciliation on a changed or lost acknowledgement.
@@ -67,12 +66,11 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// start a new trust domain for this term of leadership.
+    /// start a fresh subscriber table under the pod's trust root.
     pub fn new(address: SocketAddr) -> anyhow::Result<Self> {
-        let (authority, acceptor) = Authority::new()?;
         Ok(Self {
-            authority,
-            acceptor,
+            authority: Authority::load()?,
+            initialized: Notify::new(),
             address,
             gateways: RefCell::default(),
             changed: Notify::new(),
@@ -100,7 +98,7 @@ impl Hub {
                 existing
             }
             Entry::Vacant(entry) => {
-                let identity = self.authority.issue(self.address, uid)?;
+                let identity = self.authority.identity(self.address, uid)?;
                 let publication = Publication {
                     identity: rmp_serde::to_vec(&identity)?,
                     version: digest::version(&bytes),
@@ -117,12 +115,17 @@ impl Hub {
     }
 
     /// stop serving credentials as soon as their gateway is no longer eligible.
-    pub fn retain(&self, keep: impl Fn(&str) -> bool) {
-        self.gateways.borrow_mut().retain(|uid, _| keep(uid));
+    pub fn retain(&self, active: &BTreeSet<String>) -> anyhow::Result<()> {
+        self.gateways.borrow_mut().retain(|uid, _| active.contains(uid));
+        self.authority.retain(active)?;
+        self.initialized.notify_one();
+        Ok(())
     }
 
     /// poll every peer under the lease future so no sender can outlive leadership.
     pub async fn serve(&self, listener: &TcpListener) -> anyhow::Result<()> {
+        // a reconnect during the initial list must not look like a revoked gateway.
+        self.initialized.notified().await;
         // bound pre-authentication work without limiting established proxy streams.
         let handshakes = Semaphore::new(64);
         let mut sessions = FuturesUnordered::new();
@@ -158,7 +161,8 @@ impl Hub {
         permit: SemaphorePermit<'_>,
     ) -> anyhow::Result<()> {
         let mut stream =
-            timeout(Duration::from_secs(5), self.acceptor.accept(socket)).await??;
+            timeout(Duration::from_secs(5), self.authority.acceptor.accept(socket))
+                .await??;
         drop(permit);
         let pod = String::from_utf8(distribution::read(&mut stream, 253).await?)?;
         let (_, tls) = stream.get_ref();
