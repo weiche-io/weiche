@@ -115,9 +115,6 @@ impl Upload {
 
     /// defer the last bytes until FIN if the consumer stops at the declared length.
     pub fn use_fixed_length(&mut self) -> Option<u64> {
-        if self.is_end_stream() {
-            return Some(0);
-        }
         let receiving = self.receiving.as_mut()?;
         let length = receiving.data.as_ref()?.remaining()?;
         // there is no last byte to hold back on an open zero-length stream.

@@ -320,12 +320,8 @@ impl ProxyService {
             .or(rule.path.as_ref())
             .map(|p| filter::apply(p, &head.uri))
             .transpose()?;
-        // decide a local 503 before preparing the upload for an upstream hop.
-        if cluster.spec.endpoints.is_empty() {
-            return Err(ProxyError::NoEndpoints);
-        }
-        let mut request = prepare_request(
-            (head, body),
+        prepare_request(
+            &mut head,
             authority,
             &cluster.spec,
             listener.tls,
@@ -334,8 +330,9 @@ impl ProxyService {
             path,
         )?;
         if let Some(upgrade) = &upgrade {
-            upgrade.restore(request.headers_mut());
+            upgrade.restore(&mut head.headers);
         }
+        let request = Request::from_parts(head, body);
         let mut exchange =
             self.dispatch(cluster, request, upgrade, selection, access).await?;
         strip_hop_headers(exchange.response.headers_mut());

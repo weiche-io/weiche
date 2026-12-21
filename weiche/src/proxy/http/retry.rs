@@ -1,7 +1,7 @@
 //! retry a selected HTTP rule within its request deadline and additional attempt budget.
 use super::{
     Access, Cluster, Exchange, ProxyError, ProxyService, RequestBody, Selection, Upgrade,
-    replay::Replay, wire::timed_out,
+    replay::Pending, wire::timed_out,
 };
 use http::Request;
 
@@ -33,13 +33,11 @@ impl ProxyService {
         let policy = selection.retry.as_deref();
         let mut remaining = policy.map_or(0, |p| p.attempts);
         let idempotent = request.method().is_idempotent();
-        // an upgrade owns a single downstream connection. only retry it before dispatch.
-        let (request, replay) = if remaining > 0 && upgrade.is_none() {
-            Replay::track(request, self.pool.max_buffer)
-        } else {
-            (request, None)
-        };
-        let mut pending = Some(request);
+        let budget = selection.budget;
+        // upgrades own a single transport and can only retry before dispatch.
+        let capture =
+            (remaining > 0 && upgrade.is_none()).then_some(self.pool.max_buffer);
+        let mut pending = Pending::new(request, capture);
         loop {
             let key = cluster.select().ok_or(ProxyError::NoEndpoints)?;
             let endpoint = self.pool.endpoint(key).ok_or(ProxyError::NoEndpoints)?;
@@ -47,13 +45,14 @@ impl ProxyService {
             if let Some(access) = access.as_deref_mut() {
                 access.forwarding(&endpoint.key);
             }
+            pending.prepare()?;
             let result = self
                 .pool
                 .send(
                     endpoint,
-                    &mut pending,
+                    &mut pending.request,
                     &mut upgrade,
-                    selection.budget,
+                    budget,
                     policy.is_none(),
                 )
                 .await;
@@ -67,25 +66,20 @@ impl ProxyService {
                         // an untouched request is safe for any method. after dispatch a
                         // timeout is ambiguous, so only idempotent requests may be repeated.
                         Err(error) => {
-                            pending.is_some()
+                            pending.request.is_some()
                                 || refused_stream(error)
                                 || (idempotent && timed_out(error))
                         }
                     }
             });
             if let Some(retry) = retry
-                && let Some(next) = pending.take().or_else(|| replay.as_ref()?.request())
+                && pending.retry()
             {
                 // release this response stream and its pool capacity before sleeping.
                 drop(result);
                 self.metrics.retry();
-                pending = Some(next);
                 remaining -= 1;
-                selection
-                    .budget
-                    .backoff(retry.backoff)
-                    .await
-                    .map_err(|_| ProxyError::Timeout)?;
+                budget.backoff(retry.backoff).await.map_err(|_| ProxyError::Timeout)?;
                 continue;
             }
             return result.map_err(|error| ProxyError::backend(address, error));

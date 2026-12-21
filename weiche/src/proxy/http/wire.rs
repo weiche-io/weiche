@@ -204,19 +204,16 @@ pub fn normalize_authority<B>(request: &mut Request<B>) -> Result<Authority, Pro
     Ok(host)
 }
 
-/// encode the filtered target, headers and body framing for one upstream hop.
+/// encode the filtered target and headers without reading the upload.
 pub fn prepare_request(
-    (mut request, mut body): (Parts, RequestBody),
+    request: &mut Parts,
     authority: Authority,
     backend: &ClusterSpec,
     downstream_tls: bool,
     grpc: bool,
     trailers: bool,
     path: Option<PathAndQuery>,
-) -> Result<Request<RequestBody>, ProxyError> {
-    if let RequestBody::Http3(upload) = &mut body {
-        upload.probe().map_err(ProxyError::Upload)?;
-    }
+) -> Result<(), ProxyError> {
     let headers = &mut request.headers;
     if trailers || grpc {
         headers.insert(header::TE, HeaderValue::from_static("trailers"));
@@ -234,22 +231,6 @@ pub fn prepare_request(
             if trailers {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
             }
-            // frame empty submissions explicitly (RFC 9110 §8.6). for a nonempty
-            // upload, only the original length can delimit the body after filters.
-            let submission =
-                matches!(request.method, Method::POST | Method::PUT | Method::PATCH);
-            if headers.contains_key(header::TRAILER) {
-                set_chunked(headers);
-            } else if let RequestBody::Http3(upload) = &mut body
-                && (headers.contains_key(header::CONTENT_LENGTH)
-                    || (submission && upload.is_end_stream()))
-                && let Some(length) = upload.use_fixed_length()
-            {
-                headers.insert(header::CONTENT_LENGTH, length.into());
-            } else if !body.is_end_stream() && body.size_hint().exact().is_none() {
-                // hyper would otherwise assume an unsized GET or HEAD has no body.
-                set_chunked(headers);
-            }
         }
         Protocol::Http2 => {
             request.version = Version::HTTP_2;
@@ -263,7 +244,46 @@ pub fn prepare_request(
         }
     }
     request.uri = Uri::from_parts(uri).map_err(|_| ProxyError::InvalidTarget)?;
-    Ok(Request::from_parts(request, body))
+    Ok(())
+}
+
+/// choose framing for a new upload or a completed replay.
+pub fn prepare_upload(
+    request: Request<RequestBody>,
+) -> Result<Request<RequestBody>, ProxyError> {
+    let (mut head, mut body) = request.into_parts();
+    if let RequestBody::Http3(upload) = &mut body {
+        upload.probe().map_err(ProxyError::Upload)?;
+    }
+    if head.version != Version::HTTP_11 {
+        return Ok(Request::from_parts(head, body));
+    }
+
+    let headers = &mut head.headers;
+    if body.is_end_stream() {
+        // FIN rules out any announced trailers (RFC 9110 §6.6.2). a replay
+        // can also be known empty after the first attempt streamed chunked.
+        headers.remove(header::TRAILER);
+        headers.remove(header::TRANSFER_ENCODING);
+        // preserve explicit lengths and frame empty submissions (RFC 9110 §8.6).
+        if headers.contains_key(header::CONTENT_LENGTH)
+            || matches!(head.method, Method::POST | Method::PUT | Method::PATCH)
+        {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
+    } else if headers.contains_key(header::TRAILER) {
+        set_chunked(headers);
+    } else if headers.contains_key(header::CONTENT_LENGTH)
+        && let RequestBody::Http3(upload) = &mut body
+        && let Some(length) = upload.use_fixed_length()
+    {
+        // only the original length can delimit a fixed body after header filters.
+        headers.insert(header::CONTENT_LENGTH, length.into());
+    } else if body.size_hint().exact().is_none() {
+        // hyper would otherwise assume an unsized GET or HEAD has no body.
+        set_chunked(headers);
+    }
+    Ok(Request::from_parts(head, body))
 }
 
 /// transfer coding and content length are mutually exclusive (RFC 9112 §6.2).
