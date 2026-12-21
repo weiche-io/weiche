@@ -1,5 +1,5 @@
 //! drive an HTTP/1 request and response concurrently on one connection.
-use super::{Incoming, Socket};
+use super::{super::wire::decoded, Incoming, Socket, normalize_length};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response, Version};
 use http_body::Body;
@@ -85,7 +85,7 @@ impl Socket {
                 let super::State { buf, limits, .. } = &mut *state;
                 proto::parse_response_head(buf, limits, method)?
             };
-            let Some(head) = parsed else {
+            let Some(mut head) = parsed else {
                 if self.more().await? == 0 {
                     return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
                 }
@@ -94,6 +94,11 @@ impl Socket {
             if head.is_interim() {
                 continue;
             }
+            anyhow::ensure!(
+                decoded(&head.parts.headers),
+                "unsupported backend transfer coding"
+            );
+            normalize_length(&mut head.parts.headers);
             // HTTP/1.0 cannot accept a later chunked upload.
             let keep_alive =
                 persist && head.keep_alive && head.parts.version == Version::HTTP_11;

@@ -1,6 +1,5 @@
 //! drive the HTTP/1 codec on a worker-local socket.
 mod client;
-pub use client::Reply;
 mod incoming;
 
 use super::{
@@ -8,7 +7,8 @@ use super::{
     batch::Batch,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use http::{Method, Request, Response};
+pub use client::Reply;
+use http::{HeaderMap, HeaderValue, Method, Request, Response, header};
 use http_body::Body;
 use http_body_util::BodyExt;
 use http_kit_h1::{
@@ -32,6 +32,21 @@ pub fn limits(config: &RuntimeConfig) -> Limits {
     limits.max_headers = config.http_max_headers;
     limits.max_head_size = config.http_max_buffer;
     limits
+}
+
+/// the codec has verified that every length agrees. forward a single decimal
+/// value, including for HEAD and 304 where the body does not supply a length.
+fn normalize_length(headers: &mut HeaderMap) {
+    let mut fields = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(first) = fields.next() else { return };
+    let length = match first.to_str().expect("validated decimal length").split_once(',') {
+        Some((value, _)) => {
+            HeaderValue::from_str(value.trim_ascii()).expect("validated decimal length")
+        }
+        None if fields.next().is_some() => first.clone(),
+        None => return,
+    };
+    headers.insert(header::CONTENT_LENGTH, length);
 }
 
 /// one reader and one writer can make progress independently on a duplex exchange.
@@ -91,7 +106,8 @@ impl Socket {
                 proto::parse_request_head(buf, limits)
             };
             match parsed {
-                Ok(Some(head)) => {
+                Ok(Some(mut head)) => {
+                    normalize_length(&mut head.parts.headers);
                     let info = head.info();
                     let body = self.incoming(head.body);
                     if head.expect_continue
@@ -174,7 +190,8 @@ impl Socket {
             match frame.map_err(Into::into)?.into_data() {
                 Ok(data) => encoder.data(data, &mut batch.parts)?,
                 Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
+                    if let Ok(mut trailers) = frame.into_trailers() {
+                        super::wire::strip_hop_headers(&mut trailers);
                         match encoder.trailers(&trailers) {
                             Ok(bytes) => batch.parts.push(bytes),
                             // only chunked HTTP/1 bodies can carry a trailer section.

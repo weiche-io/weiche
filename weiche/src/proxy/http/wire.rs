@@ -160,38 +160,6 @@ pub fn decoded(headers: &HeaderMap) -> bool {
             .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked"))
 }
 
-/// translate HTTP/1 response framing before filters or connection reuse.
-pub fn decode_response(headers: &mut HeaderMap) -> anyhow::Result<()> {
-    anyhow::ensure!(decoded(headers), "unsupported backend transfer coding");
-    // transfer coding overrides a conflicting length (RFC 9112 §6.3).
-    if headers.contains_key(header::TRANSFER_ENCODING) {
-        headers.remove(header::CONTENT_LENGTH);
-        return Ok(());
-    }
-    // identical decimal lengths may be combined into one field. a list
-    // cannot be forwarded as a decimal length, even on HEAD and 304.
-    let mut length = None;
-    let mut repeated = false;
-    for field in headers.get_all(header::CONTENT_LENGTH) {
-        for token in field.to_str()?.split(',') {
-            let token = token.trim_matches([' ', '\t']);
-            anyhow::ensure!(
-                token.bytes().all(|b| b.is_ascii_digit()),
-                "invalid backend length"
-            );
-            let value = token.parse::<u64>()?;
-            if let Some(previous) = length.replace(value) {
-                anyhow::ensure!(previous == value, "conflicting backend lengths");
-                repeated = true;
-            }
-        }
-    }
-    if repeated && let Some(length) = length {
-        headers.insert(header::CONTENT_LENGTH, length.into());
-    }
-    Ok(())
-}
-
 /// multiplexed clients can wait for permission before sending DATA. HTTP/1
 /// handles the expectation when parsing the head (RFC 9110 §10.1.1).
 pub fn continue_response(request: &Request<RequestBody>) -> Option<Response<()>> {

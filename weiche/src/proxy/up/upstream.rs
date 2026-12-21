@@ -1,5 +1,5 @@
 //! request dispatch and conservative retry over the worker's connection pool.
-use super::super::http::{RequestBody, ResponseBody, h1::Reply, wire::decode_response};
+use super::super::http::{RequestBody, ResponseBody, h1::Reply};
 use super::{
     super::super::ir::Protocol,
     deadline::TimedBody,
@@ -100,12 +100,11 @@ impl Lease {
     /// a successful upgrade transfers the socket to the tunnel instead of the body.
     fn response(
         mut self,
-        Reply { mut response, keep_alive, upload }: Reply,
+        Reply { response, keep_alive, upload }: Reply,
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
         self.upload = upload;
-        decode_response(response.headers_mut())?;
         let (response, tunnel) = if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let offer = upgrade
                 .take()
