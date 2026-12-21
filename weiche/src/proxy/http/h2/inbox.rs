@@ -14,7 +14,10 @@ pub struct Inbox {
 impl Inbox {
     pub fn push(&mut self, frame: Frame<Bytes>) {
         const BLOCK: usize = 4096;
+        // keep an empty final DATA observable until the consumer polls it.
+        // framing must not change behind a request already handed to HTTP/1.
         if let Some(data) = frame.data_ref()
+            && !data.is_empty()
             && data.len() < BLOCK
         {
             self.tail.extend_from_slice(data);

@@ -229,19 +229,22 @@ impl Server {
         let mut streams = stream::FuturesUnordered::new();
         let mut cutoff = std::pin::pin!(Fuse::terminated());
         loop {
+            // process available DATA and trailers before a newly accepted
+            // request chooses framing. never wait for another socket read.
             tokio::select! {
+                biased;
                 _ = shutdown.changed(), if cutoff.is_terminated() => {
                     connection.shutdown();
                     cutoff.as_mut().set(runtime::time::sleep(owner.drain).fuse());
                 }
                 _ = &mut cutoff => return Ok(()),
-                Some(()) = streams.next(), if !streams.is_empty() => {},
                 next = connection.accept() => {
                     let Some((request, respond)) = next? else { return Ok(()) };
                     streams.push(self.request_http2(listener, peer, owner, request, respond).unwrap_or_else(move |error| {
                         log!(debug, "http/2 stream ended", peer = peer.to_string(), error = error.to_string());
                     }));
                 }
+                Some(()) = streams.next(), if !streams.is_empty() => {},
             }
         }
     }
