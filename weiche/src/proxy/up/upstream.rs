@@ -11,7 +11,7 @@ use super::{
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use std::{rc::Rc, time::Instant};
+use std::{mem::DropGuard, rc::Rc, time::Instant};
 
 /// a response with its streaming budget and optional upgraded transport.
 pub struct Exchange {
@@ -47,40 +47,53 @@ impl Exchange {
     }
 }
 
+/// a reserved sender bound to the endpoint that supplied it.
+pub struct Sender<'a> {
+    pool: &'a ConnectionPool,
+    endpoint: &'a Rc<Endpoint>,
+    /// until dispatch even a cancelled or malformed request leaves the sender clean.
+    lease: DropGuard<ResponseLease, fn(ResponseLease)>,
+}
+
 impl ConnectionPool {
     /// reserve a sender before inspecting any downstream body frames.
-    pub async fn admit(
-        &self,
-        endpoint: &Rc<Endpoint>,
+    pub async fn admit<'a>(
+        &'a self,
+        endpoint: &'a Rc<Endpoint>,
         reuse: bool,
-    ) -> anyhow::Result<ResponseLease> {
-        match endpoint.key.protocol {
+    ) -> anyhow::Result<Sender<'a>> {
+        let lease = match endpoint.key.protocol {
             Protocol::Http1 => {
-                self.acquire(endpoint.clone(), reuse).await.map(ResponseLease::Http1)
+                ResponseLease::Http1(self.acquire(endpoint.clone(), reuse).await?)
             }
-            Protocol::Http2 => {
-                self.acquire_http2(endpoint).await.map(ResponseLease::Http2)
-            }
-        }
+            Protocol::Http2 => ResponseLease::Http2(self.acquire_http2(endpoint).await?),
+        };
+        Ok(Sender {
+            pool: self,
+            endpoint,
+            lease: DropGuard::new(lease, ResponseLease::release),
+        })
     }
+}
 
+impl Sender<'_> {
     /// without a route retry policy, replace one stale sender under the same deadline.
     pub async fn send(
-        &self,
-        endpoint: Rc<Endpoint>,
-        mut lease: ResponseLease,
+        self,
         pending: &mut Option<Request<RequestBody>>,
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
         mut recover_stale: bool,
     ) -> anyhow::Result<Exchange> {
+        let Self { pool, endpoint, lease } = self;
+        let mut lease = DropGuard::dismiss(lease);
         loop {
             let response = match lease {
                 ResponseLease::Http1(sender) => {
                     Self::http1(sender, pending, upgrade, end).await?
                 }
                 ResponseLease::Http2(sender) => {
-                    Self::http2(sender, &endpoint, pending, end).await?
+                    Self::http2(sender, endpoint, pending, end).await?
                 }
             };
             if let Some(exchange) = response {
@@ -90,7 +103,7 @@ impl ConnectionPool {
                 anyhow::bail!("backend closed before dispatch");
             }
             recover_stale = false;
-            lease = self.admit(&endpoint, false).await?;
+            lease = DropGuard::dismiss(pool.admit(endpoint, false).await?.lease);
         }
     }
 

@@ -1,5 +1,5 @@
 //! retain a bounded replay only as the first backend consumes the downstream upload.
-use super::{ProxyError, RequestBody, wire::prepare_upload};
+use super::RequestBody;
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Request, request::Parts};
 use hyper::body::{Body, Frame, SizeHint};
@@ -11,54 +11,8 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-/// an unsent request and the optional recording for later attempts.
-pub struct Pending {
-    /// a sender takes this at dispatch and can return it if no bytes were sent.
-    pub request: Option<Request<RequestBody>>,
-    /// a returned request keeps its framing; a newly buffered replay needs its own.
-    prepared: bool,
-    /// capture the original upload at most once.
-    limit: Option<usize>,
-    replay: Option<Replay>,
-}
-
-impl Pending {
-    /// leave the downstream stream untouched until a sender is available.
-    pub fn new(request: Request<RequestBody>, limit: Option<usize>) -> Self {
-        Self {
-            request: Some(request),
-            prepared: false,
-            limit,
-            replay: None,
-        }
-    }
-
-    /// frame the request before wrapping its body for recording.
-    pub fn prepare(&mut self) -> Result<(), ProxyError> {
-        if self.prepared {
-            return Ok(());
-        }
-        let mut request = prepare_upload(self.request.take().expect("pending upload"))?;
-        if let Some(limit) = self.limit.take() {
-            (request, self.replay) = Replay::track(request, limit);
-        }
-        self.request = Some(request);
-        self.prepared = true;
-        Ok(())
-    }
-
-    /// reuse an undispatched request or reconstruct a fully captured upload.
-    pub fn retry(&mut self) -> bool {
-        if self.request.is_none() {
-            self.request = self.replay.as_ref().and_then(Replay::request);
-            self.prepared = false;
-        }
-        self.request.is_some()
-    }
-}
-
 /// the filtered request head and a complete copy of its upload, once available.
-struct Replay {
+pub struct Replay {
     /// transformations run once, before capture.
     head: Parts,
     /// an early response, oversized upload or body error leaves this empty.
@@ -67,7 +21,7 @@ struct Replay {
 
 impl Replay {
     /// observe the first upload without delaying dispatch or reading ahead.
-    fn track(
+    pub fn track(
         request: Request<RequestBody>,
         limit: usize,
     ) -> (Request<RequestBody>, Option<Self>) {
@@ -94,7 +48,7 @@ impl Replay {
     }
 
     /// rebuild the request only after all data and trailers have been observed.
-    fn request(&self) -> Option<Request<RequestBody>> {
+    pub fn request(&self) -> Option<Request<RequestBody>> {
         Some(Request::from_parts(
             self.head.clone(),
             RequestBody::Buffered(self.finished.get()?.clone()),
