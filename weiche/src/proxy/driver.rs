@@ -1,7 +1,6 @@
-//! run Hyper and Quinn on the same Stellio worker as their socket.
+//! run Quinn and worker-local timers on the Stellio socket owner.
 use super::net::{BoundUdp, datagram::Input};
 use futures::future::LocalBoxFuture;
-use hyper::rt::{Executor, Sleep, Timer};
 use quinn::{
     AsyncTimer, AsyncUdpSocket, UdpPoller,
     udp::{EcnCodepoint, RecvMeta, Transmit, UdpSocketState},
@@ -14,20 +13,13 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use stellio::{net::PollSocket, spawn, time::sleep_until};
 
 /// protocol executors are created and driven exclusively on the owning worker.
 #[derive(Clone, Copy, Debug)]
 pub struct Driver;
-
-impl<F: Future<Output = ()> + 'static> Executor<F> for Driver {
-    /// schedule a local HTTP/2 connection or stream.
-    fn execute(&self, future: F) {
-        spawn(future).detach();
-    }
-}
 
 /// the protocol traits require Send. enforce worker affinity on access and drop.
 pub struct Alarm(SendWrapper<LocalBoxFuture<'static, ()>>);
@@ -50,18 +42,6 @@ impl Future for Alarm {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         self.0.as_mut().poll(cx)
-    }
-}
-
-impl Sleep for Alarm {}
-
-impl Timer for Driver {
-    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
-        self.sleep_until(Instant::now() + duration)
-    }
-
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
-        Box::pin(Alarm::at(deadline))
     }
 }
 
