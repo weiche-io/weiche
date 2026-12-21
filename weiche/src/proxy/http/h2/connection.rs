@@ -1,11 +1,11 @@
 //! a worker-local HTTP/2 connection shared by its active streams.
 use super::{Stream, output::Output};
 use bytes::Bytes;
+use http_body::Frame;
 use http_kit_h2::{
     Error, StreamId,
     proto::{ProtoConn, ProtoEvent, Side},
 };
-use hyper::body::Frame;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,

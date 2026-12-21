@@ -1,6 +1,6 @@
 //! drive the HTTP/2 state machine on the socket's owning Stellio worker.
 use super::super::super::io::Io;
-use super::{Connection, output::Batch};
+use super::{super::batch::Batch, Connection};
 use bytes::BytesMut;
 use http_kit_h2::{
     Error,

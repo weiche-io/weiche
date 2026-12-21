@@ -2,7 +2,7 @@
 use super::RequestBody;
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Request, request::Parts};
-use hyper::body::{Body, Frame, SizeHint};
+use http_body::{Body, Frame, SizeHint};
 use std::{
     cell::OnceCell,
     io,

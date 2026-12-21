@@ -1,5 +1,6 @@
 //! worker-local service composition; keep-alive requests borrow the current view.
 pub mod access;
+mod batch;
 mod body;
 mod cors;
 mod filter;

@@ -1,6 +1,6 @@
 //! absolute deadlines shared by admission, dispatch and body streaming.
 use super::super::super::ir::Timeouts;
-use hyper::body::{Body, Frame, SizeHint};
+use http_body::{Body, Frame, SizeHint};
 use std::{
     cell::RefCell,
     io,

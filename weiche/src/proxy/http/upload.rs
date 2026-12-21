@@ -2,8 +2,8 @@
 use super::body::Source;
 use bytes::Bytes;
 use futures::FutureExt;
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
-use hyper::body::{Body, Frame, SizeHint};
 use std::{
     io,
     pin::Pin,

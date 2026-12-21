@@ -10,7 +10,7 @@ use h3::{
 };
 use h3_quinn::RecvStream;
 use http::HeaderMap;
-use hyper::body::{Body, Frame, SizeHint};
+use http_body::{Body, Frame, SizeHint};
 use std::{
     io,
     pin::Pin,

@@ -3,7 +3,7 @@ use super::super::super::metrics::RequestGuard;
 use super::ResponseBody;
 use bytes::{Buf, Bytes};
 use http::{Response, StatusCode};
-use hyper::body::{Body, Frame, SizeHint};
+use http_body::{Body, Frame, SizeHint};
 use std::{
     cell::Cell,
     io,

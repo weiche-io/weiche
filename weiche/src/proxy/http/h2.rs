@@ -10,11 +10,11 @@ use super::{super::io::Io, RequestBody, ResponseBody};
 use connection::Connection;
 use driver::Driver;
 use http::{Request, Response};
+use http_body::Body;
 use http_kit_h2::{
     ClientConfig, Error, Reason, ServerConfig,
     proto::{ClientSide, ProtoConn, ProtoEvent, ServerSide},
 };
-use hyper::body::Body;
 use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll, time::Instant};
 use stream::Stream;
 

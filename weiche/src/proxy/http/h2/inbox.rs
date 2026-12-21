@@ -1,6 +1,6 @@
 //! storage for an HTTP/2 receive half awaiting its consumer.
 use bytes::{Bytes, BytesMut};
-use hyper::body::Frame;
+use http_body::Frame;
 use std::{collections::VecDeque, mem};
 
 /// keep large DATA slices zero-copy. pack smaller ones so a receive window

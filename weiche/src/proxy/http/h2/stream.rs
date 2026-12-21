@@ -2,12 +2,12 @@
 use super::{super::wire::strip_hop_headers, Connection, inbox::Inbox};
 use bytes::Bytes;
 use http::{HeaderMap, Response, header, response::Parts};
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use http_kit_h2::{
     Error, Reason, StreamId,
     proto::{ClientSide, Side},
 };
-use hyper::body::{Body, Frame, SizeHint};
 use std::{
     cell::{Cell, RefCell},
     future::poll_fn,

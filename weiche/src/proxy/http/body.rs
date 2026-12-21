@@ -9,8 +9,9 @@ use super::{
     upload::Upload,
 };
 use bytes::Bytes;
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::Full;
-use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::body::Incoming;
 use std::{
     io,
     pin::Pin,

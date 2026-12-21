@@ -11,7 +11,7 @@ use http::{
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
-use hyper::body::Body;
+use http_body::Body;
 use std::{io, net::SocketAddr, time::SystemTime};
 
 /// routing, upload and forwarding errors for a single request.

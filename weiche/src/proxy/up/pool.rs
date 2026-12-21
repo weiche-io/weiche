@@ -295,7 +295,7 @@ impl PooledBody {
         let (head, body) = response.into_parts();
         let mut body = Self { body, lease: Some(lease), reusable };
         // responses to HEAD, status 204 and empty bodies may never be polled by the downstream.
-        if hyper::body::Body::is_end_stream(&body.body) {
+        if http_body::Body::is_end_stream(&body.body) {
             body.complete();
         }
         Response::from_parts(head, body)
@@ -311,7 +311,7 @@ impl PooledBody {
     }
 }
 
-impl hyper::body::Body for PooledBody {
+impl http_body::Body for PooledBody {
     type Data = Bytes;
     type Error = hyper::Error;
 
@@ -319,7 +319,7 @@ impl hyper::body::Body for PooledBody {
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         match &frame {
             Poll::Ready(Some(Err(_))) => {
@@ -342,7 +342,7 @@ impl hyper::body::Body for PooledBody {
     }
 
     /// forward the size estimate of the upstream response.
-    fn size_hint(&self) -> hyper::body::SizeHint {
+    fn size_hint(&self) -> http_body::SizeHint {
         self.body.size_hint()
     }
 }

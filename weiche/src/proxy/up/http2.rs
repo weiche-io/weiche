@@ -7,7 +7,7 @@ use super::{
     upstream::Exchange,
 };
 use http::{Request, Response};
-use hyper::body::Body;
+use http_body::Body;
 use std::{
     cell::Cell,
     mem::DropGuard,

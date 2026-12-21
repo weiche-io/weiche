@@ -2479,6 +2479,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "http-body",
  "http-body-util",
  "http-kit-h2",
  "http-serde-ext",
