@@ -95,6 +95,53 @@ async fn authorized(
     }
 }
 
+/// keep API latency out of the worker readiness loop. coalesce revisions while
+/// a patch is in flight and refresh the latest acknowledgement after a failure.
+async fn report(
+    bindings: &Api<RoleBinding>,
+    binding_name: &str,
+    reports: &Api<ConfigMap>,
+    name: &str,
+    pod: &str,
+    mut updates: watch::Receiver<Option<String>>,
+) {
+    let mut refresh = tokio::time::interval(Duration::from_secs(15));
+    // a restarted container shares the pod uid and may inherit a stale entry.
+    let mut cleared = false;
+    loop {
+        tokio::select! {
+            change = updates.changed() => if change.is_err() { return },
+            _ = refresh.tick() => {
+                match authorized(bindings, binding_name).await {
+                    Ok(false) => {
+                        log!(info, "gateway namespace authorization withdrawn");
+                        return;
+                    }
+                    Ok(true) => {}
+                    Err(error) => {
+                        log!(warn, "could not refresh namespace authorization", error = error.to_string());
+                        continue;
+                    }
+                }
+            }
+        }
+        let next = updates.borrow_and_update().clone();
+        // a ready pod must periodically restore an entry removed by compaction.
+        if next.is_none() && cleared {
+            continue;
+        }
+        let patch = json!({"data":{(pod):next}});
+        let result = reports
+            .patch(name, &PatchParams::default(), &Patch::Merge(patch))
+            .await;
+        // a failed request may still have reached the API server.
+        cleared = next.is_none() && result.is_ok();
+        if let Err(error) = result {
+            log!(warn, "could not acknowledge snapshot", error = error.to_string());
+        }
+    }
+}
+
 /// watch this gateway's inputs and compile them independently on each proxy pod.
 pub async fn run(
     settings: ProxySettings,
@@ -126,9 +173,10 @@ pub async fn run(
     let mut desired: Option<Desired> = None;
     let mut serving = None;
     let mut local = None;
-    let mut reported = None;
-    let mut refresh_due = false;
-    let mut refresh = tokio::time::interval(Duration::from_secs(15));
+    let (ack, updates) = watch::channel(None);
+    let reporting =
+        report(&bindings, binding_name, &reports, name, pod_uid.trim(), updates);
+    tokio::pin!(reporting);
     let shutdown = super::super::shutdown();
     let stop = stopped(stop);
     tokio::pin!(stop, shutdown);
@@ -225,19 +273,9 @@ pub async fn run(
             metrics.set_ready(next_local.is_some());
             local = next_local;
         }
-        let next_ack = serving.as_ref().map(|(_, listeners)| listeners.clone());
-        if reported != next_ack || (refresh_due && next_ack.is_some()) {
-            refresh_due = false;
-            let patch = json!({"data":{(pod_uid.trim()):next_ack}});
-            match reports
-                .patch(name, &PatchParams::default(), &Patch::Merge(patch))
-                .await
-            {
-                Ok(_) => reported = next_ack,
-                Err(e) => {
-                    log!(warn, "could not acknowledge snapshot", error = e.to_string())
-                }
-            }
+        let next_ack = serving.as_ref().map(|(_, listeners)| listeners);
+        if ack.borrow().as_ref() != next_ack {
+            ack.send_replace(next_ack.cloned());
         }
         reload = false;
         tokio::select! {
@@ -248,13 +286,7 @@ pub async fn run(
                 change.context("gateway watches stopped")?;
                 reload = true;
             }
-            _ = refresh.tick() => {
-                match authorized(&bindings, binding_name).await {
-                    Ok(false) => { log!(info, "gateway namespace authorization withdrawn"); break; }
-                    Ok(true) => refresh_due = true,
-                    Err(error) => log!(warn, "could not refresh namespace authorization", error = error.to_string()),
-                }
-            }
+            _ = &mut reporting => break,
         }
     }
     pending()?;
