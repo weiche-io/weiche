@@ -1,16 +1,21 @@
 //! reconcile Gateway-owned resources in platform-approved namespaces.
 use super::{
-    super::ir::{GatewaySnapshot, digest},
+    super::{
+        distribution::Snapshot,
+        ir::{GatewaySnapshot, digest},
+        log,
+        traffic::Config,
+    },
     GatewayStores,
     config::{ServiceType, Settings},
-    manifest::{Target, requested_addresses},
+    hub::Hub,
+    manifest::{Target, identity_name, requested_addresses},
     service::{Plan, controlled_by},
 };
 use anyhow::{Context, ensure};
 use k8s_openapi::api::{
     apps::v1::Deployment,
-    core::v1::{ConfigMap, Service, ServiceAccount},
-    rbac::v1::{ClusterRoleBinding, Role, RoleBinding, Subject},
+    core::v1::{Secret, Service},
 };
 use kube::{
     Api, Client, Resource, ResourceExt,
@@ -21,9 +26,9 @@ use kube::{
     runtime::reflector::ObjectRef,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -74,7 +79,7 @@ impl Applied {
                 kind.kind
             );
             // pin the checked object across replacement while allowing other field managers
-            // to update their own fields, including the proxy's ConfigMap acknowledgements.
+            // to update their own fields on this workload.
             let uid = old.uid().context("missing workload uid")?;
             fields["metadata"]["uid"] = json!(uid);
             let params = PatchParams::apply("weiche");
@@ -109,18 +114,19 @@ impl Applied {
     }
 }
 
-/// maintain the Gateway workload and observe ready replicas' listener acknowledgements.
+/// publish one resolved snapshot and check every ready replica against that version.
 pub async fn reconcile(
     client: &Client,
     stores: &GatewayStores,
     settings: &Settings,
     applied: &mut Applied,
     plan: &mut Plan,
-    snapshot: &GatewaySnapshot,
+    hub: &Hub,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
     plan.programmed = false;
     plan.addresses.clear();
+    let mut gateway = plan.compile(stores, settings.bind_address);
     let g = &plan.gateway;
     let ns = g.namespace().context("missing gateway namespace")?;
     let uid = g.uid().context("missing gateway uid")?;
@@ -129,10 +135,6 @@ pub async fn reconcile(
         .services
         .get(&ObjectRef::new(&name).within(&ns))
         .filter(|service| controlled_by(service.as_ref(), &uid));
-    let existing_report = stores
-        .config_maps
-        .get(&ObjectRef::new(&name).within(&ns))
-        .filter(|report| controlled_by(report.as_ref(), &uid));
     let requested_ips = requested_addresses(g, &options.service.addresses)
         .inspect_err(|error| {
             plan.issue_reason = Some("AddressNotUsable");
@@ -147,20 +149,29 @@ pub async fn reconcile(
         owner: &owner,
         infra: g.spec.infrastructure.as_ref(),
     };
-    /// apply each typed resource in order, stopping at the first failed request.
-    macro_rules! apply {
-        ($($resource:expr),+ $(,)?) => { $(applied.ensure(client, &target, $resource).await?;)+ };
+    // an invalid address must not leave a previous, reachable configuration installed.
+    if requested_ips.is_none() {
+        gateway = GatewaySnapshot::default();
     }
-    apply!(
-        target.owned::<ConfigMap>(),
-        target.owned::<ServiceAccount>(),
-        target.role(&options.provisioner_binding),
-        target.role_binding(),
-    );
-    plan.proxy_account = true;
+    let capture = Config::parse(g.annotations()).unwrap_or_else(|error| {
+        log!(warn, "ignoring invalid traffic trace settings", error = error.to_string());
+        None
+    });
+    let serving = !gateway.is_empty();
+    let snapshot = Snapshot {
+        listeners: gateway.listener_version()?,
+        gateway,
+        capture: if serving { capture } else { None },
+    };
+    let publication = hub.publish(&uid, &snapshot)?;
+    applied
+        .ensure(client, &target, target.identity(publication.identity.clone()))
+        .await?;
     // keep the workload definition and Service address while no listener can be bound.
-    let replicas = if snapshot.is_empty() { 0 } else { settings.replicas };
-    apply!(target.deployment(settings, replicas)?);
+    let replicas = if serving { settings.replicas } else { 0 };
+    applied
+        .ensure(client, &target, target.deployment(settings, replicas)?)
+        .await?;
     let Some(ips) = requested_ips else { return Ok(()) };
     let ports = plan.ports(options.http3);
     if !ports.is_empty()
@@ -205,12 +216,8 @@ pub async fn reconcile(
             .map(|ip| ("IPAddress".into(), ip.clone()))
             .collect()
     };
-    let Some(report) = existing_report else { return Ok(()) };
-    let listener_revision = snapshot.listener_version()?;
-    let acknowledgements = report.data.as_ref();
     let service_uid = service.uid().context("missing service uid")?;
-    let mut members = BTreeSet::new();
-    let mut serving = false;
+    let mut ready = false;
     let mut all_current = true;
     for slice in stores.endpoint_slices.state() {
         if slice.namespace().as_deref() != Some(&ns)
@@ -221,9 +228,6 @@ pub async fn reconcile(
         }
         for ep in slice.endpoints.iter().flatten() {
             let pod = ep.target_ref.as_ref().and_then(|r| r.uid.as_ref());
-            if let Some(uid) = pod {
-                members.insert(uid.clone());
-            }
             // a service can still route to an endpoint with unspecified readiness.
             // every eligible endpoint must identify a pod running these listeners.
             if ep
@@ -233,69 +237,12 @@ pub async fn reconcile(
             {
                 continue;
             }
-            serving = true;
-            let revision = pod.and_then(|uid| acknowledgements?.get(uid));
-            all_current &= revision == Some(&listener_revision);
+            ready = true;
+            all_current &= pod.is_some_and(|uid| publication.current(uid));
         }
     }
-    // compact departed pods' entries after EndpointSlices have caught up.
-    if let Some(data) = acknowledgements
-        && data.len() > members.len() + 16
-    {
-        let stale: BTreeMap<_, _> = data
-            .keys()
-            .filter(|k| !members.contains(*k))
-            .map(|k| (k, Value::Null))
-            .collect();
-        Api::<ConfigMap>::namespaced(client.clone(), &ns)
-            .patch(
-                &name,
-                &PatchParams::default(),
-                &Patch::Merge(json!({
-                    "metadata": {"resourceVersion": report.resource_version()},
-                    "data": stale,
-                })),
-            )
-            .await?;
-    }
-    plan.programmed = plan.accepted()
-        && !snapshot.is_empty()
-        && !plan.addresses.is_empty()
-        && serving
-        && all_current;
-    Ok(())
-}
-
-/// authorize only the Gateway service accounts provisioned by this installation.
-pub async fn proxy_readers(
-    client: &Client,
-    name: &str,
-    plans: &[Plan],
-) -> anyhow::Result<()> {
-    let mut subjects: Vec<_> = plans
-        .iter()
-        .filter(|plan| plan.proxy_account)
-        .map(|plan| Subject {
-            kind: "ServiceAccount".into(),
-            name: plan.gateway.name_any(),
-            namespace: plan.gateway.namespace(),
-            ..Default::default()
-        })
-        .collect();
-    subjects.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
-    let api = Api::<ClusterRoleBinding>::all(client.clone());
-    let binding = api.get(name).await?;
-    if binding.subjects.as_deref().unwrap_or_default() != subjects {
-        api.patch(
-            name,
-            &PatchParams::default(),
-            &Patch::Merge(json!({
-                "metadata": {"resourceVersion": binding.resource_version()},
-                "subjects": subjects,
-            })),
-        )
-        .await?;
-    }
+    plan.programmed =
+        plan.accepted() && serving && !plan.addresses.is_empty() && ready && all_current;
     Ok(())
 }
 
@@ -336,29 +283,27 @@ pub async fn retired(
     applied: &mut Applied,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
-    for cm in stores.config_maps.state() {
-        let labels = cm.labels();
+    for identity in stores.identities.state() {
+        let labels = identity.labels();
         let label = |key: &str| labels.get(key).map(String::as_str);
         if label("app.kubernetes.io/managed-by") != Some("weiche")
             || label("app.kubernetes.io/instance").unwrap_or("weiche") != options.release
         {
             continue;
         }
-        let Some(owner) = cm.owner_references().iter().find(|r| {
+        let Some(owner) = identity.owner_references().iter().find(|r| {
             r.controller == Some(true)
                 && r.kind == "Gateway"
                 && r.api_version == "gateway.networking.k8s.io/v1"
         }) else {
             continue;
         };
-        let name = cm.name_any();
-        let ns = cm.namespace().unwrap_or_default();
+        let name = owner.name.clone();
+        let ns = identity.namespace().unwrap_or_default();
         if !settings.namespaces.contains(&ns)
-            || name != owner.name
+            || identity.name_any() != identity_name(&owner.uid)
             || plans.iter().any(|p| {
-                !p.denied
-                    && !p.invalid_parameters
-                    && !p.unsupported_address
+                (p.denied || p.eligible())
                     && p.gateway.uid().as_deref() == Some(&owner.uid)
             })
         {
@@ -372,17 +317,15 @@ pub async fn retired(
             continue;
         }
         applied.forget(&ns, &name);
-        for kind in [
-            ApiResource::erase::<Deployment>(&()),
-            ApiResource::erase::<Service>(&()),
-            ApiResource::erase::<RoleBinding>(&()),
-            ApiResource::erase::<Role>(&()),
-            ApiResource::erase::<ServiceAccount>(&()),
-        ] {
+        for kind in
+            [ApiResource::erase::<Deployment>(&()), ApiResource::erase::<Service>(&())]
+        {
             remove(client, kind, &ns, &name, &owner.uid).await?;
         }
-        // keep the report until deletion succeeds so reconciliation can retry failures.
-        remove(client, ApiResource::erase::<ConfigMap>(&()), &ns, &name, &owner.uid)
+        // keep the identity marker until workload deletion succeeds.
+        let secret = identity.name_any();
+        applied.forget(&ns, &secret);
+        remove(client, ApiResource::erase::<Secret>(&()), &ns, &secret, &owner.uid)
             .await?;
     }
     Ok(())

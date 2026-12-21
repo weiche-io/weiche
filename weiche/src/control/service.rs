@@ -35,8 +35,6 @@ pub struct Plan {
     pub addresses: Vec<(String, String)>,
     /// whether the workers have applied the desired revision.
     pub programmed: bool,
-    /// whether this gateway's owned proxy account is provisioned.
-    pub proxy_account: bool,
     /// whether the gateway is outside the deployment scope.
     pub denied: bool,
     /// whether the gateway requested unsupported infrastructure parameters.
@@ -72,7 +70,6 @@ impl Plan {
             gateway,
             addresses: vec![],
             programmed: false,
-            proxy_account: false,
             denied,
             invalid_parameters,
             unsupported_address,
@@ -136,6 +133,11 @@ impl Plan {
             }
             self.listeners.push(result);
         }
+        // only an explicit opt-in lets trusted TCP peers supply connection identity.
+        snapshot.proxy_protocol = gateway
+            .annotations()
+            .get("weiche.io/proxy-protocol")
+            .is_some_and(|v| v == "true");
         snapshot.order_certificates();
         snapshot
     }
