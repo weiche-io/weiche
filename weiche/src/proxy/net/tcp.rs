@@ -75,7 +75,7 @@ pub fn serve<T: 'static>(
         let forward = Rc::new(forward);
         let result = accept(
             &admission,
-            &socket,
+            socket,
             &mut routes,
             &mut connections,
             |(client, peer), routes, permit, tasks| {
@@ -104,7 +104,6 @@ pub fn serve<T: 'static>(
             },
         )
         .await;
-        drop(socket);
         // dropping the remaining task handles after the deadline cancels
         // handshakes and relays, releasing their global admission permits.
         let _ = time::timeout(config.connection_drain_timeout, async {
@@ -116,10 +115,11 @@ pub fn serve<T: 'static>(
     .boxed_local())
 }
 
-/// retain the same accept future across route changes and connection completions.
+/// own the socket only while accepting. a retired listener must leave the
+/// reuseport group before the caller drains its established connections.
 pub async fn accept<T, S: Stream + Unpin>(
     admission: &Arc<Admission>,
-    listener: &TcpListener,
+    listener: TcpListener,
     routes: &mut watch::Receiver<T>,
     tasks: &mut S,
     mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit, &mut S),

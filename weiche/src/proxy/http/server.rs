@@ -61,7 +61,7 @@ impl Worker {
             // track active connections and tunnels through listener shutdown.
             tcp::accept(
                 &worker.admission,
-                &socket,
+                socket,
                 &mut rx,
                 &mut stream::empty::<()>(),
                 |accepted, certs, permit, _| {
