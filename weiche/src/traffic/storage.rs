@@ -93,7 +93,7 @@ pub fn run(r: &Recorder, dir: PathBuf, epoch: u64) {
             continue;
         };
         generation += 1;
-        r.every.store(config.every, Relaxed);
+        r.every.store(config.every.get(), Relaxed);
         r.active.store(generation, Release);
         drop(current);
         drain(r, &dir, config, epoch, generation);
@@ -102,7 +102,7 @@ pub fn run(r: &Recorder, dir: PathBuf, epoch: u64) {
 
 /// drain the lock-free queue in batches and back off on a broken volume.
 fn drain(r: &Recorder, dir: &Path, config: Config, epoch: u64, generation: u64) {
-    let every = config.every;
+    let every = config.every.get();
     let mut header = [0; 32];
     header[..8].copy_from_slice(MAGIC);
     header[8..16].copy_from_slice(&fastrand::u64(..).to_le_bytes());

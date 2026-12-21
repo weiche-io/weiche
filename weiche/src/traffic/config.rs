@@ -1,12 +1,13 @@
 //! capture policy from the metadata of the proxy's own Gateway.
-use anyhow::{Context, ensure};
-use std::collections::BTreeMap;
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 /// one immutable selection policy for a capture interval.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// sample a flow with probability one over this value.
-    pub every: u32,
+    pub every: NonZeroU32,
 }
 
 impl Config {
@@ -20,9 +21,9 @@ impl Config {
         // a zero denominator would panic on the next sampled connection.
         let every = annotations
             .get("weiche.io/traffic-trace-sample-every")
-            .map_or(Ok(100), |s| s.parse::<u32>())
+            .map_or("100", String::as_str)
+            .parse()
             .context("invalid weiche.io/traffic-trace-sample-every")?;
-        ensure!(every != 0, "traffic sample interval must be positive");
         Ok(Some(Self { every }))
     }
 }

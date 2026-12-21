@@ -1,4 +1,5 @@
 //! maintain Kubernetes watches and their live resource caches.
+mod authority;
 mod compile;
 mod config;
 mod filters;

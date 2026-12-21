@@ -71,8 +71,7 @@ pub struct SocketRoutes {
 /// all sockets published together at a resource revision.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewaySnapshot {
-    /// proxy-local policy accepting optional PROXY headers on new TCP connections.
-    #[serde(skip)]
+    /// gateway policy accepting optional PROXY headers on new TCP connections.
     pub proxy_protocol: bool,
     /// web listeners indexed by local address.
     pub sockets: BTreeMap<SocketAddr, SocketRoutes>,
