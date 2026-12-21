@@ -1,7 +1,12 @@
 //! drive the HTTP/1 codec on a worker-local socket.
+mod client;
+pub use client::Reply;
 mod incoming;
 
-use super::{super::io::Io, batch::Batch};
+use super::{
+    super::{config::RuntimeConfig, io::Io},
+    batch::Batch,
+};
 use bytes::{Buf, Bytes, BytesMut};
 use http::{Method, Request, Response};
 use http_body::Body;
@@ -20,6 +25,14 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+/// apply the worker's header limits on both sides of the proxy.
+pub fn limits(config: &RuntimeConfig) -> Limits {
+    let mut limits = Limits::default();
+    limits.max_headers = config.http_max_headers;
+    limits.max_head_size = config.http_max_buffer;
+    limits
+}
 
 /// one reader and one writer can make progress independently on a duplex exchange.
 #[derive(Clone)]

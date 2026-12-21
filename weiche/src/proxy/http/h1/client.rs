@@ -1,0 +1,102 @@
+//! drive an HTTP/1 request and response concurrently on one connection.
+use super::{Incoming, Socket};
+use bytes::{Bytes, BytesMut};
+use http::{Method, Request, Response, Version};
+use http_body::Body;
+use http_kit_h1::proto::{self, RequestTarget};
+use std::{io, pin::pin};
+use stellio::{Task, spawn};
+use tokio::io::AsyncWriteExt;
+
+/// an early response can still depend on the rest of the request body.
+pub struct Reply {
+    pub response: Response<Incoming>,
+    pub keep_alive: bool,
+    pub upload: Option<Task<()>>,
+}
+
+impl Socket {
+    /// leave the original request with the caller until a write accepts bytes.
+    pub async fn send<B>(
+        &mut self,
+        pending: &mut Option<Request<B>>,
+    ) -> anyhow::Result<Reply>
+    where
+        B: Body<Data = Bytes> + Unpin + 'static,
+        B::Error: Into<anyhow::Error>,
+    {
+        let (head, body) = pending.take().expect("pending upload").into_parts();
+        let mut buf = BytesMut::new();
+        let plan = proto::encode_request_head(
+            &head,
+            RequestTarget::Origin,
+            body.size_hint().exact(),
+            &mut buf,
+        )?;
+        let method = head.method.clone();
+        *pending = Some(Request::from_parts(head, body));
+        let n = self.write(&buf).await?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+        }
+        let body = pending.take().expect("dispatched upload").into_body();
+        self.write_all(&buf[n..]).await?;
+        self.flush().await?;
+        drop(buf);
+
+        let mut receive = pin!(self.response(&method, plan.keep_alive));
+        if body.is_end_stream() {
+            return receive.await;
+        }
+        let mut writer = self.clone();
+        let mut send =
+            Box::pin(async move { writer.write_body(plan.encoder, body).await });
+        tokio::select! {
+            biased;
+            result = &mut send => {
+                result?;
+                receive.await
+            }
+            reply = &mut receive => {
+                let mut reply = reply?;
+                // a switch cannot overtake the request body (RFC 9110 §7.8).
+                anyhow::ensure!(!reply.response.status().is_informational(), "upgrade during upload");
+                reply.keep_alive = false;
+                if !reply.response.body().is_end_stream() {
+                    let mut socket = self.clone();
+                    reply.upload = Some(spawn(async move {
+                        if send.await.is_err() {
+                            let _ = socket.shutdown().await;
+                        }
+                    }));
+                }
+                Ok(reply)
+            }
+        }
+    }
+
+    /// parse through informational responses, preserving 101 for tunnel negotiation.
+    async fn response(&self, method: &Method, persist: bool) -> anyhow::Result<Reply> {
+        loop {
+            let parsed = {
+                let mut state = self.0.borrow_mut();
+                let super::State { buf, limits, .. } = &mut *state;
+                proto::parse_response_head(buf, limits, method)?
+            };
+            let Some(head) = parsed else {
+                if self.more().await? == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+                continue;
+            };
+            if head.is_interim() {
+                continue;
+            }
+            // HTTP/1.0 cannot accept a later chunked upload.
+            let keep_alive =
+                persist && head.keep_alive && head.parts.version == Version::HTTP_11;
+            let response = Response::from_parts(head.parts, self.incoming(head.body));
+            return Ok(Reply { response, keep_alive, upload: None });
+        }
+    }
+}
