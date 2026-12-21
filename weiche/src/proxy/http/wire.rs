@@ -300,7 +300,7 @@ pub fn prepare_upload(
     let http1 = head.version == Version::HTTP_11;
     let headers = &mut head.headers;
     let trailers = headers.contains_key(header::TRAILER);
-    if let RequestBody::Http3(upload) = &mut body {
+    if let RequestBody::Stream(upload) = &mut body {
         upload.start(http1 && !trailers).map_err(ProxyError::Upload)?;
     }
     if !http1 {

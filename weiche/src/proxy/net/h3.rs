@@ -106,7 +106,7 @@ async fn request(
         }
     };
     let metric = service.measure(req.version());
-    let req = req.map(|()| RequestBody::Http3(upload));
+    let req = req.map(|()| RequestBody::http3(upload));
     let exchange = async {
         let reply = match service
             .call(binding, Some(tls_listener), peer, req, access.as_mut())

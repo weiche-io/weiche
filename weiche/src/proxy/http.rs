@@ -9,6 +9,7 @@ mod retry;
 mod router;
 pub mod server;
 mod timing;
+mod upload;
 pub mod wire;
 
 use super::{

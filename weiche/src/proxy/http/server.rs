@@ -162,7 +162,11 @@ impl Worker {
                         &listener,
                         owner.tls_listener.as_deref(),
                         peer,
-                        request.map(RequestBody::Incoming),
+                        request.map(if version == http::Version::HTTP_2 {
+                            RequestBody::http2
+                        } else {
+                            RequestBody::Incoming
+                        }),
                         access.as_mut(),
                     )
                     .await?;

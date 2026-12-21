@@ -4,14 +4,12 @@ use super::{
     fields::{self, ContentLength},
 };
 use bytes::{Buf, Bytes};
-use futures::FutureExt;
 use h3::{
     error::{Code, StreamError},
     server::RequestStream,
 };
 use h3_quinn::RecvStream;
 use http::HeaderMap;
-use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
     io,
@@ -31,16 +29,6 @@ fn receive_error(error: StreamError) -> io::Error {
     }
 }
 
-/// a fixed-length consumer can stop polling as soon as the last byte arrives.
-enum Delivery {
-    /// forward each frame immediately, including any trailers.
-    Streaming,
-    /// the last DATA frame must wait for validation of the entire message.
-    Fixed,
-    /// all declared bytes arrived, but the peer has yet to finish the stream.
-    Last(Bytes),
-}
-
 /// receive half of a request that still has frames to deliver.
 struct Receiving {
     /// share the connection id across the independently owned upload and reply.
@@ -49,8 +37,6 @@ struct Receiving {
     stream: RequestStream<RecvStream, Bytes>,
     /// present during DATA, then cleared while waiting for trailers and FIN.
     data: Option<ContentLength>,
-    /// when the consumer can safely observe the end of the message.
-    delivery: Delivery,
     /// wake the response writer to reset a malformed message.
     reject: oneshot::Sender<()>,
 }
@@ -68,13 +54,7 @@ impl Receiving {
             if size == 0 {
                 continue;
             }
-            let data = chunk.copy_to_bytes(size);
-            // validate excess DATA and trailers before completing a fixed-length body.
-            if matches!(self.delivery, Delivery::Fixed) && length.remaining() == Some(0) {
-                self.delivery = Delivery::Last(data);
-                continue;
-            }
-            return Poll::Ready(Ok(Some(data)));
+            return Poll::Ready(Ok(Some(chunk.copy_to_bytes(size))));
         }
         length.finish()?;
         self.data = None;
@@ -86,8 +66,6 @@ impl Receiving {
 pub struct Upload {
     /// keep the QUIC stream out of the shared request body's inline storage.
     receiving: Option<Box<Receiving>>,
-    /// first frame, if checking for FIN encountered DATA or trailers instead.
-    first: Option<Frame<Bytes>>,
 }
 
 impl Upload {
@@ -100,31 +78,9 @@ impl Upload {
         let length = ContentLength::parse(headers)
             .inspect_err(|&code| stream.stop_sending(code))?;
         let (reject, malformed) = oneshot::channel();
-        let receiving = Receiving {
-            trace,
-            stream,
-            data: Some(length),
-            delivery: Delivery::Streaming,
-            reject,
-        };
-        let upload = Self { receiving: Some(Box::new(receiving)), first: None };
+        let receiving = Receiving { trace, stream, data: Some(length), reject };
+        let upload = Self { receiving: Some(Box::new(receiving)) };
         Ok((upload, malformed))
-    }
-
-    /// inspect the stream only after admission. a positive length rules out
-    /// immediate EOF, but an open zero-length stream may still carry trailers.
-    pub fn start(&mut self, fixed: bool) -> io::Result<()> {
-        let Some(stream) = &mut self.receiving else { return Ok(()) };
-        match stream.data.as_ref().and_then(ContentLength::remaining) {
-            Some(1..) if fixed => stream.delivery = Delivery::Fixed,
-            Some(1..) => {}
-            _ => {
-                if let Some(frame) = self.frame().now_or_never() {
-                    self.first = frame.transpose()?;
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -146,9 +102,6 @@ impl Body for Upload {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        if let Some(frame) = self.first.take() {
-            return Poll::Ready(Some(Ok(frame)));
-        }
         let Some(receiving) = &mut self.receiving else { return Poll::Ready(None) };
         let terminal = match ready!(receiving.poll_data(cx)) {
             Ok(Some(data)) => return Poll::Ready(Some(Ok(Frame::data(data)))),
@@ -160,12 +113,7 @@ impl Body for Upload {
         let mut receiving = self.receiving.take().expect("active HTTP/3 upload");
         match terminal {
             Ok(trailers) => {
-                // unannounced trailers cannot follow a fixed-length HTTP/1 body.
-                let frame = match receiving.delivery {
-                    Delivery::Last(data) => Some(Frame::data(data)),
-                    _ => trailers.map(Frame::trailers),
-                };
-                Poll::Ready(frame.map(Ok))
+                Poll::Ready(trailers.map(|fields| Ok(Frame::trailers(fields))))
             }
             Err(error) => {
                 if error.kind() == io::ErrorKind::InvalidData {
@@ -179,16 +127,13 @@ impl Body for Upload {
 
     /// report completion after trailers, EOF or an error.
     fn is_end_stream(&self) -> bool {
-        self.first.is_none() && self.receiving.is_none()
+        self.receiving.is_none()
     }
 
     /// report remaining DATA bytes independently of trailers and stream completion.
     fn size_hint(&self) -> SizeHint {
         let Some(stream) = &self.receiving else { return SizeHint::with_exact(0) };
-        let size = match &stream.delivery {
-            Delivery::Last(data) => Some(data.len() as u64),
-            _ => stream.data.as_ref().and_then(ContentLength::remaining),
-        };
+        let size = stream.data.as_ref().and_then(ContentLength::remaining);
         size.map(SizeHint::with_exact).unwrap_or_default()
     }
 }

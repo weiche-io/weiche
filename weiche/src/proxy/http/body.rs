@@ -1,9 +1,12 @@
 //! adapt worker-local transport bodies for proxy dispatch.
 use super::super::{
-    net::h3::Upload,
+    net::h3,
     up::{PooledBody, TimedBody},
 };
-use super::replay::{Buffered, Recording};
+use super::{
+    replay::{Buffered, Recording},
+    upload::Upload,
+};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -15,20 +18,34 @@ use std::{
 
 /// upload received from the downstream transport.
 pub enum RequestBody {
-    /// hyper owns framing for HTTP/1 and HTTP/2 connections.
-    Incoming(
-        /// incoming data and trailer frames.
-        Incoming,
-    ),
-    /// read HTTP/3 frames when the backend polls the request body.
-    Http3(
-        /// downstream receive stream and its framing state.
-        Upload,
-    ),
+    /// HTTP/1 already has a message boundary enforced by its decoder.
+    Incoming(Incoming),
+    /// HTTP/2 or HTTP/3 stream whose end is independent of its DATA length.
+    Stream(Upload),
     /// pass through the first upload while retaining a bounded copy.
     Recording(Recording),
     /// complete upload from a previous attempt.
     Buffered(Buffered),
+}
+
+/// transport codecs validate their own DATA and trailing fields.
+pub enum Source {
+    /// HTTP/2 receive stream.
+    Http2(Incoming),
+    /// HTTP/3 receive stream.
+    Http3(h3::Upload),
+}
+
+impl RequestBody {
+    /// keep HTTP/1 reads lazy so hyper can issue 100 Continue on demand.
+    pub fn http2(body: Incoming) -> Self {
+        Self::Stream(Upload::new(Source::Http2(body)))
+    }
+
+    /// defer reading QUIC streams until admission.
+    pub fn http3(body: h3::Upload) -> Self {
+        Self::Stream(Upload::new(Source::Http3(body)))
+    }
 }
 
 /// downstream response with either a complete local payload or a leased upstream body.
@@ -84,5 +101,6 @@ macro_rules! forward_body {
     };
 }
 
-forward_body!(RequestBody, Incoming, Http3, Recording, Buffered);
+forward_body!(Source, Http2, Http3);
+forward_body!(RequestBody, Incoming, Stream, Recording, Buffered);
 forward_body!(ResponseBody, Full, Upstream);
