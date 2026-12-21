@@ -22,7 +22,6 @@ use stellio::{
     net::TcpStream,
     time::{timeout, timeout_at},
 };
-use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 /// downstream HTTP/1 and HTTP/2 server configured for one worker.
@@ -235,7 +234,7 @@ impl Server {
                 }
             }
         }
-        socket.shutdown().await?;
+        socket.close(owner.drain).await?;
         Ok(())
     }
 

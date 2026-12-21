@@ -133,16 +133,15 @@ impl AsyncRead for TlsIo {
             return Poll::Ready(Ok(()));
         }
         loop {
-            let sent = self.poll_output(cx, true);
+            // a peer can send a final reply before closing its read half.
+            // writes observe the sticky send error independently of reads.
+            let _ = self.poll_output(cx, true);
             if let Some(error) = &self.read_error {
                 return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
             }
             match copy_plaintext(&mut self.conn, buf) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return Poll::Ready(result),
-            }
-            if let Poll::Ready(Err(error)) = sent {
-                return Poll::Ready(Err(error));
             }
             if let Err(error) = ready!(self.poll_packet(cx)) {
                 self.read_error = Some(Arc::new(error));

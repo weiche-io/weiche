@@ -125,6 +125,10 @@ Full user documentation is published at [weiche.io](https://weiche.io):
 
 Weiche is experimental software under active development. Proxy pods run as non-root (`UID 65532`) with all Linux capabilities dropped and default to `seccompProfile.type: Unconfined` so `io_uring` syscalls are permitted by the container runtime.
 
+## Acknowledgement
+
+Weiche is supported by [Skyworks-Neo](https://github.com/skyworks-neo/).
+
 ## License
 
 [MIT](LICENSE)

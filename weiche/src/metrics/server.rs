@@ -178,5 +178,6 @@ async fn serve_connection(io: Io, render: Rc<impl Fn() -> String>) -> anyhow::Re
             break;
         }
     }
+    socket.close(HEADER_READ_TIMEOUT).await?;
     Ok(())
 }

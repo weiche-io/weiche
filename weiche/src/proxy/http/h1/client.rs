@@ -1,5 +1,7 @@
 //! drive an HTTP/1 request and response concurrently on one connection.
-use super::{super::wire::decoded, Incoming, Socket, normalize_length};
+use super::{
+    super::wire::decoded, Incoming, Socket, State, WriteFailure, normalize_length,
+};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response, Version};
 use http_body::Body;
@@ -53,36 +55,44 @@ impl Socket {
         let mut writer = self.clone();
         let mut send =
             Box::pin(async move { writer.write_body(plan.encoder, body).await });
-        tokio::select! {
+        let (mut reply, pending) = tokio::select! {
             biased;
-            result = &mut send => {
-                result?;
-                receive.await
+            reply = &mut receive => (reply?, Some(send)),
+            result = &mut send => match result {
+                Ok(()) => return receive.await,
+                // a backend declining a large upload may close while the
+                // response is still waiting in the socket receive queue.
+                Err(error) if error.is::<WriteFailure>() => (receive.await?, None),
+                Err(error) => return Err(error),
             }
-            reply = &mut receive => {
-                let mut reply = reply?;
-                // a switch cannot overtake the request body (RFC 9110 §7.8).
-                anyhow::ensure!(!reply.response.status().is_informational(), "upgrade during upload");
-                reply.keep_alive = false;
-                if !reply.response.body().is_end_stream() {
-                    let mut socket = self.clone();
-                    reply.upload = Some(spawn(async move {
-                        if send.await.is_err() {
-                            let _ = socket.shutdown().await;
-                        }
-                    }));
+        };
+
+        // a switch cannot overtake the request body (RFC 9110 §7.8).
+        let status = reply.response.status();
+        anyhow::ensure!(!status.is_informational(), "upgrade during upload");
+        // a closing error response asks us to stop sending (RFC 9112 §9.5).
+        let rejected =
+            !reply.keep_alive && (status.is_client_error() || status.is_server_error());
+        reply.keep_alive = false;
+        if !rejected
+            && !reply.response.body().is_end_stream()
+            && let Some(send) = pending
+        {
+            let mut socket = self.clone();
+            reply.upload = Some(spawn(async move {
+                if send.await.is_err() {
+                    let _ = socket.shutdown().await;
                 }
-                Ok(reply)
-            }
+            }));
         }
+        Ok(reply)
     }
 
     /// parse through informational responses, preserving 101 for tunnel negotiation.
     async fn response(&self, method: &Method, persist: bool) -> anyhow::Result<Reply> {
         loop {
             let parsed = {
-                let mut state = self.0.borrow_mut();
-                let super::State { buf, limits, .. } = &mut *state;
+                let State { buf, limits, .. } = &mut *self.0.borrow_mut();
                 proto::parse_response_head(buf, limits, method)?
             };
             let Some(mut head) = parsed else {

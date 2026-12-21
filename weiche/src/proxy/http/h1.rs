@@ -6,6 +6,7 @@ use super::{
     super::{config::RuntimeConfig, io::Io},
     batch::Batch,
 };
+use anyhow::Context as _;
 use bytes::{Buf, Bytes, BytesMut};
 pub use client::Reply;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, header};
@@ -23,6 +24,7 @@ use std::{
     pin::{Pin, pin},
     rc::Rc,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -47,6 +49,16 @@ fn normalize_length(headers: &mut HeaderMap) {
         None => return,
     };
     headers.insert(header::CONTENT_LENGTH, length);
+}
+
+/// distinguish a failed socket write from an invalid or abandoned upload.
+#[derive(Debug)]
+struct WriteFailure;
+
+impl std::fmt::Display for WriteFailure {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("HTTP/1 body write failed")
+    }
 }
 
 /// one reader and one writer can make progress independently on a duplex exchange.
@@ -94,6 +106,19 @@ impl Socket {
 
     async fn more(&self) -> io::Result<usize> {
         poll_fn(|cx| self.0.borrow_mut().poll_more(cx)).await
+    }
+
+    /// stage teardown after an early reply (RFC 9112 §9.6). dropping a TCP
+    /// socket with unread uploads can reset the connection before the client
+    /// receives the response. never compete with a live body for reads.
+    pub async fn close(mut self, grace: Duration) -> io::Result<()> {
+        self.shutdown().await?;
+        if !self.finished() && Rc::get_mut(&mut self.0).is_some() {
+            let mut sink = tokio::io::sink();
+            let _ = stellio::time::timeout(grace, tokio::io::copy(&mut self, &mut sink))
+                .await;
+        }
+        Ok(())
     }
 
     /// reject malformed heads before exposing anything to routing.
@@ -202,11 +227,11 @@ impl Socket {
                     break;
                 }
             }
-            batch.write(self).await?;
+            batch.write(self).await.context(WriteFailure)?;
         }
         batch.parts.extend(encoder.finish()?);
         if !batch.is_empty() {
-            batch.write(self).await?;
+            batch.write(self).await.context(WriteFailure)?;
         }
         Ok(())
     }
