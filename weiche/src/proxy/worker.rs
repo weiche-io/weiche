@@ -11,7 +11,7 @@ use super::{
     admission::Admission,
     config::{Reader, RuntimeConfig},
     http::{ProxyService, server::Server},
-    net::{ListenerGroup, quic, tcp, udp},
+    net::{ListenerGroup, datagram::Input, quic, tcp, udp},
     stopped,
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
 };
 use stellio::time::sleep;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// accept or datagram loop driven on the worker that owns its socket.
 pub type Task = LocalBoxFuture<'static, io::Result<()>>;
@@ -67,24 +67,36 @@ pub struct Worker {
     pub server: Server,
 }
 
+/// each bind owns its completion, so a late exit cannot retire a replacement.
+struct Active<L> {
+    handle: L,
+    exited: oneshot::Receiver<io::Result<()>>,
+}
+
+/// control handles indexed by socket, separate from tasks that may still drain.
+type Bindings<K, L> = BTreeMap<K, Active<L>>;
+
+/// tasks continue draining after their control handles leave the active map.
+type Serving = FuturesUnordered<LocalBoxFuture<'static, ()>>;
+
 /// active bindings and their serving tasks on one worker.
 #[derive(Default)]
 struct Listeners {
     /// last revision reconciled, including snapshots still waiting for a socket.
     revision: Option<Revision>,
     /// active QUIC handles that own the HTTP/3 advertisements.
-    quic: BTreeMap<SocketAddr, quic::Listener>,
+    quic: Bindings<SocketAddr, quic::Listener>,
     /// bound HTTP sockets retained across route and certificate updates.
-    http: BTreeMap<SocketAddr, HttpListener>,
+    http: Bindings<SocketAddr, HttpListener>,
     /// gateway identity and current forwarding table of each raw socket.
-    streams: BTreeMap<
+    streams: Bindings<
         (Transport, SocketAddr),
         StreamListener<watch::Sender<Arc<StreamRoute>>>,
     >,
     /// live SNI routing tables of TLS passthrough sockets.
-    tls: BTreeMap<SocketAddr, watch::Sender<Arc<TlsSocket>>>,
+    tls: Bindings<SocketAddr, watch::Sender<Arc<TlsSocket>>>,
     /// accept loops and draining connections for current and retired bindings.
-    serving: FuturesUnordered<Task>,
+    serving: Serving,
 }
 
 impl Listeners {
@@ -109,7 +121,7 @@ impl Listeners {
             |address, error| {
                 log!(
                     warn,
-                    "listener bind failed",
+                    "listener failed",
                     address = address.to_string(),
                     error = error.to_string()
                 )
@@ -139,7 +151,7 @@ impl Listeners {
             |address, error| {
                 log!(
                     warn,
-                    "tls listener bind failed",
+                    "tls listener failed",
                     address = address.to_string(),
                     error = error.to_string()
                 )
@@ -162,7 +174,8 @@ impl Listeners {
                             worker.group.bind_udp(address, worker.id, &worker.runtime)?;
                         let admission = worker.admission.clone();
                         let idle = worker.runtime.udp.idle_timeout;
-                        udp::serve(listener, rx, admission, idle).boxed_local()
+                        udp::serve(Input::new(listener)?, rx, admission, idle)
+                            .boxed_local()
                     }
                 };
                 Ok((
@@ -174,7 +187,7 @@ impl Listeners {
                 if error.kind() != io::ErrorKind::WouldBlock {
                     log!(
                         warn,
-                        "transport listener bind failed",
+                        "transport listener failed",
                         address = address.to_string(),
                         transport = format!("{transport:?}"),
                         error = error.to_string()
@@ -200,11 +213,11 @@ impl Listeners {
         self.quic.retain(|addr, listener| {
             self.http
                 .get(addr)
-                .is_some_and(|http| http.binding == listener.binding)
+                .is_some_and(|http| http.handle.binding == listener.handle.binding)
                 && !gateway.streams.contains_key(&(Transport::Udp, *addr))
         });
         let desired = self.http.iter().filter(|&(&address, http)| {
-            if !http.binding.tls {
+            if !http.handle.binding.tls {
                 return false;
             }
             let explicit = gateway.streams.contains_key(&(Transport::Udp, address));
@@ -222,12 +235,12 @@ impl Listeners {
             &mut self.quic,
             desired,
             |_, _| {},
-            |address, http| quic::Listener::bind(worker, address, http),
+            |address, http| quic::Listener::bind(worker, address, &http.handle),
             |address, error| {
                 if error.kind() != io::ErrorKind::WouldBlock {
                     log!(
                         warn,
-                        "http/3 listener bind failed",
+                        "http/3 listener failed",
                         address = address.to_string(),
                         error = error.to_string()
                     );
@@ -250,19 +263,19 @@ impl Listeners {
 
 /// release missing or incompatible owners before opening any replacement sockets.
 fn retain<K: Ord, L, D>(
-    live: &mut BTreeMap<K, L>,
+    live: &mut Bindings<K, L>,
     desired: &BTreeMap<K, D>,
     keep: impl Fn(&L, &D) -> bool,
 ) {
     live.retain(|key, listener| {
-        desired.get(key).is_some_and(|next| keep(listener, next))
+        desired.get(key).is_some_and(|next| keep(&listener.handle, next))
     });
 }
 
 /// update retained sockets in key order, register successful binds and flag failures for retry.
 fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
-    serving: &FuturesUnordered<Task>,
-    live: &mut BTreeMap<K, L>,
+    serving: &Serving,
+    live: &mut Bindings<K, L>,
     desired: impl IntoIterator<Item = (&'a K, &'a D)>,
     update: impl Fn(&L, &D),
     bind: impl Fn(K, &D) -> io::Result<(L, Task)>,
@@ -271,11 +284,30 @@ fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
     let mut retry = false;
     for (&key, next) in desired {
         match live.entry(key) {
-            Entry::Occupied(entry) => update(entry.get(), next),
+            Entry::Occupied(mut entry) => {
+                // an active listener has no reason to exit. withdraw it for
+                // this retry interval instead of looping on a persistent error.
+                if let Ok(result) = entry.get_mut().exited.try_recv() {
+                    let error = result
+                        .err()
+                        .unwrap_or_else(|| io::Error::other("listener stopped"));
+                    entry.remove();
+                    retry = true;
+                    warn(key, error);
+                } else {
+                    update(&entry.get().handle, next);
+                }
+            }
             Entry::Vacant(entry) => match bind(key, next) {
-                Ok((listener, task)) => {
-                    serving.push(task);
-                    entry.insert(listener);
+                Ok((handle, task)) => {
+                    let (done, exited) = oneshot::channel();
+                    serving.push(
+                        task.map(move |result| {
+                            let _ = done.send(result);
+                        })
+                        .boxed_local(),
+                    );
+                    entry.insert(Active { handle, exited });
                 }
                 Err(error) => {
                     retry = true;
@@ -332,15 +364,24 @@ pub async fn run(
     let mut listeners = Listeners::default();
     let stopping = stopped(stop);
     tokio::pin!(stopping);
-    loop {
+    'worker: loop {
         let snapshot = config.borrow_and_update().clone();
         let retry = listeners.reconcile(&worker, snapshot)?;
-        tokio::select! {
-            biased;
-            _ = &mut stopping => break,
-            change = config.changed() => if change.is_err() { break },
-            Some(result) = listeners.serving.next(), if !listeners.serving.is_empty() => result?,
-            _ = sleep(retry_interval), if retry => {}
+        let mut timer = std::pin::pin!(sleep(retry_interval));
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopping => break 'worker,
+                change = config.changed() => {
+                    if change.is_err() { break 'worker }
+                    break;
+                }
+                _ = &mut timer, if retry => break,
+                // other retiring tasks must not bypass the bind retry interval.
+                Some(()) = listeners.serving.next(), if !listeners.serving.is_empty() => {
+                    if !retry { break }
+                }
+            }
         }
     }
     listeners.drain(&worker).await;

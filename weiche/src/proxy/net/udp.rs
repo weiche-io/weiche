@@ -166,13 +166,12 @@ impl Flow {
 
 /// serve UDP flows for one bound datagram socket until routes close.
 pub async fn serve(
-    listener: BoundUdp,
+    mut input: Input,
     mut routes: watch::Receiver<Arc<StreamRoute>>,
     admission: Arc<Admission>,
     idle: Duration,
 ) -> io::Result<()> {
     // raw UDP leaves GRO disabled so one selected frame is one routing decision.
-    let mut input = Input::new(listener)?;
     let mut fallback = Vec::new();
     let mut flows = HashMap::<SocketAddr, (Rc<Flow>, AbortHandle)>::new();
     let mut replies = FuturesUnordered::new();

@@ -106,13 +106,40 @@ pub fn serve<T: 'static>(
         .await;
         // dropping the remaining task handles after the deadline cancels
         // handshakes and relays, releasing their global admission permits.
-        let _ = time::timeout(config.connection_drain_timeout, async {
-            while connections.next().await.is_some() {}
-        })
-        .await;
+        let drain = async move {
+            let _ = time::timeout(config.connection_drain_timeout, async {
+                while connections.next().await.is_some() {}
+            })
+            .await;
+        };
+        // a failed socket must be replaced before its last relay finishes.
+        if result.is_err() {
+            stellio::spawn(drain).detach();
+        } else {
+            drain.await;
+        }
         result
     }
     .boxed_local())
+}
+
+/// linux may surface a pending connection's network error from accept(2).
+fn peer_error(error: &io::Error) -> bool {
+    let Some(code) = error.raw_os_error() else { return false };
+    [
+        libc::ECONNABORTED,
+        libc::ECONNRESET,
+        libc::ETIMEDOUT,
+        libc::ENETDOWN,
+        libc::EPROTO,
+        libc::ENOPROTOOPT,
+        libc::EHOSTDOWN,
+        libc::ENONET,
+        libc::EHOSTUNREACH,
+        libc::EOPNOTSUPP,
+        libc::ENETUNREACH,
+    ]
+    .contains(&code)
 }
 
 /// own the socket only while accepting. a retired listener must leave the
@@ -127,7 +154,7 @@ pub async fn accept<T, S: Stream + Unpin>(
     let mut accepting = std::pin::pin!(listener.accept());
     let mut accepted = 0;
     loop {
-        let pair = tokio::select! {
+        let result = tokio::select! {
             biased;
             changed = routes.changed() => {
                 if changed.is_err() { return Ok(()) }
@@ -135,11 +162,18 @@ pub async fn accept<T, S: Stream + Unpin>(
             }
             // both task streams have an exact size, including the empty HTTP queue.
             Some(_) = tasks.next(), if tasks.size_hint().1 != Some(0) => continue,
-            result = &mut accepting => result?,
+            result = &mut accepting => result,
         };
         accepting.set(listener.accept());
-        if let Some(permit) = admission.acquire() {
-            admit(pair, routes, permit, tasks);
+        match result {
+            Ok(pair) => {
+                if let Some(permit) = admission.acquire() {
+                    admit(pair, routes, permit, tasks);
+                }
+            }
+            // count failed peers against the same fairness budget as new connections.
+            Err(error) if peer_error(&error) => {}
+            Err(error) => return Err(error),
         }
         // a full backlog must not starve handshake, timer and cancellation tasks.
         accepted += 1;
