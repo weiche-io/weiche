@@ -3,6 +3,7 @@ pub mod access;
 mod body;
 mod cors;
 mod filter;
+mod hops;
 mod replay;
 mod retry;
 mod router;
@@ -21,18 +22,20 @@ use super::{
 };
 use access::Access;
 pub use body::{RequestBody, ResponseBody};
-use http::{HeaderValue, Request, StatusCode, Version, header, uri::Authority};
+use http::{HeaderValue, Method, Request, StatusCode, Version, header, uri::Authority};
 use router::{Hosts, Router, Selection};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
+    io,
     net::SocketAddr,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use wire::{
-    ProxyError, is_grpc, normalize_authority, prepare_request, strip_hop_headers,
+    ProxyError, is_grpc, join_cookies, normalize_authority, prepare_request,
+    strip_hop_headers,
 };
 
 /// routing state installed atomically on one worker.
@@ -214,10 +217,11 @@ impl ProxyService {
         peer: SocketAddr,
         mut request: Request<RequestBody>,
         access: Option<&mut Access>,
-    ) -> Exchange {
+    ) -> io::Result<Exchange> {
         let start = Instant::now();
         let version = request.version();
-        let advertise = |mut exchange: Exchange| {
+        let head = request.method() == Method::HEAD;
+        let finish = |mut exchange: Exchange, selection: Option<Selection>| {
             if listener.tls
                 && version != Version::HTTP_3
                 && let Some((active, value)) =
@@ -230,18 +234,23 @@ impl ProxyService {
                     .entry(header::ALT_SVC)
                     .or_insert_with(|| value.clone());
             }
-            exchange
+            if let Some(selection) = selection {
+                filter::response(&mut exchange, selection);
+            }
+            wire::prepare_response(&mut exchange.response, version, head);
+            Ok(exchange)
         };
-        if request.method() == http::Method::CONNECT
+        if request.method() == Method::CONNECT
             || (version == Version::HTTP_3
                 && request.headers().contains_key(header::UPGRADE))
         {
-            return advertise(ProxyError::UnsupportedUpgrade.response(false));
+            return finish(ProxyError::UnsupportedUpgrade.response(false)?, None);
         }
         let authority = match normalize_authority(&mut request) {
             Ok(authority) => authority,
-            Err(error) => return advertise(error.response(false)),
+            Err(error) => return finish(error.response(false)?, None),
         };
+        join_cookies(request.headers_mut());
         let grpc = is_grpc(&request);
         let selection = match self.select(
             listener,
@@ -252,18 +261,16 @@ impl ProxyService {
             grpc,
         ) {
             Ok(selection) => selection,
-            Err(error) => return advertise(error.response(grpc)),
+            Err(error) => return finish(error.response(grpc)?, None),
         };
         let exchange = if selection.cors.as_ref().is_some_and(|c| c.preflight) {
             Exchange::local(StatusCode::NO_CONTENT, "")
         } else {
             self.forward(listener, peer, request, &authority, &selection, access)
                 .await
-                .unwrap_or_else(|error| error.response(selection.grpc))
+                .or_else(|error| error.response(selection.grpc))?
         };
-        let mut exchange = advertise(exchange);
-        filter::response(&mut exchange, version, selection);
-        exchange
+        finish(exchange, Some(selection))
     }
 
     /// apply the selected filters and forward on the chosen endpoint generation.
@@ -276,6 +283,10 @@ impl ProxyService {
         selection: &Selection,
         mut access: Option<&mut Access>,
     ) -> Result<Exchange, ProxyError> {
+        let limit = hops::max_forwards(&request)?;
+        if limit == Some(0) {
+            return Ok(hops::respond(&request));
+        }
         let rule = &selection.rule;
         let backend = selection.backend.as_ref();
         if let Some(r) =
@@ -293,23 +304,28 @@ impl ProxyService {
         let filters = &backend.filters;
         let cluster = &backend.cluster;
         let upgrade = Upgrade::request(&mut request, cluster.spec.protocol)?;
-        let (mut request, body) = request.into_parts();
+        let (mut head, body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
-            &mut request,
+            &mut head,
             peer,
             original,
             listener.tls,
             rule,
             filters,
         )?;
+        hops::forward(&mut head, limit);
         let path = filters
             .path
             .as_ref()
             .or(rule.path.as_ref())
-            .map(|p| filter::apply(p, &request.uri))
+            .map(|p| filter::apply(p, &head.uri))
             .transpose()?;
-        prepare_request(
-            &mut request,
+        // decide a local 503 before preparing the upload for an upstream hop.
+        if cluster.spec.endpoints.is_empty() {
+            return Err(ProxyError::NoEndpoints);
+        }
+        let mut request = prepare_request(
+            (head, body),
             authority,
             &cluster.spec,
             listener.tls,
@@ -318,9 +334,8 @@ impl ProxyService {
             path,
         )?;
         if let Some(upgrade) = &upgrade {
-            upgrade.restore(&mut request.headers);
+            upgrade.restore(request.headers_mut());
         }
-        let request = Request::from_parts(request, body);
         let mut exchange =
             self.dispatch(cluster, request, upgrade, selection, access).await?;
         strip_hop_headers(exchange.response.headers_mut());

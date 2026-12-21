@@ -643,9 +643,8 @@ dependencies = [
 
 [[package]]
 name = "h3"
-version = "0.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662bec4a9d016056b3be"
+version = "0.0.9"
+source = "git+https://github.com/cfal/h3.git?rev=3c474874e5d472d6ff94e46b82f47d0bcf81b843#3c474874e5d472d6ff94e46b82f47d0bcf81b843"
 dependencies = [
  "bytes",
  "fastrand",
@@ -657,15 +656,14 @@ dependencies = [
 
 [[package]]
 name = "h3-quinn"
-version = "0.0.10"
+version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b2e732c8d91a74731663ac8479ab505042fbf547b9a207213ab7fbcbfc4f8b4"
+checksum = "41dac2c8d40fbb0c18ba9b0293aad69b61d0de96fbdd0b6b286bd83d9392d0cf"
 dependencies = [
  "bytes",
- "futures",
+ "futures-util",
  "h3",
  "quinn",
- "tokio",
  "tokio-util",
 ]
 
@@ -2395,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "weiche"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "bytes",

@@ -3,7 +3,8 @@ use super::super::super::ir::{Binding, Filters, HeaderChange, PathModifier, Redi
 use super::super::up::Exchange;
 use super::router::Selection;
 use super::wire::{
-    ProxyError, header_tokens, host_authority, strip_hop_headers, supply_host,
+    ProxyError, header_tokens, host_authority, join_cookies, strip_hop_headers,
+    supply_host,
 };
 use http::{
     HeaderMap, HeaderValue, Uri, Version, header,
@@ -60,16 +61,17 @@ pub fn request_headers(
     }
     modify(headers, &rule.headers);
     modify(headers, &backend.headers);
+    // request filters can append another cookie field after route matching.
+    join_cookies(headers);
     let authority = host_authority(headers)?;
     let trailers = supports_trailers(headers);
     strip_hop_headers(headers);
     Ok((authority, trailers))
 }
 
-/// apply backend and rule filters before restoring downstream framing and CORS headers.
-pub fn response(exchange: &mut Exchange, version: Version, selection: Selection) {
+/// apply backend and rule filters before restoring upgrade and CORS headers.
+pub fn response(exchange: &mut Exchange, selection: Selection) {
     let response = &mut exchange.response;
-    *response.version_mut() = version;
     let headers = response.headers_mut();
     let backend_changes = selection
         .backend
@@ -79,11 +81,6 @@ pub fn response(exchange: &mut Exchange, version: Version, selection: Selection)
         modify(headers, backend_changes);
         modify(headers, &selection.rule.response_headers);
         strip_hop_headers(headers);
-    }
-    if !matches!(version, Version::HTTP_2 | Version::HTTP_3)
-        && headers.contains_key(header::TRAILER)
-    {
-        headers.remove(header::CONTENT_LENGTH);
     }
     if let Some(tunnel) = &exchange.tunnel {
         tunnel.restore(headers);

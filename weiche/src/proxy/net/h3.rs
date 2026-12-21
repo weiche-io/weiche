@@ -13,16 +13,15 @@ use super::super::{
     },
 };
 use bytes::Bytes;
-use fields::ContentLength;
 use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
 use h3::{
     error::{Code, ConnectionError},
     server::{RequestResolver, RequestStream},
 };
-use http::{Method, Response, StatusCode};
+use http::Response;
 use http_body_util::BodyExt;
 use quinn::Connection;
-use std::{net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 use stellio::time::{timeout, timeout_at};
 pub use upload::Upload;
 
@@ -95,31 +94,38 @@ async fn request(
     peer: SocketAddr,
     trace: &Flow,
 ) -> anyhow::Result<()> {
-    let (req, mut stream) = resolver.resolve_request().await?;
+    let (req, stream) = resolver.resolve_request().await?;
     trace.record(Event::Request, 0);
     let mut access = Access::start(peer, &req);
-    let length = match ContentLength::parse(req.headers()) {
-        Ok(length) => length,
+    let (mut send, recv) = stream.split();
+    let (upload, malformed) = match Upload::new(recv, req.headers(), trace.clone()) {
+        Ok(upload) => upload,
         Err(code) => {
-            stream.stop_sending(code);
-            stream.stop_stream(code);
+            send.stop_stream(code);
             return Ok(());
         }
     };
-    let head = req.method() == Method::HEAD;
     let metric = service.measure(req.version());
-    let (mut send, recv) = stream.split();
-    let (upload, malformed) = Upload::new(recv, length, trace.clone());
     let req = req.map(|()| RequestBody::Http3(upload));
     let exchange = async {
-        let reply = service
+        let reply = match service
             .call(binding, Some(tls_listener), peer, req, access.as_mut())
-            .await;
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                send.stop_stream(match error.kind() {
+                    io::ErrorKind::InvalidData => Code::H3_MESSAGE_ERROR,
+                    _ => Code::H3_INTERNAL_ERROR,
+                });
+                return Ok(());
+            }
+        };
         let status = reply.response.status();
         if let Some(access) = access {
             access.responded(status);
         }
-        let write = respond(&mut send, reply.response, head, trace);
+        let write = respond(&mut send, reply.response, trace);
         match reply.deadline {
             Some(end) => timeout_at(end, write).await?,
             None => write.await,
@@ -145,17 +151,13 @@ async fn request(
 async fn respond<S: h3::quic::SendStream<Bytes>>(
     send: &mut RequestStream<S, Bytes>,
     response: Response<ResponseBody>,
-    head: bool,
     trace: &Flow,
 ) -> anyhow::Result<()> {
     let (mut parts, mut body) = response.into_parts();
     strip_hop_headers(&mut parts.headers);
-    let has_body = !head
-        && !parts.status.is_informational()
-        && !matches!(parts.status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
     send.send_response(Response::from_parts(parts, ())).await?;
     trace.record(Event::Response, 0);
-    while has_body && let Some(frame) = body.frame().await {
+    while let Some(frame) = body.frame().await {
         match frame?.into_data() {
             Ok(data) if !data.is_empty() => {
                 let n = data.len();

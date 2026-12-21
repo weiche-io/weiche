@@ -2,6 +2,10 @@
 members = ["weiche", "weiche-gtwapi"]
 resolver = "3"
 
+[patch.crates-io]
+# h3 0.0.9 treats empty DATA as EOF. drop once hyperium/h3#373 ships.
+h3 = { git = "https://github.com/cfal/h3.git", rev = "3c474874e5d472d6ff94e46b82f47d0bcf81b843" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

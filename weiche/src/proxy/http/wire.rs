@@ -4,21 +4,28 @@ use super::super::{
     super::ir::{ClusterSpec, Protocol},
     up::Exchange,
 };
+use super::{RequestBody, ResponseBody};
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, Version, header,
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    Version, header,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
+use hyper::body::Body;
 use std::{io, net::SocketAddr};
 
-/// errors mapped to local HTTP responses.
+/// routing, upload and forwarding errors for a single request.
 pub enum ProxyError {
+    /// the downstream codec could not read the upload before dispatch.
+    Upload(io::Error),
     /// request URI cannot be represented for the selected hop.
     InvalidTarget,
     /// unsupported tunnel method or handshake.
     UnsupportedUpgrade,
     /// missing, ambiguous or malformed request authority.
     InvalidHost,
+    /// the diagnostic hop count was ambiguous or not a decimal integer.
+    InvalidMaxForwards,
     /// no HTTPS listener on this binding matches the request authority.
     NoHttpsListener,
     /// the authority selects a different listener from the TLS handshake.
@@ -73,10 +80,11 @@ impl ProxyError {
         }
     }
 
-    /// send local HTTP errors or trailers-only status for a native gRPC call.
-    pub fn response(self, grpc: bool) -> Exchange {
+    /// leave stream errors to the downstream codec and translate HTTP or gRPC errors.
+    pub fn response(self, grpc: bool) -> io::Result<Exchange> {
         use StatusCode as S;
         let (status, text, grpc_code) = match self {
+            Self::Upload(error) => return Err(error),
             Self::InvalidTarget => (S::BAD_REQUEST, "invalid request target\n", None),
             Self::UnsupportedUpgrade => {
                 (S::NOT_IMPLEMENTED, "unsupported upgrade or CONNECT request\n", None)
@@ -86,6 +94,7 @@ impl ProxyError {
                 "a valid, consistent Host or :authority is required\n",
                 None,
             ),
+            Self::InvalidMaxForwards => (S::BAD_REQUEST, "invalid Max-Forwards\n", None),
             Self::NoHttpsListener => (S::NOT_FOUND, "no matching HTTPS listener\n", None),
             Self::Misdirected => (S::MISDIRECTED_REQUEST, "misdirected request\n", None),
             Self::NoRoute => (S::NOT_FOUND, "no matching HTTPRoute\n", Some("12")),
@@ -109,14 +118,14 @@ impl ProxyError {
                 HeaderValue::from_static("application/grpc"),
             );
             headers.insert("grpc-status", HeaderValue::from_static(code));
-            return exchange;
+            return Ok(exchange);
         }
         let mut exchange = Exchange::local(status, text);
         exchange.response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
-        exchange
+        Ok(exchange)
     }
 }
 
@@ -125,6 +134,28 @@ pub fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     values.next().is_none().then_some(value)
+}
+
+/// undo cookie splitting before routing or forwarding (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
+pub fn join_cookies(headers: &mut HeaderMap) {
+    let cookies = headers.get_all(header::COOKIE);
+    let mut fields = cookies.iter();
+    // only split fields need a new value. preserve their order and raw bytes.
+    let (Some(first), Some(second)) = (fields.next(), fields.next()) else {
+        return;
+    };
+    // count one separator between fields, with none after the last.
+    let len = cookies.iter().map(|field| field.len() + 2).sum::<usize>() - 2;
+    let mut joined = Vec::with_capacity(len);
+    joined.extend_from_slice(first.as_bytes());
+    for field in std::iter::once(second).chain(fields) {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(field.as_bytes());
+    }
+    let mut cookie =
+        HeaderValue::try_from(joined).expect("valid cookie fields and delimiter");
+    cookie.set_sensitive(true);
+    headers.insert(header::COOKIE, cookie);
 }
 
 /// parse the single Host field used by HTTP/1 or supplied by a route filter.
@@ -173,16 +204,19 @@ pub fn normalize_authority<B>(request: &mut Request<B>) -> Result<Authority, Pro
     Ok(host)
 }
 
-/// encode the filtered authority and path for the selected upstream protocol.
+/// encode the filtered target, headers and body framing for one upstream hop.
 pub fn prepare_request(
-    request: &mut Parts,
+    (mut request, mut body): (Parts, RequestBody),
     authority: Authority,
     backend: &ClusterSpec,
     downstream_tls: bool,
     grpc: bool,
     trailers: bool,
     path: Option<PathAndQuery>,
-) -> Result<(), ProxyError> {
+) -> Result<Request<RequestBody>, ProxyError> {
+    if let RequestBody::Http3(upload) = &mut body {
+        upload.probe().map_err(ProxyError::Upload)?;
+    }
     let headers = &mut request.headers;
     if trailers || grpc {
         headers.insert(header::TE, HeaderValue::from_static("trailers"));
@@ -193,9 +227,6 @@ pub fn prepare_request(
         .get_or_insert_with(|| PathAndQuery::from_static("/"));
     match backend.protocol {
         Protocol::Http1 => {
-            // an HTTP/3 upload can carry data or trailers without declaring its length.
-            // keep polling through FIN even after the advertised length has arrived.
-            let streaming = request.version == Version::HTTP_3;
             request.version = Version::HTTP_11;
             supply_host(headers, &authority)?;
             uri.scheme = None;
@@ -203,12 +234,21 @@ pub fn prepare_request(
             if trailers {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
             }
-            if streaming || headers.contains_key(header::TRAILER) {
-                headers.remove(header::CONTENT_LENGTH);
-                headers.insert(
-                    header::TRANSFER_ENCODING,
-                    HeaderValue::from_static("chunked"),
-                );
+            // frame empty submissions explicitly (RFC 9110 §8.6). for a nonempty
+            // upload, only the original length can delimit the body after filters.
+            let submission =
+                matches!(request.method, Method::POST | Method::PUT | Method::PATCH);
+            if headers.contains_key(header::TRAILER) {
+                set_chunked(headers);
+            } else if let RequestBody::Http3(upload) = &mut body
+                && (headers.contains_key(header::CONTENT_LENGTH)
+                    || (submission && upload.is_end_stream()))
+                && let Some(length) = upload.use_fixed_length()
+            {
+                headers.insert(header::CONTENT_LENGTH, length.into());
+            } else if !body.is_end_stream() && body.size_hint().exact().is_none() {
+                // hyper would otherwise assume an unsized GET or HEAD has no body.
+                set_chunked(headers);
             }
         }
         Protocol::Http2 => {
@@ -223,7 +263,44 @@ pub fn prepare_request(
         }
     }
     request.uri = Uri::from_parts(uri).map_err(|_| ProxyError::InvalidTarget)?;
-    Ok(())
+    Ok(Request::from_parts(request, body))
+}
+
+/// transfer coding and content length are mutually exclusive (RFC 9112 §6.2).
+fn set_chunked(headers: &mut HeaderMap) {
+    headers.remove(header::CONTENT_LENGTH);
+    headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+}
+
+/// choose downstream framing after all response filters, including for local errors.
+pub fn prepare_response(
+    response: &mut Response<ResponseBody>,
+    version: Version,
+    head: bool,
+) {
+    *response.version_mut() = version;
+    let status = response.status();
+    let no_length = status.is_informational() || status == StatusCode::NO_CONTENT;
+    if no_length || head || status == StatusCode::NOT_MODIFIED {
+        // HEAD and 304 can describe the representation length (RFC 9110 §8.6).
+        if no_length {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+        } else if head
+            && let ResponseBody::Full(body) = response.body()
+            && let Some(len @ 1..) = body.size_hint().exact()
+        {
+            response.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+        }
+        // end the stream at the headers even when the codec has no request method.
+        *response.body_mut() = ResponseBody::Full(Default::default());
+    } else if version == Version::HTTP_11
+        && response.headers().contains_key(header::TRAILER)
+        && !response.body().is_end_stream()
+    {
+        // hyper can infer a fixed length even after removing Content-Length.
+        // HTTP/1.1 needs chunked encoding to carry the trailing section.
+        set_chunked(response.headers_mut());
+    }
 }
 
 /// visit comma-separated header tokens in wire order, skipping non-text field lines.
