@@ -38,7 +38,7 @@ fn pending() -> io::Result<()> {
     }
 }
 
-/// pair the local publication with the listener version known to the controller.
+/// bind a complete frame and its listener identity to a local worker revision.
 #[derive(Clone)]
 struct Version {
     digest: String,
@@ -54,6 +54,7 @@ struct Readiness {
 }
 
 impl Readiness {
+    /// publish a version only after every worker reports successful admission.
     fn update(&mut self, desired: Option<&Version>, workers: &[Option<Revision>]) {
         // a missing listener on any worker invalidates the old revision immediately.
         let Some(next) = desired.filter(|_| workers.iter().all(Option::is_some)) else {

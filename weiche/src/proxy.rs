@@ -1,4 +1,4 @@
-//! supervise the gateway watch and its Stellio workers.
+//! supervise the snapshot subscription and its Stellio workers.
 pub mod admission;
 pub mod config;
 mod driver;
@@ -29,7 +29,7 @@ pub use watch::ready;
 
 /// place proxy workers on the allowed CPU set captured before pinning worker zero.
 pub struct Placement {
-    /// full mask inherited by the process, also used by the Kubernetes watch.
+    /// full mask inherited by the process, also used by the snapshot subscription.
     allowed: Affinity,
     /// logical CPUs available to the data plane in ascending order.
     worker_cpus: Vec<usize>,
@@ -200,7 +200,7 @@ pub async fn run(
         // threads inherit worker zero's CPU, so restore the watch's original mask.
         watch_affinity
             .apply()
-            .context("restore Kubernetes watch CPU affinity")?;
+            .context("restore snapshot subscription CPU affinity")?;
         super::logging::prepare_thread();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

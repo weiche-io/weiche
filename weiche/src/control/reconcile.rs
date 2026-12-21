@@ -1,20 +1,28 @@
 //! hold the Kubernetes writer lease while compiling and reconciling gateway workloads.
 use super::super::{
+    distribution::PORT,
     log,
     metrics::{self, ControlMetrics},
 };
 use super::{
     GatewayStores, GatewayWatch,
     config::Settings,
+    hub::Hub,
     provision::{self, Applied},
     service::Plan,
     status::update_status,
 };
 use anyhow::Context;
-use kube::{Client, ResourceExt};
+use k8s_openapi::api::rbac::v1::RoleBinding;
+use kube::{Api, Client, ResourceExt};
 use kube_lease_manager::LeaseManagerBuilder;
-use std::{sync::Arc, time::Duration};
-use tokio::sync::watch;
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::watch};
 
 /// start resource watches and reconcile while holding the writer lease.
 pub async fn run() -> anyhow::Result<()> {
@@ -41,7 +49,7 @@ pub async fn run() -> anyhow::Result<()> {
             .with_grace(8)
             .build()
             .await?;
-    let resources = GatewayWatch::new(client.clone(), None);
+    let resources = GatewayWatch::new(client.clone());
     let stores = resources.stores();
     let (tx, rx) = watch::channel(());
     let election = async {
@@ -73,35 +81,100 @@ async fn lead(
     stores: &GatewayStores,
     settings: &Settings,
     metrics: &ControlMetrics,
-    mut changes: watch::Receiver<()>,
+    changes: watch::Receiver<()>,
 ) -> anyhow::Result<()> {
-    let options = &settings.installation;
     stores.wait_until_ready().await?;
+    let ip: IpAddr = std::env::var("POD_IP")
+        .context("missing controller pod IP")?
+        .parse()?;
+    let listener = TcpListener::bind(("::", PORT)).await?;
+    loop {
+        // renew the one-day credentials halfway through their lifetime.
+        let hub = Hub::new(SocketAddr::new(ip, PORT))?;
+        tokio::select! {
+            result = hub.serve(&listener) => return result,
+            result = reconcile(client, stores, settings, metrics, changes.clone(), &hub) => return result,
+            _ = tokio::time::sleep(Duration::from_secs(12 * 3600)) => {}
+        }
+    }
+}
+
+/// keep the namespace grant independent of tenant-controlled gateway objects.
+async fn authorized(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let bindings = Api::<RoleBinding>::namespaced(client.clone(), namespace);
+    match bindings.get_opt(name).await {
+        Ok(binding) => Ok(binding.is_some_and(|b| {
+            b.role_ref.kind == "ClusterRole" && b.role_ref.name == name
+        })),
+        Err(kube::Error::Api(e)) if e.code == 403 => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// reconcile on resource changes and live version confirmations.
+async fn reconcile(
+    client: &Client,
+    stores: &GatewayStores,
+    settings: &Settings,
+    metrics: &ControlMetrics,
+    mut changes: watch::Receiver<()>,
+    hub: &Hub,
+) -> anyhow::Result<()> {
     let mut applied = Applied::default();
+    let mut allowed = BTreeSet::new();
+    let mut refresh = tokio::time::Instant::now();
     loop {
         changes.mark_unchanged();
         applied.expire();
+        if tokio::time::Instant::now() >= refresh {
+            // a removed Helm grant revokes established streams as well as new pods.
+            for ns in &settings.namespaces {
+                match authorized(client, ns, &settings.installation.provisioner_binding)
+                    .await
+                {
+                    Ok(true) => {
+                        allowed.insert(ns.as_str());
+                    }
+                    Ok(false) => {
+                        allowed.remove(ns.as_str());
+                    }
+                    Err(error) => log!(
+                        warn,
+                        "could not refresh namespace authorization",
+                        namespace = ns.as_str(),
+                        error = error.to_string()
+                    ),
+                }
+            }
+            refresh = tokio::time::Instant::now() + Duration::from_secs(15);
+        }
         let mut plans = Vec::new();
         let mut retry = false;
         for gateway in stores.gateways.state() {
             if !stores.manages(&gateway) {
                 continue;
             }
-            let allowed =
-                settings.namespaces.contains(&gateway.namespace().unwrap_or_default());
-            let mut plan = Plan::new(gateway, allowed);
+            let permitted = gateway
+                .metadata
+                .namespace
+                .as_deref()
+                .is_some_and(|ns| allowed.contains(ns));
+            let mut plan = Plan::new(gateway, permitted);
             if !plan.eligible() {
                 plans.push(plan);
                 continue;
             }
-            let snapshot = plan.compile(stores, settings.bind_address);
             if let Err(error) = provision::reconcile(
                 client,
                 stores,
                 settings,
                 &mut applied,
                 &mut plan,
-                &snapshot,
+                hub,
             )
             .await
             {
@@ -120,12 +193,11 @@ async fn lead(
             // give lease renewal and watch delivery time during a large cached resync.
             tokio::task::yield_now().await;
         }
-        if let Err(error) =
-            provision::proxy_readers(client, &options.proxy_reader_binding, &plans).await
-        {
-            log!(warn, "could not authorize proxy readers", error = error.to_string());
-            retry = true;
-        }
+        hub.retain(|uid| {
+            plans
+                .iter()
+                .any(|p| p.eligible() && p.gateway.metadata.uid.as_deref() == Some(uid))
+        });
         if let Err(error) = update_status(client, stores, &plans).await {
             log!(warn, "could not update gateway status", error = error.to_string());
             retry = true;
@@ -140,8 +212,10 @@ async fn lead(
         let programmed = plans.iter().filter(|p| p.programmed && p.accepted()).count();
         metrics.reconciled(!retry, plans.len(), accepted, programmed);
         tokio::select! {
+            _ = hub.changed.notified() => {},
             change = changes.changed() => {change.context("gateway watches stopped")?;}
-            _ = tokio::time::sleep(Duration::from_secs(if retry {1} else {30})) => {}
+            _ = tokio::time::sleep_until(refresh) => {},
+            _ = tokio::time::sleep(Duration::from_secs(1)), if retry => {}
         }
     }
 }

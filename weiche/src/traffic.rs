@@ -61,7 +61,7 @@ struct Recorder {
     directory: Arc<Directory>,
     /// monotonic origin shared across workers.
     start: Instant,
-    /// requested settings shared only by the Gateway watch and storage thread.
+    /// requested settings shared only by the snapshot subscription and storage thread.
     requested: Mutex<Option<Config>>,
     /// zero disables sampling, a fresh generation fences existing flows on each change.
     active: AtomicU64,
@@ -226,7 +226,7 @@ impl Capture {
         Self { cpu, admission, directory, writer: OnceLock::new() }
     }
 
-    /// called serially by the Gateway watch, independently of listener revisions.
+    /// called serially by the snapshot subscription, independently of listener revisions.
     pub fn apply(&self, next: Option<Config>) -> io::Result<()> {
         if next.is_none() && RECORDER.get().is_none() {
             return Ok(());

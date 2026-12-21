@@ -15,10 +15,8 @@ mod tls;
 use super::log;
 pub use compile::{Compiled, compile};
 pub use config::ProxySettings;
-pub use manifest::requested_addresses;
 pub use reconcile::run;
 pub use resolve::ResolveError;
-pub use service::Plan;
 
 use futures::{
     StreamExt,
@@ -30,6 +28,7 @@ use k8s_openapi::api::{
 };
 use kube::{
     Api, Client, Resource, ResourceExt,
+    core::PartialObjectMeta,
     runtime::{
         WatchStreamExt,
         reflector::{self, ObjectRef, Store},
@@ -55,33 +54,22 @@ macro_rules! stores {
         /// live, eventually consistent snapshots maintained by the reflectors.
         #[derive(Clone)]
         pub struct GatewayStores {
-            /// gateways in scope for this controller or proxy.
-            pub gateways: Store<Gateway>,
             $(#[doc = $doc] pub $field: Store<$kind>,)+
         }
 
         impl GatewayStores {
             /// wait for every reflector to publish its initial list.
             pub async fn wait_until_ready(&self) -> anyhow::Result<()> {
-                tokio::try_join!(self.gateways.wait_until_ready(), $(self.$field.wait_until_ready()),+)?;
+                tokio::try_join!($(self.$field.wait_until_ready()),+)?;
                 Ok(())
             }
         }
 
         impl GatewayWatch {
-            /// watch one gateway for a proxy or all gateways for the controller.
-            pub fn new(client: Client, gateway: Option<(&str, &str)>) -> Self {
+            /// only controllers subscribe to Kubernetes configuration resources.
+            pub fn new(client: Client) -> Self {
                 let mut watches = Vec::new();
-                let config = watcher::Config::default();
-                let gateways = match gateway {
-                    Some((namespace, name)) => cache(
-                        Api::namespaced(client.clone(), namespace),
-                        config.fields(&format!("metadata.name={name}")), &mut watches,
-                    ),
-                    None => cache(Api::all(client.clone()), config, &mut watches),
-                };
                 let stores = GatewayStores {
-                    gateways,
                     $($field: cache(Api::all(client.clone()),
                         watcher::Config::default()$(.fields($selector))?, &mut watches),)+
                 };
@@ -92,6 +80,10 @@ macro_rules! stores {
 }
 
 stores! {
+    /// gateways considered for this installation.
+    gateways: Gateway,
+    /// retirement markers without the client credentials.
+    identities: PartialObjectMeta<Secret> => "type=weiche.io/identity",
     /// gateway classes used to identify owned gateways.
     gateway_classes: GatewayClass,
     /// watched routes for HTTP and HTTPS listeners.
