@@ -56,8 +56,8 @@ struct Gateway {
 }
 
 /// connections and publications belong to a single term of leadership.
-pub struct Hub {
-    authority: Authority,
+pub struct Hub<'a> {
+    authority: &'a Authority,
     initialized: Notify,
     address: SocketAddr,
     gateways: RefCell<BTreeMap<String, Gateway>>,
@@ -65,16 +65,16 @@ pub struct Hub {
     pub changed: Notify,
 }
 
-impl Hub {
+impl<'a> Hub<'a> {
     /// start a fresh subscriber table under the pod's trust root.
-    pub fn new(address: SocketAddr) -> anyhow::Result<Self> {
-        Ok(Self {
-            authority: Authority::load()?,
+    pub fn new(address: SocketAddr, authority: &'a Authority) -> Self {
+        Self {
+            authority,
             initialized: Notify::new(),
             address,
             gateways: RefCell::default(),
             changed: Notify::new(),
-        })
+        }
     }
 
     /// encode once per gateway and coalesce updates independently for slow readers.

@@ -121,7 +121,7 @@ pub async fn reconcile(
     settings: &Settings,
     applied: &mut Applied,
     plan: &mut Plan,
-    hub: &Hub,
+    hub: &Hub<'_>,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
     plan.programmed = false;

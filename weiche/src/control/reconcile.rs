@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::{
     GatewayStores, GatewayWatch,
+    authority::Authority,
     config::Settings,
     hub::Hub,
     provision::{self, Applied},
@@ -27,6 +28,7 @@ use tokio::{net::TcpListener, sync::watch};
 /// start resource watches and reconcile while holding the writer lease.
 pub async fn run() -> anyhow::Result<()> {
     let settings = Settings::load()?;
+    let authority = Authority::load().context("load controller credentials")?;
     let metrics = Arc::new(ControlMetrics::default());
     let registry = metrics.clone();
     let _metrics =
@@ -62,7 +64,7 @@ pub async fn run() -> anyhow::Result<()> {
                     metrics.set_leader(leader);
                     log!(info, "controller lease changed", leader = leader);
                 }
-                result = lead(&client, &stores, &settings, &metrics, rx.clone()), if leader => return result,
+                result = lead(&client, &stores, &settings, &metrics, rx.clone(), &authority), if leader => return result,
             }
         }
     };
@@ -82,19 +84,17 @@ async fn lead(
     settings: &Settings,
     metrics: &ControlMetrics,
     changes: watch::Receiver<()>,
+    authority: &Authority,
 ) -> anyhow::Result<()> {
     stores.wait_until_ready().await?;
     let ip: IpAddr = std::env::var("POD_IP")
         .context("missing controller pod IP")?
         .parse()?;
     let listener = TcpListener::bind(("::", PORT)).await?;
-    loop {
-        let hub = Hub::new(SocketAddr::new(ip, PORT))?;
-        tokio::select! {
-            result = hub.serve(&listener) => return result,
-            result = reconcile(client, stores, settings, metrics, changes.clone(), &hub) => return result,
-            _ = tokio::time::sleep(Duration::from_secs(12 * 3600)) => {}
-        }
+    let hub = Hub::new(SocketAddr::new(ip, PORT), authority);
+    tokio::select! {
+        result = hub.serve(&listener) => result,
+        result = reconcile(client, stores, settings, metrics, changes, &hub) => result,
     }
 }
 
@@ -121,7 +121,7 @@ async fn reconcile(
     settings: &Settings,
     metrics: &ControlMetrics,
     mut changes: watch::Receiver<()>,
-    hub: &Hub,
+    hub: &Hub<'_>,
 ) -> anyhow::Result<()> {
     let mut applied = Applied::default();
     let mut previous = None;

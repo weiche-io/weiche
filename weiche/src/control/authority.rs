@@ -87,7 +87,7 @@ impl Credential {
 }
 
 impl Authority {
-    /// load both controller credentials from the pod volume.
+    /// load both controller credentials before entering the election.
     pub fn load() -> anyhow::Result<Self> {
         let mut ca = parameters("weiche controller authority");
         ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));

@@ -128,8 +128,9 @@ pub async fn run(
             }
             _ = readiness.expired() => None,
             _ = &mut stale, if desired.is_some() => {
-                log!(warn, "controller unavailable, withdrawing expired snapshot");
-                Some(Update::Withdraw)
+                // withdraw readiness and drain the workers before kubelet restarts us.
+                log!(warn, "controller unavailable, shutting down with expired snapshot");
+                break;
             }
             next = incoming.recv() => {
                 stale.as_mut().reset(Instant::now() + MAX_STALE);
