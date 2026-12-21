@@ -182,13 +182,12 @@ impl Body for Upload {
         self.first.is_none() && self.receiving.is_none()
     }
 
-    /// advertise only a length the consumer can use to terminate the upload.
+    /// report remaining DATA bytes independently of trailers and stream completion.
     fn size_hint(&self) -> SizeHint {
-        let Some(stream) = &self.receiving else { return SizeHint::default() };
+        let Some(stream) = &self.receiving else { return SizeHint::with_exact(0) };
         let size = match &stream.delivery {
-            Delivery::Streaming => None,
-            Delivery::Fixed => stream.data.as_ref().and_then(ContentLength::remaining),
             Delivery::Last(data) => Some(data.len() as u64),
+            _ => stream.data.as_ref().and_then(ContentLength::remaining),
         };
         size.map(SizeHint::with_exact).unwrap_or_default()
     }

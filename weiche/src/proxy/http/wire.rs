@@ -256,8 +256,7 @@ pub fn prepare_upload(
     let headers = &mut head.headers;
     let trailers = headers.contains_key(header::TRAILER);
     if let RequestBody::Http3(upload) = &mut body {
-        let fixed = http1 && !trailers && headers.contains_key(header::CONTENT_LENGTH);
-        upload.start(fixed).map_err(ProxyError::Upload)?;
+        upload.start(http1 && !trailers).map_err(ProxyError::Upload)?;
     }
     if !http1 {
         return Ok(Request::from_parts(head, body));
@@ -275,7 +274,7 @@ pub fn prepare_upload(
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
     } else if !trailers && let Some(length @ 1..) = body.size_hint().exact() {
-        // only the body can supply a trustworthy length after header filters.
+        // prefer the known body length even if a filter removed the field (RFC 9112 §6.3).
         headers.remove(header::TRANSFER_ENCODING);
         headers.insert(header::CONTENT_LENGTH, length.into());
     } else {

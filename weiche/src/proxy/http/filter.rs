@@ -17,6 +17,13 @@ use std::net::SocketAddr;
 pub fn modify(headers: &mut HeaderMap, changes: &[HeaderChange]) {
     for change in changes {
         match change {
+            // filters do not change the payload. only the codec can supply its
+            // length, including on hops without transfer coding (RFC 9110 §8.6).
+            HeaderChange::Set(k, _) | HeaderChange::Add(k, _)
+                if k == header::CONTENT_LENGTH =>
+            {
+                continue;
+            }
             HeaderChange::Remove(k) => {
                 headers.remove(k);
             }
