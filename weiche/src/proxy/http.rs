@@ -3,6 +3,7 @@ pub mod access;
 mod body;
 mod cors;
 mod filter;
+pub mod h2;
 mod hops;
 mod replay;
 mod retry;

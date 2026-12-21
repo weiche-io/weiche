@@ -4,6 +4,7 @@ use super::super::{
     up::{PooledBody, TimedBody},
 };
 use super::{
+    h2::Receive,
     replay::{Buffered, Recording},
     upload::Upload,
 };
@@ -31,14 +32,14 @@ pub enum RequestBody {
 /// transport codecs validate their own DATA and trailing fields.
 pub enum Source {
     /// HTTP/2 receive stream.
-    Http2(Incoming),
+    Http2(Receive),
     /// HTTP/3 receive stream.
     Http3(h3::Upload),
 }
 
 impl RequestBody {
-    /// keep HTTP/1 reads lazy so hyper can issue 100 Continue on demand.
-    pub fn http2(body: Incoming) -> Self {
+    /// expose validated HTTP/2 frames to the framing adapter.
+    pub fn http2(body: Receive) -> Self {
         Self::Stream(Upload::new(Source::Http2(body)))
     }
 

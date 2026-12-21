@@ -1,6 +1,5 @@
 //! serve downstream HTTP/1 and HTTP/2 connections on their owning runtime.
 use super::super::super::log;
-use super::super::driver::Driver;
 use super::super::{
     super::ir::{Binding, Listener, ServerTls},
     admission::Permit,
@@ -11,43 +10,58 @@ use super::super::{
     up::Tunnel,
     worker::{HttpListener, Task, Worker},
 };
-use super::{ProxyService, RequestBody, access::Access, timing::MeasuredBody};
-use futures::{FutureExt, stream};
+use super::{
+    ProxyService, RequestBody,
+    access::Access,
+    h2::{Receive, send},
+    timing::MeasuredBody,
+    wire::continue_response,
+};
+use bytes::Bytes;
+use futures::{
+    FutureExt, StreamExt, TryFutureExt,
+    future::{Fuse, FusedFuture},
+    stream,
+};
+use h2::{
+    RecvStream,
+    server::{Builder, SendResponse},
+};
+use http::{Request, Response};
+use hyper::body::Body;
 use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::server::conn::auto::Builder;
-use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
-use stellio::{self as runtime, net::TcpStream, time::timeout};
+use hyper_util::rt::TokioIo;
+use std::{future::poll_fn, io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
+use stellio::{
+    self as runtime,
+    net::TcpStream,
+    time::{timeout, timeout_at},
+};
 use tokio::sync::watch;
 
 /// downstream HTTP/1 and HTTP/2 server configured for one worker.
 pub struct Server {
     /// worker-local routes and connection pools.
     pub service: Rc<ProxyService>,
-    /// strict HTTP/1 server for a TLS connection negotiated with ALPN.
+    /// HTTP/1 server with upgrade support.
     http1: http1::Builder,
-    /// cleartext protocol detection and HTTP/2 configuration.
-    builder: Builder<Driver>,
+    /// HTTP/2 server with per-stream informational responses.
+    http2: Builder,
 }
 
 impl Server {
     /// configure protocol limits on cleartext and ALPN-selected servers.
     pub fn new(service: ProxyService, config: &RuntimeConfig) -> Self {
-        let mut builder = Builder::new(Driver);
-        builder
-            .http1()
-            .max_headers(config.http_max_headers)
-            .max_buf_size(config.http_max_buffer);
-        builder
-            .http2()
-            .timer(Driver)
+        let mut http2 = Builder::new();
+        http2
             .max_concurrent_streams(config.http2_max_concurrent_streams)
-            .max_send_buf_size(config.http_max_buffer)
+            .max_send_buffer_size(config.http_max_buffer)
             .max_header_list_size(config.http_max_buffer as u32);
         let mut http1 = http1::Builder::new();
         http1
             .max_headers(config.http_max_headers)
             .max_buf_size(config.http_max_buffer);
-        Self { http1, service: Rc::new(service), builder }
+        Self { http1, service: Rc::new(service), http2 }
     }
 }
 
@@ -137,9 +151,16 @@ impl Worker {
                 },
             };
             let h2 = stream.negotiated_alpn() == Some(b"h2");
-            (Io::tls(stream), Some(h2), Some(selected))
+            (Io::tls(stream), h2, Some(selected))
         } else {
-            (Io::downstream(stream), None, None)
+            let h2 = tokio::select! {
+                _ = shutdown.changed() => return,
+                result = tcp::http2(&stream) => match result {
+                    Ok(h2) => h2,
+                    Err(_) => return,
+                },
+            };
+            (Io::downstream(stream), h2, None)
         };
         drop(certs);
         let drain = self.runtime.connection_drain_timeout;
@@ -149,6 +170,21 @@ impl Worker {
             shutdown: shutdown.clone(),
             drain,
         });
+        if h2 {
+            if let Err(error) = self
+                .server
+                .serve_http2(stream, &listener, peer, &owner, shutdown)
+                .await
+            {
+                log!(
+                    debug,
+                    "http/2 connection ended",
+                    peer = peer.to_string(),
+                    error = error.to_string()
+                );
+            }
+            return;
+        }
         let service = service_fn(|request| {
             let version = request.version();
             let metric = self.server.service.measure(version);
@@ -162,11 +198,7 @@ impl Worker {
                         &listener,
                         owner.tls_listener.as_deref(),
                         peer,
-                        request.map(if version == http::Version::HTTP_2 {
-                            RequestBody::http2
-                        } else {
-                            RequestBody::Incoming
-                        }),
+                        request.map(RequestBody::Incoming),
                         access.as_mut(),
                     )
                     .await?;
@@ -179,36 +211,107 @@ impl Worker {
                 Ok::<_, io::Error>(MeasuredBody::wrap(exchange.response, metric))
             }
         });
-        /// drive each hyper connection type through the same graceful shutdown path.
-        macro_rules! serve {
-            ($connection:expr) => {{
-                let mut connection = std::pin::pin!($connection);
+        let mut connection = std::pin::pin!(
+            self.server.http1.serve_connection(stream, service).with_upgrades()
+        );
+        tokio::select! {
+            result = &mut connection => {
+                if let Err(error) = result {
+                    log!(debug, "http connection ended", peer = peer.to_string(), error = error.to_string());
+                }
+            }
+            _ = shutdown.changed() => {
+                connection.as_mut().graceful_shutdown();
+                let _ = timeout(drain, connection).await;
+            }
+        }
+    }
+}
+
+impl Server {
+    /// keep polling the connection while individual streams wait for capacity.
+    async fn serve_http2(
+        &self,
+        io: Io,
+        listener: &Binding,
+        peer: SocketAddr,
+        owner: &Owner,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let mut connection = tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            result = self.http2.handshake(TokioIo::new(io)) => result?,
+        };
+        let mut streams = stream::FuturesUnordered::new();
+        let mut cutoff = std::pin::pin!(Fuse::terminated());
+        loop {
+            tokio::select! {
+                _ = shutdown.changed(), if cutoff.is_terminated() => {
+                    connection.graceful_shutdown();
+                    cutoff.as_mut().set(runtime::time::sleep(owner.drain).fuse());
+                }
+                _ = &mut cutoff => return Ok(()),
+                Some(()) = streams.next(), if !streams.is_empty() => {},
+                next = connection.accept() => {
+                    let Some((request, respond)) = next.transpose()? else { return Ok(()) };
+                    streams.push(self.request_http2(listener, peer, owner, request, respond).unwrap_or_else(move |error| {
+                        log!(debug, "http/2 stream ended", peer = peer.to_string(), error = error.to_string());
+                    }));
+                }
+            }
+        }
+    }
+
+    /// cancel routing on peer reset and keep the stream budget through delivery.
+    async fn request_http2(
+        &self,
+        listener: &Binding,
+        peer: SocketAddr,
+        owner: &Owner,
+        request: Request<RecvStream>,
+        mut respond: SendResponse<Bytes>,
+    ) -> anyhow::Result<()> {
+        let metric = self.service.measure(request.version());
+        let mut access = Access::start(peer, &request);
+        let (mut head, stream) = request.into_parts();
+        let body = Receive::new(stream, &mut head.headers);
+        let request = Request::from_parts(head, RequestBody::http2(body));
+        let mut interim = continue_response(&request);
+        let exchange = {
+            let mut route = std::pin::pin!(self.service.call(
+                listener,
+                owner.tls_listener.as_deref(),
+                peer,
+                request,
+                access.as_mut()
+            ));
+            loop {
                 tokio::select! {
-                    result = &mut connection => {
-                        if let Err(error) = result {
-                            log!(debug, "http connection ended", peer = peer.to_string(), error = error.to_string());
-                        }
-                    }
-                    _ = shutdown.changed() => {
-                        connection.as_mut().graceful_shutdown();
-                        let _ = timeout(drain, connection).await;
+                    biased;
+                    _ = poll_fn(|cx| respond.poll_reset(cx)) => return Ok(()),
+                    result = &mut route => break result?,
+                    Some(response) = std::future::ready(interim.take()), if interim.is_some() => {
+                        respond.send_informational(response)?;
                     }
                 }
-            }};
+            }
+        };
+        let status = exchange.response.status();
+        if let Some(access) = access {
+            access.responded(status);
         }
-        let server = &self.server;
-        match h2 {
-            Some(true) => {
-                let builder = server.builder.clone().http2_only();
-                serve!(builder.serve_connection(stream, service));
-            }
-            Some(false) => {
-                serve!(server.http1.serve_connection(stream, service).with_upgrades())
-            }
-            None => {
-                serve!(server.builder.serve_connection_with_upgrades(stream, service))
-            }
+        let (head, body) = exchange.response.into_parts();
+        let empty = body.is_end_stream();
+        let tx = respond.send_response(Response::from_parts(head, ()), empty)?;
+        if !empty {
+            let write = send(tx, body);
+            match exchange.deadline {
+                Some(end) => timeout_at(end, write).await?,
+                None => write.await,
+            }?;
         }
+        metric.finish(status);
+        Ok(())
     }
 }
 
