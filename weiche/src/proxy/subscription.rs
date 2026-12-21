@@ -1,0 +1,70 @@
+//! follow one leader stream, reloading the mounted identity on every reconnect.
+use super::super::{
+    distribution::{self, HEARTBEAT, Identity, MAX_SNAPSHOT, REVOKED, Snapshot},
+    ir::digest,
+    log,
+};
+use std::time::Duration;
+use tokio::{
+    sync::{mpsc, watch},
+    time::{sleep, timeout},
+};
+
+/// a live stream renews a cached snapshot without retransmitting it.
+pub enum Update {
+    Snapshot(String, Box<Snapshot>),
+    Heartbeat,
+    Withdraw,
+}
+
+/// keep I/O and retries independent of worker readiness and shutdown.
+pub async fn follow(
+    uid: &str,
+    pod: &str,
+    updates: mpsc::Sender<Update>,
+    mut ack: watch::Receiver<Option<String>>,
+) {
+    loop {
+        if let Err(error) = session(uid, pod, &updates, &mut ack).await {
+            log!(warn, "controller disconnected", error = error.to_string());
+        }
+        // stagger reconnects when a leader change refreshes every projected identity.
+        sleep(Duration::from_millis(fastrand::u64(1000..3000))).await;
+    }
+}
+
+async fn session(
+    uid: &str,
+    pod: &str,
+    updates: &mpsc::Sender<Update>,
+    ack: &mut watch::Receiver<Option<String>>,
+) -> anyhow::Result<()> {
+    let mut stream = timeout(Duration::from_secs(5), Identity::connect(uid)).await??;
+    distribution::write(&mut stream, pod.as_bytes()).await?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let receive = async {
+        loop {
+            let bytes = distribution::read(&mut reader, MAX_SNAPSHOT).await?;
+            let next = match bytes.as_slice() {
+                [] => Update::Heartbeat,
+                REVOKED => Update::Withdraw,
+                _ => Update::Snapshot(
+                    digest::version(&bytes),
+                    rmp_serde::from_slice(&bytes)?,
+                ),
+            };
+            updates.send(next).await?;
+        }
+    };
+    let send = async {
+        loop {
+            let current = ack.borrow_and_update().clone().unwrap_or_default();
+            distribution::write(&mut writer, current.as_bytes()).await?;
+            tokio::select! {
+                changed = ack.changed() => changed?,
+                _ = sleep(HEARTBEAT) => {}
+            }
+        }
+    };
+    tokio::select! { result = receive => result, result = send => result }
+}

@@ -5,6 +5,7 @@ mod driver;
 pub mod http;
 mod io;
 pub mod net;
+mod subscription;
 mod up;
 mod watch;
 mod worker;
