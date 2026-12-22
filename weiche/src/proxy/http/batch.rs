@@ -1,5 +1,5 @@
 //! retain one codec batch across TCP completions and TLS backpressure.
-use super::super::{super::traffic::Event, io::Io};
+use super::super::{super::traffic::Event, io::Writer};
 use bytes::Bytes;
 use std::{
     io, mem,
@@ -34,10 +34,10 @@ impl Batch {
     pub fn poll_write(
         &mut self,
         cx: &mut Context<'_>,
-        io: &mut Io,
+        writer: &Writer,
     ) -> Poll<io::Result<()>> {
-        let tls = match io {
-            Io::Plain(_, socket, flow, _) => {
+        let mut tls = match writer {
+            Writer::Plain(socket, flow) => {
                 let (request, reported) = self.sending.get_or_insert_with(|| {
                     (socket.send_vectored(mem::take(&mut self.queue)), 0)
                 });
@@ -52,7 +52,7 @@ impl Batch {
                 self.sending = None;
                 return Poll::Ready(result.map(drop));
             }
-            Io::Tls(tls) => tls,
+            Writer::Tls(tls) => tls.borrow_mut(),
         };
         if !self.flushing {
             self.queue.prepare();

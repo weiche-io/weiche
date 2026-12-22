@@ -1,6 +1,6 @@
 //! drive an HTTP/1 request and response concurrently on one connection.
 use super::{
-    super::wire::decoded, Incoming, Io, Socket, State, WriteFailure, normalize_length,
+    super::wire::decoded, Incoming, Input, Socket, WriteFailure, Writer, normalize_length,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use futures::future::LocalBoxFuture;
@@ -44,19 +44,18 @@ impl Socket {
             &mut buf,
         )?;
         let method = head.method.clone();
-        let mut bytes = buf.freeze();
-        // once submitted, cancellation can race a successful write. restore the
-        // original request only if TCP or rustls accepted no bytes.
-        let mut first = None;
-        let encrypted = matches!(self.0.borrow().io, Io::Tls(_));
-        let result = poll_fn(|cx| match &mut self.0.borrow_mut().io {
-            Io::Plain(_, socket, ..) => {
-                let send = first.get_or_insert_with(|| socket.send(bytes.clone()));
-                std::pin::Pin::new(send).poll(cx).map(|completion| completion.0)
+        // only the first send can prove that a stale connection accepted no bytes.
+        let bytes = buf.freeze();
+        let stellio::net::BufResult(result, mut bytes) = match &*self.writer {
+            Writer::Plain(writer, _) => writer.send(bytes).await,
+            Writer::Tls(tls) => {
+                let result = poll_fn(|cx| {
+                    tls.borrow_mut().write_plaintext(cx, &[IoSlice::new(&bytes)])
+                })
+                .await;
+                stellio::net::BufResult(result, bytes)
             }
-            Io::Tls(tls) => tls.write_plaintext(cx, &[IoSlice::new(&bytes)]),
-        })
-        .await;
+        };
         let n = match result {
             Ok(n) if n > 0 => n,
             unsent => {
@@ -68,7 +67,7 @@ impl Socket {
             }
         };
         bytes.advance(n);
-        if !bytes.is_empty() || encrypted {
+        if !bytes.is_empty() || matches!(&*self.writer, Writer::Tls(_)) {
             // rustls may have accepted the entire head into its record queue.
             self.write_bytes(bytes).await?;
         }
@@ -120,7 +119,7 @@ impl Socket {
     async fn response(&self, method: &Method, persist: bool) -> anyhow::Result<Reply> {
         loop {
             let parsed = {
-                let State { buf, limits, .. } = &mut *self.0.borrow_mut();
+                let Input { buf, limits, .. } = &mut *self.input.borrow_mut();
                 proto::parse_response_head(buf, limits, method)?
             };
             let Some(mut head) = parsed else {

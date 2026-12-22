@@ -9,11 +9,14 @@ pub use tls::TlsIo;
 use super::super::traffic::{Event, Flow, Protocol};
 use bytes::BytesMut;
 use std::{
+    cell::RefCell,
+    future::poll_fn,
     io,
     pin::Pin,
+    rc::Rc,
     task::{Context, Poll, ready},
 };
-use stellio::net::{BufResult, Reader, Recv, TcpStream, Writer};
+use stellio::net::{self, BufResult, Recv, TcpStream};
 
 /// outstanding receive retained across protocol events, timeouts and writer wakes.
 #[derive(Default)]
@@ -25,7 +28,7 @@ impl Receiver {
     fn receive(
         &mut self,
         cx: &mut Context<'_>,
-        socket: &Reader,
+        socket: &net::Reader,
         buf: &mut BytesMut,
         window: usize,
     ) -> Poll<io::Result<usize>> {
@@ -40,12 +43,24 @@ impl Receiver {
     }
 }
 
-/// worker-local HTTP transport covering plain TCP and encrypted records.
-pub enum Io {
-    /// cleartext socket with optional downstream accounting and a live receive.
-    Plain(Reader, Writer, Flow, Receiver),
-    /// rustls session with independent ciphertext operations.
-    Tls(Box<TlsIo>),
+/// only encrypted directions share mutable state, since a read can emit records.
+pub struct Io {
+    /// receive window and any pending operation.
+    pub reader: Reader,
+    /// one independent output direction.
+    pub writer: Writer,
+}
+
+/// a codec keeps its receive across idle watches and exchange boundaries.
+pub enum Reader {
+    Plain(net::Reader, Flow, Receiver),
+    Tls(Rc<RefCell<TlsIo>>),
+}
+
+/// each HTTP encoder owns its pending batch separately.
+pub enum Writer {
+    Plain(net::Writer, Flow),
+    Tls(Rc<RefCell<TlsIo>>),
 }
 
 impl Io {
@@ -61,14 +76,23 @@ impl Io {
 
     fn tcp(stream: TcpStream, flow: Flow) -> Self {
         let (reader, writer) = stream.into_split();
-        Self::Plain(reader, writer, flow, Receiver::default())
+        Self {
+            reader: Reader::Plain(reader, flow.clone(), Receiver::default()),
+            writer: Writer::Plain(writer, flow),
+        }
     }
 
     /// retain handshake read-ahead for the HTTP codec.
     pub fn tls(stream: TlsIo) -> Self {
-        Self::Tls(Box::new(stream))
+        let tls = Rc::new(RefCell::new(stream));
+        Self {
+            reader: Reader::Tls(tls.clone()),
+            writer: Writer::Tls(tls),
+        }
     }
+}
 
+impl Reader {
     /// append a completed receive or buffered TLS plaintext to the codec window.
     pub fn receive(
         &mut self,
@@ -77,32 +101,35 @@ impl Io {
         window: usize,
     ) -> Poll<io::Result<usize>> {
         match self {
-            Self::Tls(tls) => tls.plaintext(cx, buf, window),
-            Self::Plain(socket, _, flow, rx) => {
+            Self::Tls(tls) => tls.borrow_mut().plaintext(cx, buf, window),
+            Self::Plain(socket, flow, rx) => {
                 let n = ready!(rx.receive(cx, socket, buf, window))?;
                 flow.read(n);
                 Poll::Ready(Ok(n))
             }
         }
     }
+}
 
-    /// drain close_notify before handing the caller an independent FIN operation.
-    pub fn finish(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<impl Future<Output = io::Result<()>> + use<>>> {
-        let (socket, flow) = match self {
-            Self::Tls(tls) => (ready!(tls.close_notify(cx))?, Flow::default()),
-            Self::Plain(_, socket, flow, _) => (&*socket, flow.clone()),
-        };
-        let shutdown = socket.shutdown();
-        Poll::Ready(Ok(async move {
-            match shutdown.await {
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
-                result => result?,
+impl Writer {
+    /// flush close_notify before submitting FIN without borrowing the TLS session.
+    pub async fn shutdown(&self) -> io::Result<()> {
+        let shutdown = match self {
+            Self::Tls(tls) => {
+                poll_fn(|cx| {
+                    tls.borrow_mut().close_notify(cx).map_ok(|writer| writer.shutdown())
+                })
+                .await?
             }
+            Self::Plain(writer, _) => writer.shutdown(),
+        };
+        match shutdown.await {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
+            result => result?,
+        }
+        if let Self::Plain(_, flow) = self {
             flow.record(Event::DownEof, 0);
-            Ok(())
-        }))
+        }
+        Ok(())
     }
 }

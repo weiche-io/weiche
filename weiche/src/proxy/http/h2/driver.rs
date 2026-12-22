@@ -100,12 +100,12 @@ impl<S: Side> Driver<S> {
                 }
                 result = poll_fn(|cx| {
                     if !self.output.is_empty()
-                        && let Poll::Ready(result) = self.output.poll_write(cx, &mut self.io)
+                        && let Poll::Ready(result) = self.output.poll_write(cx, &self.io.writer)
                     {
                         return Poll::Ready(result.map(|()| Progress::Flushed));
                     }
                     if read {
-                        return self.io.receive(cx, &mut self.input, 16 * 1024).map_ok(Progress::Received);
+                        return self.io.reader.receive(cx, &mut self.input, 16 * 1024).map_ok(Progress::Received);
                     }
                     Poll::<io::Result<Progress>>::Pending
                 }) => match result? {

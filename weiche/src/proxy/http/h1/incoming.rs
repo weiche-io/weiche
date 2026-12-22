@@ -1,5 +1,5 @@
 //! stream HTTP/1 data and trailers directly from the connection buffer.
-use super::{Socket, State};
+use super::{Input, Socket};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use http_kit_h1::proto::{BodyDecoder, BodyKind, Decoded};
@@ -19,12 +19,12 @@ impl Socket {
     pub fn incoming(&self, kind: BodyKind) -> Incoming {
         let decoder = BodyDecoder::new(kind);
         let socket = (!decoder.is_done()).then(|| self.clone());
-        self.0.borrow_mut().decoder = decoder;
+        self.input.borrow_mut().decoder = decoder;
         Incoming { socket, fixed: matches!(kind, BodyKind::Length(_)) }
     }
 }
 
-impl State {
+impl Input {
     /// drive the decoder until it emits a frame or needs another receive completion.
     fn poll_decode(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Decoded>> {
         loop {
@@ -55,7 +55,7 @@ impl Body for Incoming {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let Some(socket) = &self.socket else { return Poll::Ready(None) };
-        let result = ready!(socket.0.borrow_mut().poll_decode(cx));
+        let result = ready!(socket.input.borrow_mut().poll_decode(cx));
         if result.is_err() || socket.finished() {
             self.socket = None;
         }
@@ -75,7 +75,7 @@ impl Body for Incoming {
         match &self.socket {
             None => SizeHint::with_exact(0),
             Some(socket) if self.fixed => SizeHint::with_exact(
-                socket.0.borrow().decoder.raw_run().expect("fixed body"),
+                socket.input.borrow().decoder.raw_run().expect("fixed body"),
             ),
             Some(_) => SizeHint::default(),
         }

@@ -3,7 +3,10 @@ mod client;
 mod incoming;
 
 use super::{
-    super::{config::RuntimeConfig, io::Io},
+    super::{
+        config::RuntimeConfig,
+        io::{Io, Reader, Writer},
+    },
     batch::Batch,
 };
 use anyhow::Context as _;
@@ -60,36 +63,44 @@ impl std::fmt::Display for WriteFailure {
 
 /// one reader and one writer can make progress independently on a duplex exchange.
 #[derive(Clone)]
-pub struct Socket(Rc<RefCell<State>>);
+pub struct Socket {
+    /// input shared with the current message body.
+    input: Rc<RefCell<Input>>,
+    /// output can outlive the request head during a duplex upload.
+    writer: Rc<Writer>,
+}
 
 /// preserve read-ahead across message boundaries and protocol switches.
-struct State {
-    io: Io,
+struct Input {
+    reader: Reader,
     buf: BytesMut,
     limits: Limits,
     decoder: BodyDecoder,
 }
 
-impl State {
+impl Input {
     /// read into the codec's buffer without holding a borrow across a yield.
     fn poll_more(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        self.io.receive(cx, &mut self.buf, 8192)
+        self.reader.receive(cx, &mut self.buf, 8192)
     }
 }
 
 impl Socket {
     pub fn new(io: Io, limits: Limits) -> Self {
-        Self(Rc::new(RefCell::new(State {
-            io,
-            buf: BytesMut::new(),
-            limits,
-            decoder: BodyDecoder::new(BodyKind::Empty),
-        })))
+        Self {
+            input: Rc::new(RefCell::new(Input {
+                reader: io.reader,
+                buf: BytesMut::new(),
+                limits,
+                decoder: BodyDecoder::new(BodyKind::Empty),
+            })),
+            writer: Rc::new(io.writer),
+        }
     }
 
     /// a dropped, partially consumed message cannot be followed by another head.
     pub fn finished(&self) -> bool {
-        self.0.borrow().decoder.is_done()
+        self.input.borrow().decoder.is_done()
     }
 
     /// wait for the first byte of a message, including pipelined data.
@@ -99,7 +110,7 @@ impl Socket {
 
     /// transfer the existing receive to an idle watcher or the next exchange.
     pub fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.input.borrow_mut();
         if !state.buf.is_empty() {
             return Poll::Ready(Ok(true));
         }
@@ -107,7 +118,7 @@ impl Socket {
     }
 
     async fn more(&self) -> io::Result<usize> {
-        poll_fn(|cx| self.0.borrow_mut().poll_more(cx)).await
+        poll_fn(|cx| self.input.borrow_mut().poll_more(cx)).await
     }
 
     /// stage teardown after an early reply (RFC 9112 §9.6). dropping a TCP
@@ -115,9 +126,9 @@ impl Socket {
     /// receives the response. never compete with a live body for reads.
     pub async fn close(mut self) -> io::Result<()> {
         self.shutdown().await?;
-        if !self.finished() && Rc::get_mut(&mut self.0).is_some() {
+        if !self.finished() && Rc::get_mut(&mut self.input).is_some() {
             loop {
-                self.0.borrow_mut().buf.clear();
+                self.input.borrow_mut().buf.clear();
                 if self.more().await? == 0 {
                     break;
                 }
@@ -132,7 +143,7 @@ impl Socket {
     ) -> io::Result<Option<(RequestInfo, Request<Incoming>)>> {
         loop {
             let parsed = {
-                let State { buf, limits, .. } = &mut *self.0.borrow_mut();
+                let Input { buf, limits, .. } = &mut *self.input.borrow_mut();
                 proto::parse_request_head(buf, limits)
             };
             match parsed {
@@ -142,7 +153,7 @@ impl Socket {
                     let body = self.incoming(head.body);
                     if head.expect_continue
                         && !body.is_end_stream()
-                        && self.0.borrow().buf.is_empty()
+                        && self.input.borrow().buf.is_empty()
                     {
                         self.write_bytes(Bytes::from_static(
                             b"HTTP/1.1 100 Continue\r\n\r\n",
@@ -243,7 +254,7 @@ impl Socket {
 
     /// keep the connection borrow local to a single poll during duplex uploads.
     async fn write_batch(&self, batch: &mut Batch) -> io::Result<()> {
-        poll_fn(|cx| batch.poll_write(cx, &mut self.0.borrow_mut().io)).await
+        poll_fn(|cx| batch.poll_write(cx, &self.writer)).await
     }
 
     /// complete one encoded head or one block of upgraded protocol data.
@@ -255,14 +266,13 @@ impl Socket {
 
     /// finish pending records before submitting FIN without a live state borrow.
     async fn shutdown(&self) -> io::Result<()> {
-        let fin = poll_fn(|cx| self.0.borrow_mut().io.finish(cx)).await?;
-        fin.await
+        self.writer.shutdown().await
     }
 
     /// forward read-ahead first and propagate the source FIN in this direction.
     pub async fn forward(&self, destination: &Self) -> io::Result<()> {
         while self.readable().await? {
-            let bytes = self.0.borrow_mut().buf.split().freeze();
+            let bytes = self.input.borrow_mut().buf.split().freeze();
             destination.write_bytes(bytes).await?;
         }
         destination.shutdown().await
