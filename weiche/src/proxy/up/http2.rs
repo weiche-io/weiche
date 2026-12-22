@@ -171,15 +171,14 @@ impl Http2Lease {
         pending: &mut Option<Request<RequestBody>>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
-        let (stream, body) = self.connection.transport.sender.open(pending)?;
-        let mut response = std::pin::pin!(stream.receive());
+        let (sender, reader, body) = self.connection.transport.sender.open(pending)?;
+        let mut response = std::pin::pin!(reader.response());
         let mut writer = None;
         let response = if body.is_end_stream() {
             response.await?
         } else {
             // admission already times this entire attempt through response
             // headers. keep the upload here until the two halves diverge.
-            let sender = stream.clone();
             let mut upload = Box::pin(async move { sender.send(body).await });
             tokio::select! {
                 biased;

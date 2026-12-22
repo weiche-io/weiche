@@ -16,11 +16,11 @@ use http_kit_h2::{
     proto::{ClientSide, ProtoConn, ProtoEvent, ServerSide},
 };
 use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll, time::Instant};
-use stream::Stream;
+use stream::{Stream, Writer};
 
 pub type Receive = stream::Receive<ServerSide>;
 pub type Incoming = stream::Receive<ClientSide>;
-pub type Respond = Rc<Stream<ServerSide>>;
+pub type Respond = Writer<ServerSide>;
 
 /// published only after the peer grants the first stream.
 pub type Client = Rc<Sender>;
@@ -83,10 +83,10 @@ impl Driver<ServerSide> {
                 content_length,
             } = event
             {
-                let stream = Stream::new(&self.connection, stream_id, end_stream);
-                let body =
-                    Receive::new(stream.clone(), &mut parts.headers, content_length);
-                return Ok(Some((Request::from_parts(parts, body), stream)));
+                let (writer, reader) =
+                    Stream::open(&self.connection, stream_id, end_stream);
+                let body = reader.with_headers(&mut parts.headers, content_length);
+                return Ok(Some((Request::from_parts(parts, body), writer)));
             }
             self.connection.dispatch(event);
         }
@@ -94,22 +94,22 @@ impl Driver<ServerSide> {
     }
 }
 
-impl Stream<ServerSide> {
+impl Writer<ServerSide> {
     pub fn inform(&self, response: Response<()>) -> Result<(), Error> {
         let (head, ()) = response.into_parts();
-        self.conn.update(|proto| proto.send_informational(self.id, &head))
+        self.0.conn.update(|proto| proto.send_informational(self.0.id, &head))
     }
 
-    pub async fn respond(&self, response: Response<ResponseBody>) -> anyhow::Result<()> {
+    pub async fn respond(self, response: Response<ResponseBody>) -> anyhow::Result<()> {
         let (head, body) = response.into_parts();
         let empty = body.is_end_stream();
-        self.conn.update(|proto| {
-            proto.send_response(self.id, &head, body.size_hint().exact(), empty, None)
+        self.0.conn.update(|proto| {
+            proto.send_response(self.0.id, &head, body.size_hint().exact(), empty, None)
         })?;
         if !empty {
             self.send(body).await?;
         }
-        self.replied.set(true);
+        self.0.replied.set(true);
         Ok(())
     }
 }
@@ -193,13 +193,16 @@ impl Sender {
     pub fn open(
         &self,
         pending: &mut Option<Request<RequestBody>>,
-    ) -> Result<(Rc<Stream<ClientSide>>, RequestBody), Error> {
+    ) -> Result<(Writer<ClientSide>, Incoming, RequestBody), Error> {
         let (head, body) = pending.take().expect("pending upload").into_parts();
         let result = self.connection.update(|proto| {
             proto.open_request(&head, body.size_hint().exact(), body.is_end_stream())
         });
         match result {
-            Ok(id) => Ok((Stream::new(&self.connection, id, false), body)),
+            Ok(id) => {
+                let (writer, reader) = Stream::open(&self.connection, id, false);
+                Ok((writer, reader, body))
+            }
             Err(error) => {
                 *pending = Some(Request::from_parts(head, body));
                 Err(error)
