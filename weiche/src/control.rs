@@ -167,18 +167,19 @@ where
 {
     let (reader, mut writer) = reflector::store::<K>();
     let previous = reader.clone();
-    let gateway = K::kind(&()) == Gateway::kind(&());
+    let gateway_api = K::group(&()) == Gateway::group(&());
     let stream = watcher::watcher(api, config)
         .default_backoff()
         .filter_map(move |result| {
-            // the Gateway status subresource leaves generation and configuration
-            // metadata intact. still commit its resourceVersion for future patches.
-            let status_only = if gateway
+            // Gateway API status writes advance resourceVersion without changing
+            // the compiler inputs. Service status still drives address discovery.
+            let status_only = if gateway_api
                 && let Ok(watcher::Event::Apply(g)) = &result
                 && let Some(old) = previous.get(&ObjectRef::from_obj(g))
             {
                 let (a, b) = (old.meta(), g.meta());
                 a.uid == b.uid
+                    && b.generation.is_some()
                     && a.generation == b.generation
                     && a.annotations == b.annotations
                     && a.labels == b.labels
