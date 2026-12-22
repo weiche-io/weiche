@@ -11,15 +11,14 @@ use super::super::{
     admission::{Admission, Permit},
     config::{RuntimeConfig, TcpConfig},
     net::route::{StreamRoute, TlsSocket},
-    worker::{Task, Worker},
+    worker::{Drain, Task, Worker},
 };
 pub use super::listen_tcp as listen;
 use bytes::{Bytes, BytesMut};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use rustls::pki_types::DnsName;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use stellio::{
-    TaskGroup, TaskSpawner,
     net::{TcpListener, TcpStream},
     time,
 };
@@ -72,19 +71,22 @@ pub fn serve<T: 'static>(
     let protocol_enabled = worker.proxy_protocol.clone();
     let directory = worker.group.steering.clone();
     let id = worker.id;
-    let retiring = worker.retiring.clone();
     Ok(async move {
-        let connections = TaskGroup::new();
+        let mut connections = FuturesUnordered::new();
         let forward = Rc::new(forward);
-        let result =
-            accept(&admission, socket, &mut routes, |(client, peer), routes, permit| {
+        let result = accept(
+            &admission,
+            socket,
+            &mut routes,
+            &mut connections,
+            |(client, peer), routes, permit| {
                 let routes = routes.clone();
                 let config = config.clone();
                 let forward = forward.clone();
                 let enabled = protocol_enabled.get();
                 let directory = directory.clone();
                 let accepted = std::time::Instant::now();
-                connections.spawn(async move {
+                async move {
                     let Ok(_) =
                         client_addr(&client, peer, enabled, first_byte_timeout).await
                     else {
@@ -99,32 +101,33 @@ pub fn serve<T: 'static>(
                             error = error.to_string()
                         );
                     }
-                });
-            })
-            .await;
-        drain(result, connections, &retiring, config.connection_drain_timeout).await
+                }
+            },
+        )
+        .await;
+        (result, drain(connections, config.connection_drain_timeout))
     }
     .boxed_local())
 }
 
-/// return accept failures immediately for rebind. the worker still owns
-/// the remaining connections and cancels them if its own budget runs out.
-pub async fn drain(
-    result: io::Result<()>,
-    connections: TaskGroup,
-    retiring: &TaskSpawner,
+/// the worker polls this alongside replacement listeners, under its own cutoff.
+pub fn drain<F: Future<Output = ()> + 'static>(
+    mut connections: FuturesUnordered<F>,
     grace: Duration,
-) -> io::Result<()> {
-    let end = std::time::Instant::now() + grace;
-    let wait = async move {
-        let _ = time::timeout_at(end, connections.join()).await;
-    };
-    if result.is_err() {
-        retiring.spawn(wait);
-    } else {
-        wait.await;
+) -> Option<Drain> {
+    if connections.is_empty() {
+        return None;
     }
-    result
+    let end = std::time::Instant::now() + grace;
+    Some(
+        async move {
+            let _ = time::timeout_at(end, async {
+                while connections.next().await.is_some() {}
+            })
+            .await;
+        }
+        .boxed_local(),
+    )
 }
 
 /// linux may surface a pending connection's network error from accept(2).
@@ -148,11 +151,12 @@ fn peer_error(error: &io::Error) -> bool {
 
 /// own the socket only while accepting. a retired listener must leave the
 /// reuseport group before the caller drains its established connections.
-pub async fn accept<T>(
+pub async fn accept<T, F: Future<Output = ()>>(
     admission: &Arc<Admission>,
     listener: TcpListener,
     routes: &mut watch::Receiver<T>,
-    mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit),
+    connections: &mut FuturesUnordered<F>,
+    mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit) -> F,
 ) -> io::Result<()> {
     let mut accepting = std::pin::pin!(listener.accept());
     let mut accepted = 0;
@@ -163,13 +167,14 @@ pub async fn accept<T>(
                 if changed.is_err() { return Ok(()) }
                 continue;
             }
+            Some(()) = connections.next(), if !connections.is_empty() => continue,
             result = &mut accepting => result,
         };
         accepting.set(listener.accept());
         match result {
             Ok(pair) => {
                 if let Some(permit) = admission.acquire() {
-                    admit(pair, routes, permit);
+                    connections.push(admit(pair, routes, permit));
                 }
             }
             // count failed peers against the same fairness budget as new connections.

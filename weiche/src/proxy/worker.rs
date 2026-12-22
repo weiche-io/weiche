@@ -30,8 +30,10 @@ use std::{
 use stellio::time::sleep;
 use tokio::sync::{oneshot, watch};
 
-/// accept or datagram loop driven on the worker that owns its socket.
-pub type Task = LocalBoxFuture<'static, io::Result<()>>;
+/// established connections can outlive the socket that accepted them.
+pub type Drain = LocalBoxFuture<'static, ()>;
+/// report the bind result before waiting for any remaining connections.
+pub type Task = LocalBoxFuture<'static, (io::Result<()>, Option<Drain>)>;
 
 /// identity and reloadable certificate table of a bound HTTP socket.
 pub struct HttpListener {
@@ -67,8 +69,6 @@ pub struct Worker {
     pub admission: Arc<Admission>,
     /// datagram reservations and status reports for the group.
     pub group: Arc<ListenerGroup>,
-    /// failed bindings can drain while a replacement starts immediately.
-    pub retiring: stellio::TaskSpawner,
     /// worker-local HTTP service shared by TCP and QUIC listeners.
     pub server: Server,
 }
@@ -83,7 +83,7 @@ struct Active<L> {
 type Bindings<K, L> = BTreeMap<K, Active<L>>;
 
 /// a completion matters only if its original binding is still active.
-type Serving = FuturesUnordered<LocalBoxFuture<'static, bool>>;
+type Serving = FuturesUnordered<LocalBoxFuture<'static, (bool, Option<Drain>)>>;
 
 /// active bindings and their serving tasks on one worker.
 #[derive(Default)]
@@ -179,6 +179,7 @@ impl Listeners {
                         let admission = worker.admission.clone();
                         let idle = worker.runtime.udp.idle_timeout;
                         udp::serve(Input::new(listener)?, rx, admission, idle)
+                            .map(|result| (result, None))
                             .boxed_local()
                     }
                 };
@@ -253,6 +254,15 @@ impl Listeners {
         )
     }
 
+    /// a failed accept must trigger rebind while old connections still drain.
+    async fn next(&mut self) -> Option<bool> {
+        let (active, drain) = self.serving.next().await?;
+        if let Some(drain) = drain {
+            self.serving.push(drain.map(|()| (false, None)).boxed_local());
+        }
+        Some(active)
+    }
+
     /// withdraw readiness before draining connections and closing upstreams.
     async fn drain(mut self, worker: &Worker) {
         worker.group.report(worker.id, None);
@@ -260,7 +270,7 @@ impl Listeners {
         self.http.clear();
         self.streams.clear();
         self.tls.clear();
-        while self.serving.next().await.is_some() {}
+        while self.next().await.is_some() {}
     }
 }
 
@@ -306,7 +316,10 @@ fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
                     let (done, exited) = oneshot::channel();
                     // retiring a binding drops its receiver before the task drains.
                     serving.push(
-                        task.map(move |result| done.send(result).is_ok()).boxed_local(),
+                        task.map(move |(result, drain)| {
+                            (done.send(result).is_ok(), drain)
+                        })
+                        .boxed_local(),
                     );
                     entry.insert(Active { handle, exited });
                 }
@@ -354,9 +367,7 @@ pub async fn run(
     let snapshot = config.borrow_and_update().clone();
     let service = ProxyService::new(snapshot, &runtime, metrics);
     let server = Server::new(service, &runtime);
-    let retiring = stellio::TaskGroup::new();
     let worker = Rc::new(Worker {
-        retiring: retiring.spawner(),
         id,
         runtime,
         proxy_protocol: Rc::default(),
@@ -381,7 +392,7 @@ pub async fn run(
                 }
                 _ = &mut timer, if retry => break,
                 // an active failure withdraws readiness without bypassing an existing retry.
-                Some(active) = listeners.serving.next(), if !listeners.serving.is_empty() => {
+                Some(active) = listeners.next(), if !listeners.serving.is_empty() => {
                     if active && !retry { break }
                 }
             }
@@ -389,7 +400,6 @@ pub async fn run(
     }
     let end = std::time::Instant::now() + drain;
     let _ = stellio::time::timeout_at(end, listeners.drain(&worker)).await;
-    let _ = stellio::time::timeout_at(end, retiring.join()).await;
     worker.server.service.close();
     // remote admissions have their own source worker enforcing cancellation.
     let _ = stellio::time::timeout_at(end, incoming).await;

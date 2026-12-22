@@ -11,7 +11,7 @@ use super::super::{
 };
 use super::{cid, h3};
 use asyncband::event::ManualResetEvent;
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, channel::mpsc, stream::FuturesUnordered};
 use quinn::{
     Connecting, Endpoint, EndpointConfig, ServerConfig, TransportConfig,
     crypto::rustls::{HandshakeData, QuicServerConfig},
@@ -99,12 +99,12 @@ impl Listener {
             endpoint.cid_generator(move || Box::new(cid::Generator(worker)));
         }
         // the reuseport group owns the bound socket and routes its CIDs to this worker.
-        let drivers = stellio::TaskGroup::new();
+        let (tx, drivers) = mpsc::unbounded();
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint,
             Some(config.clone()),
             datagrams(socket)?,
-            Arc::new(Driver(send_wrapper::SendWrapper::new(drivers.spawner()))),
+            Arc::new(Driver(tx)),
         )?;
         let stop = Rc::new(ManualResetEvent::new());
         let service = worker.server.service.clone();
@@ -112,16 +112,25 @@ impl Listener {
             &binding,
             Some(quic.advertised_port.map_or(binding.port, |port| port.get())),
         );
-        let incoming = Acceptor { endpoint, config, keys, updates, drivers };
-        let task = serve(incoming, worker.clone(), binding.clone(), stop.clone());
+        let incoming = Acceptor { endpoint, config, keys, updates };
+        let serve = serve(incoming, worker.clone(), binding.clone(), stop.clone());
+        // keep polling Quinn through wait_idle. dropping this listener also drops
+        // every driver, including submissions still waiting in the channel.
+        let task = async move {
+            let result = tokio::select! {
+                biased;
+                result = serve => result,
+                () = drivers.for_each_concurrent(None, |driver| driver) =>
+                    Err(io::Error::other("QUIC driver queue closed")),
+            };
+            (result, None)
+        };
         Ok((Self { binding, service, stop }, task.boxed_local()))
     }
 }
 
 /// accept new connections with a consistent TLS configuration across certificate reloads.
 struct Acceptor {
-    /// endpoint and connection drivers share this listener's lifetime.
-    drivers: stellio::TaskGroup,
     /// receives incoming QUIC connections.
     endpoint: Endpoint,
     /// transport and TLS settings for the next handshake.
@@ -139,13 +148,7 @@ async fn serve(
     binding: Rc<Binding>,
     stop: Rc<ManualResetEvent>,
 ) -> io::Result<()> {
-    let Acceptor {
-        endpoint,
-        mut config,
-        mut keys,
-        mut updates,
-        drivers,
-    } = acceptor;
+    let Acceptor { endpoint, mut config, mut keys, mut updates } = acceptor;
     let stopping = stop.wait();
     tokio::pin!(stopping);
     let mut connections = FuturesUnordered::new();
@@ -183,8 +186,6 @@ async fn serve(
     endpoint.close(0x100u32.into(), b"listener removed");
     // the socket keeps the slot until Quinn, recvmsg and writable polls retire.
     let _ = timeout_at(deadline, endpoint.wait_idle()).await;
-    drop(endpoint);
-    drivers.cancel().await;
     Ok(())
 }
 

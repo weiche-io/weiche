@@ -111,32 +111,26 @@ impl Worker {
         let task = async move {
             let (stop, guard) = shutdown::new();
             let guard = guard.into_watch();
-            let connections = runtime::TaskGroup::new();
+            let mut connections = stream::FuturesUnordered::new();
             let result = tcp::accept(
                 &worker.admission,
                 socket,
                 &mut rx,
+                &mut connections,
                 |accepted, certs, permit| {
-                    let connection = worker.clone().serve(
+                    worker.clone().serve(
                         binding.clone(),
                         certs.borrow().clone(),
                         accepted,
                         worker.proxy_protocol.get(),
                         permit,
                         guard.clone(),
-                    );
-                    connections.spawn(connection);
+                    )
                 },
             )
             .await;
             stop.request_shutdown();
-            tcp::drain(
-                result,
-                connections,
-                &worker.retiring,
-                worker.runtime.worker_drain_timeout,
-            )
-            .await
+            (result, tcp::drain(connections, worker.runtime.worker_drain_timeout))
         };
         Ok((http, task.boxed_local()))
     }

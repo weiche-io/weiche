@@ -1,6 +1,9 @@
 //! run Quinn and worker-local timers on the Stellio socket owner.
 use super::net::{BoundUdp, datagram::Input};
-use futures::future::LocalBoxFuture;
+use futures::{
+    channel::mpsc::UnboundedSender,
+    future::{BoxFuture, LocalBoxFuture},
+};
 use quinn::{
     AsyncTimer, AsyncUdpSocket, UdpPoller,
     udp::{EcnCodepoint, RecvMeta, Transmit, UdpSocketState},
@@ -15,10 +18,10 @@ use std::{
     task::{Context, Poll, ready},
     time::Instant,
 };
-use stellio::{TaskSpawner, net::PollSocket, time::sleep_until};
+use stellio::{net::PollSocket, time::sleep_until};
 
-/// protocol executors are created and driven exclusively on the owning worker.
-pub struct Driver(pub SendWrapper<TaskSpawner>);
+/// Quinn submits drivers to the listener that owns the endpoint.
+pub struct Driver(pub UnboundedSender<BoxFuture<'static, ()>>);
 
 impl fmt::Debug for Driver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,8 +69,8 @@ impl quinn::Runtime for Driver {
     }
 
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        // endpoint retirement closes admission even if Quinn retains the adapter.
-        self.0.spawn(future);
+        // a late callback drops its future when the listener has already exited.
+        let _ = self.0.unbounded_send(future);
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {

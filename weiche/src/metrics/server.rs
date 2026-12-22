@@ -5,6 +5,7 @@ use super::super::{
 };
 use anyhow::Context as _;
 use bytes::Bytes;
+use futures::{StreamExt, stream};
 use http::{Method, Response, StatusCode, header};
 use http_body_util::Full;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -13,13 +14,12 @@ use std::{
     io,
     mem::DropGuard,
     net::SocketAddr,
-    rc::Rc,
     sync::mpsc,
     thread,
     time::Duration,
 };
 use stellio::{
-    Runtime, TaskGroup,
+    Runtime,
     net::TcpListener,
     time::{sleep, timeout},
 };
@@ -131,26 +131,26 @@ pub fn start(
 
 /// accept scrapes on Stellio and reuse the proxy's plain HTTP transport.
 async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
-    let render = Rc::new(render);
-    let scrapes = TaskGroup::new();
-    loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => Io::plain(stream),
-            Err(error) => {
-                log!(warn, "metrics accept failed", error = error.to_string());
-                sleep(ACCEPT_RETRY).await;
-                continue;
+    let connections = stream::unfold(listener, |listener| async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => return Some((Io::plain(stream), listener)),
+                Err(error) => {
+                    log!(warn, "metrics accept failed", error = error.to_string());
+                    sleep(ACCEPT_RETRY).await;
+                }
             }
-        };
-        let render = render.clone();
-        scrapes.spawn(async move {
-            let _ = serve_connection(stream, render).await;
-        });
-    }
+        }
+    });
+    connections
+        .for_each_concurrent(None, |stream| async {
+            let _ = serve_connection(stream, &render).await;
+        })
+        .await;
 }
 
 /// bound the first request and each subsequent header, excluding idle time.
-async fn serve_connection(io: Io, render: Rc<impl Fn() -> String>) -> anyhow::Result<()> {
+async fn serve_connection(io: Io, render: &impl Fn() -> String) -> anyhow::Result<()> {
     let mut socket = h1::Socket::new(io, Default::default());
     while let Some((info, req)) = timeout(HEADER_READ_TIMEOUT, socket.request()).await?? {
         let response = match (req.method(), req.uri().path()) {
