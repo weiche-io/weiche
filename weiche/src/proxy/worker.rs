@@ -80,8 +80,8 @@ struct Active<L> {
 /// control handles indexed by socket, separate from tasks that may still drain.
 type Bindings<K, L> = BTreeMap<K, Active<L>>;
 
-/// tasks continue draining after their control handles leave the active map.
-type Serving = FuturesUnordered<LocalBoxFuture<'static, ()>>;
+/// a completion matters only if its original binding is still active.
+type Serving = FuturesUnordered<LocalBoxFuture<'static, bool>>;
 
 /// active bindings and their serving tasks on one worker.
 #[derive(Default)]
@@ -303,11 +303,9 @@ fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
             Entry::Vacant(entry) => match bind(key, next) {
                 Ok((handle, task)) => {
                     let (done, exited) = oneshot::channel();
+                    // retiring a binding drops its receiver before the task drains.
                     serving.push(
-                        task.map(move |result| {
-                            let _ = done.send(result);
-                        })
-                        .boxed_local(),
+                        task.map(move |result| done.send(result).is_ok()).boxed_local(),
                     );
                     entry.insert(Active { handle, exited });
                 }
@@ -379,9 +377,9 @@ pub async fn run(
                     break;
                 }
                 _ = &mut timer, if retry => break,
-                // other retiring tasks must not bypass the bind retry interval.
-                Some(()) = listeners.serving.next(), if !listeners.serving.is_empty() => {
-                    if !retry { break }
+                // an active failure withdraws readiness without bypassing an existing retry.
+                Some(active) = listeners.serving.next(), if !listeners.serving.is_empty() => {
+                    if active && !retry { break }
                 }
             }
         }
