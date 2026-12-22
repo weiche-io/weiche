@@ -1,5 +1,8 @@
 //! compile attached routes independently for each listener.
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::super::proxy::{
     hostname_matches,
@@ -13,18 +16,15 @@ use super::{
     tls::{Policies, TlsError, listener_tls, passthrough},
 };
 use kube::{Resource, ResourceExt, runtime::reflector::ObjectRef};
-use serde::Serialize;
 use weiche_gtwapi::v1::gateways::{
     Gateway, GatewayListeners, GatewayListenersAllowedRoutesNamespacesFrom as From,
 };
 
-/// reconciliation status for one route parent.
-#[derive(Clone, Debug)]
+/// the route UID and parent position refer to the same immutable inputs at status time.
+pub type RouteReports<'a> = HashMap<(Option<&'a str>, usize), RouteReport>;
+
+/// best listener decision for one route parent.
 pub struct RouteReport {
-    /// route UID used to associate reports with the current resource.
-    pub uid: Option<String>,
-    /// original parent reference for status publication.
-    pub parent: serde_json::Value,
     /// whether the controller accepted this attachment or listener.
     pub accepted: bool,
     /// gateway API reason for the condition.
@@ -34,7 +34,7 @@ pub struct RouteReport {
     /// explanation required when valid rules survive alongside invalid rules.
     pub partially_invalid: Option<String>,
     /// description published with the condition.
-    pub message: String,
+    pub message: &'static str,
 }
 
 /// socket configuration consumed when assembling the Gateway snapshot.
@@ -56,8 +56,8 @@ pub struct ListenerReport {
     pub conflict: Option<&'static str>,
     /// route kinds permitted by the protocol and listener policy.
     pub supported_kinds: Vec<&'static str>,
-    /// conditions collected for the matching route parents.
-    pub reports: Vec<RouteReport>,
+    /// distinct routes accepted by this listener, regardless of parent count.
+    pub attached: usize,
     /// whether the controller accepted this attachment or listener.
     pub accepted: bool,
     /// gateway API reason for the condition.
@@ -73,6 +73,7 @@ pub fn compile<'a>(
     l: &GatewayListeners,
     policies: &mut Policies<'a>,
     clusters: &mut Clusters,
+    reports: &mut RouteReports<'a>,
 ) -> (ListenerReport, Option<Binding>) {
     let namespace = gateway.namespace().unwrap_or_default();
     let kinds = l
@@ -177,18 +178,26 @@ pub fn compile<'a>(
         supported_kinds: &result.supported_kinds,
     };
     let key = ObjectRef::from_obj(gateway);
+    let mut attached = HashSet::new();
     /// evaluate only parents that name this gateway, in route precedence order.
     macro_rules! collect {
         ($store:ident, $payload:pat, |$r:ident, $report:ident| $bind:expr, $unattached:expr) => {
-            for &($r, p) in inputs.$store.get(&key).into_iter().flatten() {
+            for &($r, index, p) in inputs.$store.get(&key).into_iter().flatten() {
                 let matches = p.section_name.as_deref().is_none_or(|n| n == l.name)
                     && p.port.is_none_or(|port| port == l.port);
                 let bind = match &mut binding {
                     Some($payload) => Some(|$report: &mut RouteReport| $bind),
                     _ => None,
                 };
-                let report = attachment.attach($r, p, matches, bind, || $unattached);
-                result.reports.push(report);
+                let report = attachment.attach($r, matches, bind, || $unattached);
+                let uid = $r.metadata.uid.as_deref();
+                if report.accepted {
+                    attached.insert(uid);
+                }
+                let parent = (uid, index);
+                if reports.get(&parent).is_none_or(|old| report.rank() > old.rank()) {
+                    reports.insert(parent, report);
+                }
             }
         };
     }
@@ -247,6 +256,7 @@ pub fn compile<'a>(
         },
         None
     );
+    result.attached = attached.len();
     if !result.accepted {
         binding = None;
     }
@@ -266,11 +276,22 @@ struct Attachment<'a> {
 }
 
 impl RouteReport {
+    /// prefer acceptance, then the closest listener, surfacing any unresolved references.
+    fn rank(&self) -> (bool, u8, bool) {
+        let matched = match self.reason {
+            "NoMatchingParent" => 0,
+            "NotAllowedByListeners" => 1,
+            "NoMatchingListenerHostname" => 2,
+            _ => 3,
+        };
+        (self.accepted, matched, self.refs_error.is_some())
+    }
+
     /// mark an attachment as unaccepted.
-    fn reject(&mut self, reason: &'static str, message: &str) {
+    fn reject(&mut self, reason: &'static str, message: &'static str) {
         self.accepted = false;
         self.reason = reason;
-        self.message = message.into();
+        self.message = message;
     }
     /// record the first unresolved backend reference.
     pub fn unresolved(&mut self, error: RefError) {
@@ -342,18 +363,15 @@ impl Attachment<'_> {
     fn attach<R: Resource<DynamicType = ()>>(
         &self,
         route: &R,
-        parent: &impl Serialize,
         matches: bool,
         bind: Option<impl FnOnce(&mut RouteReport) -> Result<(), ResolveError>>,
         unattached: impl FnOnce() -> Option<RefError>,
     ) -> RouteReport {
         let source = route.meta().namespace.as_deref().unwrap_or_default();
         let mut report = RouteReport {
-            uid: route.uid(),
-            parent: serde_json::to_value(parent).expect("parent reference serializes"),
             accepted: true,
             reason: "Accepted",
-            message: "route attached to listener".into(),
+            message: "route attached to listener",
             refs_error: None,
             partially_invalid: None,
         };

@@ -12,7 +12,7 @@ use weiche_gtwapi::v1::{
 };
 
 type ByName<'a, K> = HashMap<ObjectRef<K>, &'a K>;
-type ByGateway<'a, R, P> = HashMap<ObjectRef<Gateway>, Vec<(&'a R, &'a P)>>;
+type ByGateway<'a, R, P> = HashMap<ObjectRef<Gateway>, Vec<(&'a R, usize, &'a P)>>;
 type ByService<'a, K> = HashMap<ObjectRef<Service>, Vec<&'a K>>;
 
 pub struct Inputs<'a> {
@@ -56,7 +56,9 @@ impl<'a> Inputs<'a> {
                 let mut index = ByGateway::new();
                 for route in oldest_first(&resources.$field) {
                     let source = route.metadata.namespace.as_deref().unwrap_or_default();
-                    for p in route.spec.parent_refs.iter().flatten() {
+                    for (position, p) in
+                        route.spec.parent_refs.iter().flatten().enumerate()
+                    {
                         if p.group
                             .as_deref()
                             .is_none_or(|g| g == "gateway.networking.k8s.io")
@@ -64,7 +66,7 @@ impl<'a> Inputs<'a> {
                         {
                             let ns = p.namespace.as_deref().unwrap_or(source);
                             let key = ObjectRef::new(&p.name).within(ns);
-                            index.entry(key).or_default().push((route, p));
+                            index.entry(key).or_default().push((route, position, p));
                         }
                     }
                 }

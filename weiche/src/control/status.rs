@@ -1,7 +1,7 @@
 //! report gateway and route conditions for the applied worker revision.
 use super::{
     CONTROLLER_NAME, Resources,
-    compile::RouteReport,
+    compile::RouteReports,
     resolve::RefError,
     service::{Plan, Programming, Rejection},
     tls::TlsError,
@@ -14,7 +14,7 @@ use kube::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 /// condition type, truth value, reason and user-facing message.
 type Cond<'a> = (&'a str, bool, &'a str, &'a str);
@@ -190,6 +190,7 @@ pub async fn update_status(
     client: &Client,
     resources: &Resources,
     plans: &mut [Plan],
+    reports: RouteReports<'_>,
 ) -> anyhow::Result<()> {
     for class in &resources.gateway_classes {
         // gateway API requires status only for classes naming this controller.
@@ -223,20 +224,14 @@ pub async fn update_status(
     }
     update_policies(client, resources, plans).await?;
 
-    let mut reports_by_uid = HashMap::<_, Vec<_>>::new();
-    for report in plans.iter().flat_map(|p| &p.listeners).flat_map(|l| &l.reports) {
-        reports_by_uid.entry(report.uid.as_deref()).or_default().push(report);
-    }
-
     /// publish parent conditions for each supported route kind.
     macro_rules! routes {
         ($($store:ident),+) => { $(
             for route in &resources.$store {
                 let r = route.as_ref();
-                let reports = reports_by_uid.get(&r.metadata.uid.as_deref())
-                    .map_or(&[][..], Vec::as_slice);
                 patch_status(namespaced(client, r), r, r.status.as_ref(), |old| {
-                    route_status(old, r.metadata.generation, reports)
+                    let parents = r.spec.parent_refs.as_deref().unwrap_or_default();
+                    route_status(old, &r.metadata, parents, &reports)
                 }).await?;
             }
         )+ };
@@ -246,36 +241,20 @@ pub async fn update_status(
 }
 
 /// merge parent conditions for any route kind while preserving foreign controller entries.
-fn route_status(
+fn route_status<P: Serialize>(
     old: &mut Value,
-    generation: Option<i64>,
-    route_reports: &[&RouteReport],
+    meta: &kube::core::ObjectMeta,
+    parents: &[P],
+    reports: &RouteReports<'_>,
 ) {
     let old_parents = entries(old, "parents");
-    let mut reports = BTreeMap::new();
-    for &report in route_reports {
-        let key = report.parent.to_string();
-        let score = |r: &RouteReport| {
-            // report the closest eligible listener when every attachment was rejected.
-            let matched = match r.reason {
-                "NoMatchingParent" => 0,
-                "NotAllowedByListeners" => 1,
-                "NoMatchingListenerHostname" => 2,
-                _ => 3,
-            };
-            (r.accepted, matched, r.refs_error.is_some())
-        };
-        let chosen = reports.entry(key).or_insert(report);
-        if score(report) > score(chosen) {
-            *chosen = report;
-        }
-    }
     let mut updated = BTreeMap::new();
-    for (key, report) in reports {
-        let parent = &report.parent;
+    for (index, parent) in parents.iter().enumerate() {
+        let Some(report) = reports.get(&(meta.uid.as_deref(), index)) else { continue };
+        let parent = serde_json::to_value(parent).expect("parent reference serializes");
         let previous = old_parents
             .iter()
-            .find(|p| owns_attachment(p) && &p["parentRef"] == parent);
+            .find(|p| owns_attachment(p) && p["parentRef"] == parent);
         let refs_message = match report.refs_error {
             None => "backend references resolved",
             Some(RefError::InvalidTlsPolicy) => {
@@ -285,15 +264,15 @@ fn route_status(
         };
         let refs_reason = report.refs_error.map_or("ResolvedRefs", RefError::reason);
         let mut conditions: Vec<Cond> = vec![
-            ("Accepted", report.accepted, report.reason, report.message.as_str()),
+            ("Accepted", report.accepted, report.reason, report.message),
             ("ResolvedRefs", report.refs_error.is_none(), refs_reason, refs_message),
         ];
         if let Some(message) = &report.partially_invalid {
             conditions.push(("PartiallyInvalid", true, "UnsupportedValue", message));
         }
-        let conditions = stamp_conditions(previous, generation, &conditions);
+        let conditions = stamp_conditions(previous, meta.generation, &conditions);
         updated.insert(
-            key,
+            parent.to_string(),
             json!({
                 "controllerName": CONTROLLER_NAME,
                 "parentRef": parent,
@@ -360,13 +339,6 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
         let previous = entries(status, "listeners").iter().find(|v| v["name"] == l.name);
         let bound = plan.programmed() && report.accepted;
         let error = report.refs_error.as_ref();
-        let attached = report
-            .reports
-            .iter()
-            .filter(|r| r.accepted)
-            .map(|r| &r.uid)
-            .collect::<BTreeSet<_>>()
-            .len();
         let kinds: Vec<_> = report
             .supported_kinds
             .iter()
@@ -375,7 +347,7 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
         let conflict = report.conflict.unwrap_or("NoConflicts");
         let ready = if bound { "Programmed" } else { "Pending" };
         statuses.push(json!({
-            "name": l.name, "attachedRoutes": attached, "supportedKinds": kinds,
+            "name": l.name, "attachedRoutes": report.attached, "supportedKinds": kinds,
             "conditions": stamp_conditions(previous, generation, &[
                 ("Accepted", report.accepted, report.reason, &report.message),
                 ("Programmed", bound, ready, READINESS),

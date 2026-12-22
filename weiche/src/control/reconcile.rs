@@ -159,6 +159,7 @@ async fn reconcile(
         let resources = stores.snapshot();
         let inputs = Inputs::new(&resources);
         let mut plans = Vec::new();
+        let mut reports = HashMap::new();
         let mut retry = false;
         for gateway in &resources.gateways {
             if !inputs.manages(gateway) {
@@ -174,7 +175,7 @@ async fn reconcile(
                 plans.push(plan);
                 continue;
             }
-            let snapshot = plan.compile(&inputs, settings.bind_address);
+            let snapshot = plan.compile(&inputs, settings.bind_address, &mut reports);
             if let Err(error) = provision::reconcile(
                 client,
                 stores,
@@ -209,7 +210,7 @@ async fn reconcile(
             hub.retain(&active)?;
             previous = Some(active);
         }
-        if let Err(error) = update_status(client, &resources, &mut plans).await {
+        if let Err(error) = update_status(client, &resources, &mut plans, reports).await {
             log!(warn, "could not update gateway status", error = error.to_string());
             retry = true;
         }

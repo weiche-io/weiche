@@ -6,7 +6,7 @@ use super::{
         net::route::{StreamListener, TlsSocket, Transport},
     },
     Inputs,
-    compile::{Binding, ListenerReport, compile},
+    compile::{Binding, ListenerReport, RouteReports, compile},
     hub::Publication,
     resolve::Clusters,
     tls::{Policies, PolicyReports},
@@ -106,7 +106,12 @@ impl Plan {
     }
 
     /// group eligible routes by socket and listener hostname.
-    pub fn compile(&mut self, inputs: &Inputs<'_>, bind: IpAddr) -> GatewaySnapshot {
+    pub fn compile<'a>(
+        &mut self,
+        inputs: &Inputs<'a>,
+        bind: IpAddr,
+        reports: &mut RouteReports<'a>,
+    ) -> GatewaySnapshot {
         let gateway = &self.gateway;
         let uid = gateway.uid().unwrap_or_default();
         let mut snapshot = GatewaySnapshot::default();
@@ -116,7 +121,7 @@ impl Plan {
         for listener in &gateway.spec.listeners {
             let address = SocketAddr::new(bind, listener.port);
             let (report, binding) =
-                compile(inputs, gateway, listener, &mut policies, &mut clusters);
+                compile(inputs, gateway, listener, &mut policies, &mut clusters, reports);
             self.listeners.push(report);
             let hostname =
                 || listener.hostname.as_deref().unwrap_or_default().to_ascii_lowercase();
