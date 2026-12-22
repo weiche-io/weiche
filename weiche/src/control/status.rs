@@ -1,6 +1,9 @@
 //! report gateway and route conditions for the applied worker revision.
 use super::{
-    super::ir::RefError, CONTROLLER_NAME, Resources, compile::RouteReport, service::Plan,
+    super::ir::RefError,
+    CONTROLLER_NAME, Resources,
+    compile::RouteReport,
+    service::{Plan, Programming, Rejection},
     tls::TlsError,
 };
 use k8s_openapi::NamespaceResourceScope;
@@ -302,36 +305,36 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
     let generation = gateway.metadata.generation;
     let accepted = plan.accepted();
     let all_valid = plan.listeners.iter().all(|l| l.accepted);
-    let programmed = plan.programmed && accepted;
-    let (reason, message) = if plan.denied {
-        (
+    let (reason, message) = match plan.rejection {
+        Some(Rejection::NamespaceNotAllowed) => (
             "NamespaceNotAllowed",
             "gateway namespace is outside the configured deployment scope",
-        )
-    } else if plan.invalid_parameters {
-        ("InvalidParameters", "gateway infrastructure parametersRef is not supported")
-    } else if plan.unsupported_address {
-        ("UnsupportedAddress", "only IPAddress gateway addresses are supported")
-    } else {
-        (
+        ),
+        Some(Rejection::InvalidParameters) => {
+            ("InvalidParameters", "gateway infrastructure parametersRef is not supported")
+        }
+        Some(Rejection::UnsupportedAddress) => {
+            ("UnsupportedAddress", "only IPAddress gateway addresses are supported")
+        }
+        None => (
             if all_valid { "Accepted" } else { "ListenersNotValid" },
             "evaluated gateway listeners",
-        )
+        ),
     };
-    let ready_reason = if programmed {
-        "Programmed"
-    } else if plan.issue.is_some() {
-        plan.issue_reason.unwrap_or("NoResources")
-    } else {
-        "Pending"
+    let (ready_reason, ready_message) = match &plan.programming {
+        Programming::Programmed => ("Programmed", READINESS),
+        Programming::Pending => ("Pending", READINESS),
+        Programming::AddressNotUsable(message) => ("AddressNotUsable", message.as_str()),
+        Programming::NoResources => {
+            ("NoResources", "could not provision proxy resources; see controller logs")
+        }
     };
-    let ready_message = plan.issue.as_deref().unwrap_or(READINESS);
     status["conditions"] = stamp_conditions(
         Some(status),
         generation,
         &[
             ("Accepted", accepted, reason, message),
-            ("Programmed", programmed, ready_reason, ready_message),
+            ("Programmed", plan.programmed(), ready_reason, ready_message),
         ],
     );
     status["addresses"] = plan
@@ -342,7 +345,7 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
     let mut statuses = Vec::new();
     for (l, report) in gateway.spec.listeners.iter().zip(&plan.listeners) {
         let previous = entries(status, "listeners").iter().find(|v| v["name"] == l.name);
-        let bound = plan.programmed && report.accepted;
+        let bound = plan.programmed() && report.accepted;
         let error = report.refs_error.as_ref();
         let attached = report
             .reports

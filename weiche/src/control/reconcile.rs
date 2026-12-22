@@ -10,7 +10,7 @@ use super::{
     config::Settings,
     hub::Hub,
     provision::{self, Applied},
-    service::Plan,
+    service::{Plan, Programming},
     status::update_status,
 };
 use anyhow::Context;
@@ -188,9 +188,7 @@ async fn reconcile(
                     gateway = plan.gateway.name_any(),
                     error = error.to_string()
                 );
-                plan.issue = Some(
-                    "could not provision proxy resources; see controller logs".into(),
-                );
+                plan.programming = Programming::NoResources;
                 retry = true;
             }
             plans.push(plan);
@@ -219,7 +217,7 @@ async fn reconcile(
         }
         drop(resources);
         let accepted = plans.iter().filter(|p| p.accepted()).count();
-        let programmed = plans.iter().filter(|p| p.programmed && p.accepted()).count();
+        let programmed = plans.iter().filter(|p| p.programmed()).count();
         metrics.reconciled(!retry, plans.len(), accepted, programmed);
         tokio::select! {
             _ = hub.changed.notified() => {},

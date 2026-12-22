@@ -10,7 +10,7 @@ use super::{
     config::{ServiceType, Settings},
     hub::Hub,
     manifest::{Target, identity_name, requested_addresses},
-    service::{Plan, controlled_by},
+    service::{Plan, Programming, Rejection, controlled_by},
 };
 use anyhow::{Context, ensure};
 use k8s_openapi::api::{
@@ -125,7 +125,7 @@ pub async fn reconcile(
     hub: &Hub<'_>,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
-    plan.programmed = false;
+    plan.programming = Programming::Pending;
     plan.addresses.clear();
     let g = &plan.gateway;
     let ns = g.namespace().context("missing gateway namespace")?;
@@ -138,8 +138,7 @@ pub async fn reconcile(
         .filter(|service| controlled_by(service.as_ref(), &uid));
     let requested_ips = requested_addresses(g, &options.service.addresses)
         .inspect_err(|error| {
-            plan.issue_reason = Some("AddressNotUsable");
-            plan.issue = Some(error.to_string());
+            plan.programming = Programming::AddressNotUsable(error.to_string());
         })
         .ok();
     let mut owner = g.controller_owner_ref(&()).context("missing gateway owner")?;
@@ -187,8 +186,7 @@ pub async fn reconcile(
                 Some(kube::Error::Api(status)) if status.code == 422
             )
         {
-            plan.issue_reason = Some("AddressNotUsable");
-            plan.issue = Some(error.to_string());
+            plan.programming = Programming::AddressNotUsable(error.to_string());
             return Ok(());
         }
         return Err(error);
@@ -240,8 +238,9 @@ pub async fn reconcile(
             all_current &= pod.is_some_and(|uid| publication.current(uid));
         }
     }
-    plan.programmed =
-        plan.accepted() && serving && !plan.addresses.is_empty() && ready && all_current;
+    if plan.accepted() && serving && !plan.addresses.is_empty() && ready && all_current {
+        plan.programming = Programming::Programmed;
+    }
     Ok(())
 }
 
@@ -302,7 +301,7 @@ pub async fn retired(
         if !settings.namespaces.contains(&ns)
             || identity.name_any() != identity_name(&owner.uid)
             || plans.iter().any(|p| {
-                (p.denied || p.eligible())
+                matches!(p.rejection, None | Some(Rejection::NamespaceNotAllowed))
                     && p.gateway.uid().as_deref() == Some(&owner.uid)
             })
         {

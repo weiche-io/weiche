@@ -28,24 +28,39 @@ pub fn controlled_by(resource: &impl ResourceExt, uid: &str) -> bool {
         .any(|r| r.controller == Some(true) && r.uid == uid)
 }
 
+/// first reason the gateway cannot own a proxy workload.
+#[derive(Clone, Copy)]
+pub enum Rejection {
+    /// the installation has no grant to manage this namespace.
+    NamespaceNotAllowed,
+    /// infrastructure parameters are unsupported.
+    InvalidParameters,
+    /// only static IP addresses are supported.
+    UnsupportedAddress,
+}
+
+/// current worker readiness or the provisioning failure that prevented it.
+pub enum Programming {
+    /// awaiting an address or a current worker revision.
+    Pending,
+    /// all ready endpoints have applied the desired revision.
+    Programmed,
+    /// invalid or unavailable requested address, with the public explanation.
+    AddressNotUsable(String),
+    /// workload reconciliation failed and will be retried.
+    NoResources,
+}
+
 /// controller decisions and the observed serving state for this Gateway.
 pub struct Plan {
     /// gateway observed during this reconciliation.
     pub gateway: Arc<Gateway>,
     /// address types and values published on the gateway.
     pub addresses: Vec<(String, String)>,
-    /// whether the workers have applied the desired revision.
-    pub programmed: bool,
-    /// whether the gateway is outside the deployment scope.
-    pub denied: bool,
-    /// whether the gateway requested unsupported infrastructure parameters.
-    pub invalid_parameters: bool,
-    /// whether the gateway requested an unsupported static address type.
-    pub unsupported_address: bool,
-    /// gateway API reason paired with an observed provisioning failure.
-    pub issue_reason: Option<&'static str>,
-    /// provisioning failure to report on the gateway.
-    pub issue: Option<String>,
+    /// gateway eligibility evaluated before touching any workloads.
+    pub rejection: Option<Rejection>,
+    /// worker readiness and provisioning failures.
+    pub programming: Programming,
     /// attachment and reference results for each listener.
     pub listeners: Vec<ListenerReport>,
 }
@@ -53,29 +68,31 @@ pub struct Plan {
 impl Plan {
     /// start a plan for the observed gateway.
     pub fn new(gateway: Arc<Gateway>, allowed: bool) -> Self {
-        let denied = !allowed;
-        let invalid_parameters = !denied
-            && gateway
-                .spec
-                .infrastructure
-                .as_ref()
-                .is_some_and(|i| i.parameters_ref.is_some());
-        // reject non-IP address types up front so Gateway.status reports UnsupportedAddress.
-        let unsupported_address =
-            !denied
-                && !invalid_parameters
-                && gateway.spec.addresses.iter().flatten().any(|addr| {
-                    addr.r#type.as_deref().unwrap_or("IPAddress") != "IPAddress"
-                });
+        let rejection = if !allowed {
+            Some(Rejection::NamespaceNotAllowed)
+        } else if gateway
+            .spec
+            .infrastructure
+            .as_ref()
+            .is_some_and(|i| i.parameters_ref.is_some())
+        {
+            Some(Rejection::InvalidParameters)
+        } else if gateway
+            .spec
+            .addresses
+            .iter()
+            .flatten()
+            .any(|addr| addr.r#type.as_deref().unwrap_or("IPAddress") != "IPAddress")
+        {
+            Some(Rejection::UnsupportedAddress)
+        } else {
+            None
+        };
         Self {
             gateway,
             addresses: vec![],
-            programmed: false,
-            denied,
-            invalid_parameters,
-            unsupported_address,
-            issue_reason: None,
-            issue: None,
+            rejection,
+            programming: Programming::Pending,
             listeners: vec![],
         }
     }
@@ -148,12 +165,17 @@ impl Plan {
 
     /// check whether the gateway can own a proxy workload.
     pub fn eligible(&self) -> bool {
-        !self.denied && !self.invalid_parameters && !self.unsupported_address
+        self.rejection.is_none()
     }
 
     /// check that the gateway is eligible and has at least one accepted listener.
     pub fn accepted(&self) -> bool {
         self.eligible() && self.listeners.iter().any(|l| l.accepted)
+    }
+
+    /// check whether every serving worker has applied this configuration.
+    pub fn programmed(&self) -> bool {
+        matches!(self.programming, Programming::Programmed)
     }
 
     /// reserve supported listener ports even while a certificate or route is pending.
