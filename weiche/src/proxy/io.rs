@@ -1,4 +1,4 @@
-//! adapt Stellio sockets for worker-local HTTP and TLS connections.
+//! drive HTTP and TLS with owned TCP completions on the local worker.
 mod handshake;
 mod tls;
 mod transport;
@@ -7,119 +7,99 @@ pub use handshake::AcceptedTls;
 pub use tls::TlsIo;
 
 use super::super::traffic::{Event, Flow, Protocol};
+use bytes::BytesMut;
 use std::{
-    io::{self, IoSlice},
+    io,
+    net::Shutdown,
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use stellio::net::TcpStream;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use stellio::net::{Recv, TcpStream};
 
-/// worker-local HTTP transport covering plain TCP and io_uring TLS connections.
+/// outstanding receive retained across protocol events, timeouts and writer wakes.
+#[derive(Default)]
+pub struct Receiver(Option<Recv>);
+
+impl Receiver {
+    /// lend only the unused tail. the codec can still consume its existing prefix
+    /// while the kernel fills the next window.
+    fn receive(
+        &mut self,
+        cx: &mut Context<'_>,
+        socket: &TcpStream,
+        buf: &mut BytesMut,
+        window: usize,
+    ) -> Poll<io::Result<usize>> {
+        let pending = self.0.get_or_insert_with(|| {
+            buf.reserve(window);
+            socket.recv(buf.split_off(buf.len()))
+        });
+        let result = ready!(Pin::new(pending).poll(cx));
+        self.0 = None;
+        let (tail, n) = result?;
+        buf.unsplit(tail);
+        Poll::Ready(Ok(n))
+    }
+}
+
+/// worker-local HTTP transport covering plain TCP and encrypted records.
 pub enum Io {
-    /// cleartext socket with optional downstream accounting.
-    Plain(TcpStream, Flow),
-    /// encrypted socket adapter.
+    /// cleartext socket with optional downstream accounting and a live receive.
+    Plain(TcpStream, Flow, Receiver),
+    /// rustls session with independent ciphertext operations.
     Tls(Box<TlsIo>),
 }
 
 impl Io {
     /// build a plain HTTP transport over an established socket.
     pub fn plain(stream: TcpStream) -> Self {
-        Self::Plain(stream, Flow::default())
+        Self::Plain(stream, Flow::default(), Receiver::default())
     }
 
     /// keep upstream connections and metrics sockets outside downstream sampling.
     pub fn downstream(stream: TcpStream) -> Self {
-        Self::Plain(stream, Flow::open(Protocol::Http))
+        Self::Plain(stream, Flow::open(Protocol::Http), Receiver::default())
     }
 
-    /// wrap a completed io_uring TLS transport.
+    /// retain handshake read-ahead for the HTTP codec.
     pub fn tls(stream: TlsIo) -> Self {
         Self::Tls(Box::new(stream))
     }
-}
 
-impl AsyncRead for Io {
-    /// measure only the newly filled bytes. TLS accounts for ciphertext separately.
-    fn poll_read(
-        self: Pin<&mut Self>,
+    /// append a completed receive or buffered TLS plaintext to the codec window.
+    pub fn receive(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Tls(tls) => Pin::new(tls).poll_read(cx, buf),
-            Self::Plain(stream, flow) => {
-                let before = buf.filled().len();
-                // an empty destination cannot distinguish a no-op from EOF.
-                if buf.remaining() != 0 {
-                    ready!(Pin::new(stream).poll_read(cx, buf))?;
-                    flow.read(buf.filled().len() - before);
-                }
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-}
-
-impl AsyncWrite for Io {
-    /// record only bytes accepted by the transport.
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
+        buf: &mut BytesMut,
+        window: usize,
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Tls(tls) => Pin::new(tls).poll_write(cx, buf),
-            Self::Plain(stream, flow) => sent(flow, Pin::new(stream).poll_write(cx, buf)),
+        match self {
+            Self::Tls(tls) => tls.plaintext(cx, buf, window),
+            Self::Plain(socket, flow, rx) => {
+                let n = ready!(rx.receive(cx, socket, buf, window))?;
+                flow.read(n);
+                Poll::Ready(Ok(n))
+            }
         }
     }
 
-    /// preserve gathering writes for both HTTP transports.
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
+    /// drain close_notify before handing the caller an independent FIN operation.
+    pub fn finish(
+        &mut self,
         cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Tls(tls) => Pin::new(tls).poll_write_vectored(cx, bufs),
-            Self::Plain(stream, flow) => {
-                sent(flow, Pin::new(stream).poll_write_vectored(cx, bufs))
+    ) -> Poll<io::Result<impl Future<Output = io::Result<()>> + use<>>> {
+        let (socket, flow) = match self {
+            Self::Tls(tls) => (ready!(tls.close_notify(cx))?, Flow::default()),
+            Self::Plain(socket, flow, _) => (&*socket, flow.clone()),
+        };
+        let shutdown = socket.shutdown(Shutdown::Write);
+        Poll::Ready(Ok(async move {
+            match shutdown.await {
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
+                result => result?,
             }
-        }
+            flow.record(Event::DownEof, 0);
+            Ok(())
+        }))
     }
-
-    /// both TCP and rustls implement vectored writes.
-    fn is_write_vectored(&self) -> bool {
-        true
-    }
-
-    /// flush pending records before completing an exchange.
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Tls(tls) => Pin::new(tls).poll_flush(cx),
-            Self::Plain(stream, _) => Pin::new(stream).poll_flush(cx),
-        }
-    }
-
-    /// record the cleartext FIN after write shutdown succeeds.
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Tls(tls) => Pin::new(tls).poll_shutdown(cx),
-            Self::Plain(stream, flow) => {
-                ready!(Pin::new(stream).poll_shutdown(cx))?;
-                flow.record(Event::DownEof, 0);
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-}
-
-/// omit empty stream writes from the downstream trace.
-fn sent(flow: &Flow, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
-    let n = ready!(result)?;
-    if n > 0 {
-        flow.record(Event::Down, n);
-    }
-    Poll::Ready(Ok(n))
 }

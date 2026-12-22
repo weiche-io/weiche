@@ -1,21 +1,21 @@
 //! adapt rustls plaintext on the same Stellio socket as the handshake.
 use super::transport::Transport;
+use bytes::BytesMut;
 use rustls::Connection;
 use std::{
     future::poll_fn,
     io::{self, BufRead, IoSlice, Write},
-    pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use stellio::net::TcpStream;
 
 /// convert a rustls protocol failure to an invalid-data socket error.
 pub fn tls_error(error: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-/// worker-local TLS stream with nonblocking I/O and io_uring readiness.
+/// worker-local TLS stream with owned io_uring operations.
 pub struct TlsIo {
     /// buffered ciphertext and the underlying socket.
     transport: Transport,
@@ -23,8 +23,6 @@ pub struct TlsIo {
     conn: Connection,
     /// whether close_notify has been queued.
     closing: bool,
-    /// whether the write half has finished shutting down.
-    closed: bool,
     /// terminal record error preserved across subsequent reads.
     read_error: Option<Arc<io::Error>>,
 }
@@ -32,13 +30,7 @@ pub struct TlsIo {
 impl TlsIo {
     /// send the final flight, or a queued fatal alert, before handing the socket back.
     pub async fn handshake(transport: Transport, conn: Connection) -> io::Result<Self> {
-        let mut stream = Self {
-            transport,
-            conn,
-            closing: false,
-            closed: false,
-            read_error: None,
-        };
+        let mut stream = Self { transport, conn, closing: false, read_error: None };
         let result: io::Result<()> = async {
             stream.conn.process_new_packets().map_err(tls_error)?;
             while stream.conn.is_handshaking() {
@@ -72,7 +64,7 @@ impl TlsIo {
     }
 
     /// drive pending writes from either half without making reads wait on backpressure.
-    fn poll_output(
+    pub fn poll_output(
         &mut self,
         cx: &mut Context<'_>,
         from_read: bool,
@@ -86,20 +78,20 @@ impl TlsIo {
     }
 
     /// allow rustls to buffer the next records while the previous send is in flight.
-    fn write_plaintext(
+    pub fn write_plaintext(
         &mut self,
         cx: &mut Context<'_>,
-        mut write: impl FnMut(&mut rustls::Writer<'_>) -> io::Result<usize>,
+        bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         if self.closing {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         self.transport.check_send()?;
-        let mut n = write(&mut self.conn.writer())?;
+        let mut n = self.conn.writer().write_vectored(bufs)?;
         if n == 0 {
             // rustls has reached its record buffer limit. make room before accepting more.
             let sent = self.poll_output(cx, false)?;
-            n = write(&mut self.conn.writer())?;
+            n = self.conn.writer().write_vectored(bufs)?;
             if n == 0 {
                 ready!(sent);
             }
@@ -109,99 +101,44 @@ impl TlsIo {
         }
         Poll::Ready(Ok(n))
     }
-}
 
-/// initialize only the prefix of the read buffer that contains decrypted bytes.
-fn copy_plaintext(conn: &mut Connection, buf: &mut ReadBuf<'_>) -> io::Result<()> {
-    let mut reader = conn.reader();
-    let chunk = reader.fill_buf()?;
-    let n = chunk.len().min(buf.remaining());
-    buf.put_slice(&chunk[..n]);
-    reader.consume(n);
-    Ok(())
-}
-
-impl AsyncRead for TlsIo {
-    /// deliver buffered plaintext before driving the next record read.
-    fn poll_read(
-        mut self: Pin<&mut Self>,
+    /// consume decrypted bytes before asking the kernel for more records.
+    pub fn plaintext(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
+        buf: &mut BytesMut,
+        window: usize,
+    ) -> Poll<io::Result<usize>> {
         loop {
-            // a peer can send a final reply before closing its read half.
-            // writes observe the sticky send error independently of reads.
+            // a peer can send a final reply after closing its read half.
             let _ = self.poll_output(cx, true);
             if let Some(error) = &self.read_error {
                 return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
             }
-            match copy_plaintext(&mut self.conn, buf) {
+            let mut reader = self.conn.reader();
+            match reader.fill_buf() {
+                Ok(chunk) => {
+                    let n = chunk.len().min(window);
+                    buf.extend_from_slice(&chunk[..n]);
+                    reader.consume(n);
+                    return Poll::Ready(Ok(n));
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => return Poll::Ready(result),
+                Err(error) => return Poll::Ready(Err(error)),
             }
             if let Err(error) = ready!(self.poll_packet(cx)) {
                 self.read_error = Some(Arc::new(error));
             }
         }
     }
-}
 
-impl AsyncWrite for TlsIo {
-    /// queue a plaintext slice and drive any pending ciphertext write.
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        self.write_plaintext(cx, |writer| writer.write(buf))
-    }
-
-    /// advertise support for vectored plaintext writes.
-    fn is_write_vectored(&self) -> bool {
-        true
-    }
-
-    /// pass the caller's slices to the rustls plaintext writer.
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        if bufs.iter().all(|buf| buf.is_empty()) {
-            return Poll::Ready(Ok(0));
-        }
-        self.write_plaintext(cx, |writer| writer.write_vectored(bufs))
-    }
-
-    /// flush queued records to the socket.
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.poll_output(cx, false)
-    }
-
-    /// flush close_notify before shutting down the socket write half.
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.closed {
-            return Poll::Ready(Ok(()));
-        }
+    /// send the alert once and wait for the final ciphertext completion.
+    pub fn close_notify(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&TcpStream>> {
         if !self.closing {
             self.conn.send_close_notify();
             self.closing = true;
         }
         ready!(self.poll_output(cx, false))?;
-        ready!(Pin::new(&mut self.transport.socket).poll_shutdown(cx))?;
-        self.closed = true;
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(&self.transport.socket))
     }
 }
