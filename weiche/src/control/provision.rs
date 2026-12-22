@@ -125,17 +125,9 @@ pub async fn reconcile(
     hub: &Hub<'_>,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
-    plan.programming = Programming::Pending;
-    plan.addresses.clear();
     let g = &plan.gateway;
     let ns = g.namespace().context("missing gateway namespace")?;
     let uid = g.uid().context("missing gateway uid")?;
-    let name = g.name_any();
-    // observe live serving state separately from the fixed compiler inputs.
-    let existing_service = stores
-        .services
-        .get(&ObjectRef::new(&name).within(&ns))
-        .filter(|service| controlled_by(service.as_ref(), &uid));
     let requested_ips = requested_addresses(g, &options.service.addresses)
         .inspect_err(|error| {
             plan.programming = Programming::AddressNotUsable(error.to_string());
@@ -163,10 +155,8 @@ pub async fn reconcile(
         gateway,
         capture: if serving { capture } else { None },
     };
-    let publication = hub.publish(&uid, &snapshot)?;
-    applied
-        .ensure(client, &target, target.identity(publication.identity.clone()))
-        .await?;
+    let (identity, publication) = hub.publish(&uid, &snapshot)?;
+    applied.ensure(client, &target, target.identity(identity)).await?;
     // keep the workload definition and Service address while no listener can be bound.
     let replicas = if serving { settings.replicas } else { 0 };
     applied
@@ -191,8 +181,33 @@ pub async fn reconcile(
         }
         return Err(error);
     }
-    let Some(service) = existing_service else { return Ok(()) };
-    plan.addresses = if options.service.addresses.typ == ServiceType::LoadBalancer {
+    if serving && plan.accepted() {
+        plan.programming = Programming::Published { publication, ready: false };
+    }
+    observe(stores, options.service.addresses.typ, plan)
+}
+
+/// sample live serving state without changing the published revision.
+pub fn observe(
+    stores: &GatewayStores,
+    typ: ServiceType,
+    plan: &mut Plan,
+) -> anyhow::Result<()> {
+    plan.addresses.clear();
+    if let Programming::Published { ready, .. } = &mut plan.programming {
+        *ready = false;
+    }
+    let g = &plan.gateway;
+    let ns = g.namespace().context("missing gateway namespace")?;
+    let uid = g.uid().context("missing gateway uid")?;
+    let Some(service) = stores
+        .services
+        .get(&ObjectRef::new(&g.name_any()).within(&ns))
+        .filter(|service| controlled_by(service.as_ref(), &uid))
+    else {
+        return Ok(());
+    };
+    plan.addresses = if typ == ServiceType::LoadBalancer {
         service
             .status
             .as_ref()
@@ -215,8 +230,11 @@ pub async fn reconcile(
             .map(|ip| ("IPAddress".into(), ip.clone()))
             .collect()
     };
+    let Programming::Published { publication, ready } = &mut plan.programming else {
+        return Ok(());
+    };
     let service_uid = service.uid().context("missing service uid")?;
-    let mut ready = false;
+    let mut seen = false;
     let mut all_current = true;
     for slice in stores.endpoint_slices.state_filter(|slice| {
         slice.metadata.namespace.as_deref() == Some(&ns)
@@ -234,13 +252,11 @@ pub async fn reconcile(
             {
                 continue;
             }
-            ready = true;
+            seen = true;
             all_current &= pod.is_some_and(|uid| publication.current(uid));
         }
     }
-    if plan.accepted() && serving && !plan.addresses.is_empty() && ready && all_current {
-        plan.programming = Programming::Programmed;
-    }
+    *ready = !plan.addresses.is_empty() && seen && all_current;
     Ok(())
 }
 

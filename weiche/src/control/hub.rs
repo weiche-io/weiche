@@ -32,8 +32,6 @@ type Reports = Rc<RefCell<BTreeMap<String, Confirmation>>>;
 /// state observed by workload reconciliation, independent of open connection tasks.
 #[derive(Clone)]
 pub struct Publication {
-    /// projected credentials, stable across snapshot changes.
-    pub identity: Vec<u8>,
     version: String,
     reports: Reports,
 }
@@ -50,6 +48,7 @@ impl Publication {
 
 /// dropping the sender revokes all subscribers, including slow readers.
 struct Gateway {
+    identity: Vec<u8>,
     certificate: Vec<u8>,
     updates: watch::Sender<Arc<[u8]>>,
     publication: Publication,
@@ -61,8 +60,8 @@ pub struct Hub<'a> {
     initialized: Notify,
     address: SocketAddr,
     gateways: RefCell<BTreeMap<String, Gateway>>,
-    /// wake reconciliation on a changed or lost acknowledgement.
-    pub changed: Notify,
+    pending: RefCell<BTreeSet<String>>,
+    changed: Notify,
 }
 
 impl<'a> Hub<'a> {
@@ -73,8 +72,22 @@ impl<'a> Hub<'a> {
             initialized: Notify::new(),
             address,
             gateways: RefCell::default(),
+            pending: RefCell::default(),
             changed: Notify::new(),
         }
+    }
+
+    /// one wakeup can cover any number of pods and gateways.
+    fn mark(&self, uid: &str) {
+        if self.pending.borrow_mut().insert(uid.to_owned()) {
+            self.changed.notify_one();
+        }
+    }
+
+    /// leave reports arriving during status writes for the next batch.
+    pub async fn changed(&self) -> BTreeSet<String> {
+        self.changed.notified().await;
+        self.pending.take()
     }
 
     /// encode once per gateway and coalesce updates independently for slow readers.
@@ -82,7 +95,7 @@ impl<'a> Hub<'a> {
         &self,
         uid: &str,
         snapshot: &distribution::Snapshot,
-    ) -> anyhow::Result<Publication> {
+    ) -> anyhow::Result<(Vec<u8>, Publication)> {
         // never continue publishing obsolete routes if their replacement cannot be sent.
         let bytes = snapshot.encode().inspect_err(|_| {
             self.gateways.borrow_mut().remove(uid);
@@ -100,18 +113,18 @@ impl<'a> Hub<'a> {
             Entry::Vacant(entry) => {
                 let identity = self.authority.identity(self.address, uid)?;
                 let publication = Publication {
-                    identity: rmp_serde::to_vec(&identity)?,
                     version: digest::version(&bytes),
                     reports: Reports::default(),
                 };
                 entry.insert(Gateway {
+                    identity: rmp_serde::to_vec(&identity)?,
                     certificate: identity.certificate,
                     updates: watch::channel(bytes.into()).0,
                     publication,
                 })
             }
         };
-        Ok(gateway.publication.clone())
+        Ok((gateway.identity.clone(), gateway.publication.clone()))
     }
 
     /// stop serving credentials as soon as their gateway is no longer eligible.
@@ -175,22 +188,25 @@ impl<'a> Hub<'a> {
         let subscription = self
             .gateways
             .borrow()
-            .values()
-            .find(|g| g.certificate == leaf.as_ref())
-            .map(|g| (g.updates.subscribe(), g.publication.reports.clone()));
+            .iter()
+            .find(|(_, g)| g.certificate == leaf.as_ref())
+            .map(|(uid, g)| {
+                (uid.clone(), g.updates.subscribe(), g.publication.reports.clone())
+            });
         // a client may have missed withdrawal while disconnected from this leader.
-        let Some((mut updates, reports)) = subscription else {
+        let Some((uid, mut updates, reports)) = subscription else {
             return distribution::write(&mut stream, REVOKED).await;
         };
         let version = Rc::new(RefCell::new(Vec::new()));
-        if reports.borrow_mut().insert(pod.clone(), version.clone()).is_some() {
-            self.changed.notify_one();
-        }
+        reports.borrow_mut().insert(pod.clone(), version.clone());
+        self.mark(&uid);
+        let current =
+            || reports.borrow().get(&pod).is_some_and(|v| Rc::ptr_eq(v, &version));
         let _disconnect = DropGuard::new((), |_| {
             // a previous connection may finish after the same pod has reconnected.
-            if reports.borrow().get(&pod).is_some_and(|v| Rc::ptr_eq(v, &version)) {
+            if current() {
                 reports.borrow_mut().remove(&pod);
-                self.changed.notify_one();
+                self.mark(&uid);
             }
         });
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -212,9 +228,9 @@ impl<'a> Hub<'a> {
         let receive = async {
             loop {
                 let next = distribution::read(&mut reader, 64).await?;
-                if *version.borrow() != next {
+                if *version.borrow() != next && current() {
                     version.replace(next);
-                    self.changed.notify_one();
+                    self.mark(&uid);
                 }
             }
         };

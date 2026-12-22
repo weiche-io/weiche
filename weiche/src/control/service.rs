@@ -5,6 +5,7 @@ use super::{
     },
     Inputs,
     compile::{Binding, ListenerReport, compile},
+    hub::Publication,
     tls::{Policies, PolicyReports},
 };
 use kube::ResourceExt;
@@ -42,10 +43,10 @@ pub enum Rejection {
 
 /// current worker readiness or the provisioning failure that prevented it.
 pub enum Programming {
-    /// awaiting an address or a current worker revision.
+    /// no usable listener is published.
     Pending,
-    /// all ready endpoints have applied the desired revision.
-    Programmed,
+    /// the revision expected from every ready endpoint.
+    Published { publication: Publication, ready: bool },
     /// invalid or unavailable requested address, with the public explanation.
     AddressNotUsable(String),
     /// workload reconciliation failed and will be retried.
@@ -181,7 +182,7 @@ impl Plan {
 
     /// check whether every serving worker has applied this configuration.
     pub fn programmed(&self) -> bool {
-        matches!(self.programming, Programming::Programmed)
+        matches!(self.programming, Programming::Published { ready: true, .. })
     }
 
     /// reserve supported listener ports even while a certificate or route is pending.

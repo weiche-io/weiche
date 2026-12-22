@@ -333,8 +333,10 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
         ),
     };
     let (ready_reason, ready_message) = match &plan.programming {
-        Programming::Programmed => ("Programmed", READINESS),
-        Programming::Pending => ("Pending", READINESS),
+        Programming::Published { ready: true, .. } => ("Programmed", READINESS),
+        Programming::Pending | Programming::Published { ready: false, .. } => {
+            ("Pending", READINESS)
+        }
         Programming::AddressNotUsable(message) => ("AddressNotUsable", message.as_str()),
         Programming::NoResources => {
             ("NoResources", "could not provision proxy resources; see controller logs")

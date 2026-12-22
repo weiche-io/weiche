@@ -11,19 +11,23 @@ use super::{
     hub::Hub,
     provision::{self, Applied},
     service::{Plan, Programming},
-    status::update_status,
+    status::{update_gateway, update_status},
 };
 use anyhow::Context;
 use k8s_openapi::api::rbac::v1::RoleBinding;
 use kube::{Api, Client, ResourceExt};
 use kube_lease_manager::LeaseManagerBuilder;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    time::{Instant, sleep_until},
+};
 
 /// start resource watches and reconcile while holding the writer lease.
 pub async fn run() -> anyhow::Result<()> {
@@ -126,11 +130,11 @@ async fn reconcile(
     let mut applied = Applied::default();
     let mut previous = None;
     let mut allowed = BTreeSet::new();
-    let mut refresh = tokio::time::Instant::now();
+    let mut refresh = Instant::now();
     loop {
         changes.mark_unchanged();
         applied.expire();
-        if tokio::time::Instant::now() >= refresh {
+        if Instant::now() >= refresh {
             // a removed Helm grant revokes established streams as well as new pods.
             for ns in &settings.namespaces {
                 match authorized(client, ns, &settings.installation.provisioner_binding)
@@ -150,7 +154,7 @@ async fn reconcile(
                     ),
                 }
             }
-            refresh = tokio::time::Instant::now() + Duration::from_secs(15);
+            refresh = Instant::now() + Duration::from_secs(15);
         }
         let resources = stores.snapshot();
         let inputs = Inputs::new(&resources);
@@ -217,13 +221,69 @@ async fn reconcile(
         }
         drop(resources);
         let accepted = plans.iter().filter(|p| p.accepted()).count();
-        let programmed = plans.iter().filter(|p| p.programmed()).count();
-        metrics.reconciled(!retry, plans.len(), accepted, programmed);
-        tokio::select! {
-            _ = hub.changed.notified() => {},
-            change = changes.changed() => {change.context("gateway watches stopped")?;}
-            _ = tokio::time::sleep_until(refresh) => {},
-            _ = tokio::time::sleep(Duration::from_secs(1)), if retry => {}
+        let total = plans.len();
+        let mut programmed = plans.iter().filter(|p| p.programmed()).count();
+        metrics.reconciled(!retry, total, accepted, programmed);
+        let mut serving: HashMap<_, _> = plans
+            .into_iter()
+            .filter(|p| matches!(p.programming, Programming::Published { .. }))
+            .filter_map(|p| Some((p.gateway.uid()?, p)))
+            .collect();
+        let mut deadline = refresh;
+        if retry {
+            deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+        }
+        'observe: loop {
+            let pending = tokio::select! {
+                biased;
+                change = changes.changed() => {
+                    change.context("gateway watches stopped")?;
+                    break;
+                }
+                _ = sleep_until(deadline) => break,
+                pending = hub.changed() => pending,
+            };
+            let mut ok = true;
+            for uid in pending {
+                // a full pass resamples all workers, including the rest of this batch.
+                if changes.has_changed()? || Instant::now() >= deadline {
+                    break 'observe;
+                }
+                let Some(plan) = serving.get_mut(&uid) else { continue };
+                let was_ready = plan.programmed();
+                let addresses = std::mem::take(&mut plan.addresses);
+                if let Err(error) = provision::observe(
+                    stores,
+                    settings.installation.service.addresses.typ,
+                    plan,
+                ) {
+                    log!(
+                        warn,
+                        "could not observe gateway",
+                        gateway = uid.as_str(),
+                        error = error.to_string()
+                    );
+                    ok = false;
+                }
+                if plan.programmed() == was_ready && plan.addresses == addresses {
+                    continue;
+                }
+                programmed =
+                    programmed - usize::from(was_ready) + usize::from(plan.programmed());
+                if let Err(error) = update_gateway(client, plan).await {
+                    log!(
+                        warn,
+                        "could not update gateway status",
+                        gateway = uid.as_str(),
+                        error = error.to_string()
+                    );
+                    ok = false;
+                }
+            }
+            metrics.reconciled(ok, total, accepted, programmed);
+            if !ok {
+                deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+            }
         }
     }
 }
