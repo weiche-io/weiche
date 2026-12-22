@@ -10,6 +10,7 @@ use super::{
     http1::{Idle, Lease},
     http2::Http2Connection,
 };
+use asyncband::event::ManualResetEvent;
 use bytes::Bytes;
 use http::Response;
 use http_body::{Body, Frame, SizeHint};
@@ -51,10 +52,8 @@ impl Drop for Slot {
 pub struct Endpoint {
     /// immutable address, protocol and TLS identity.
     pub key: EndpointKey,
-    /// whether new requests may use this generation.
-    pub enabled: Cell<bool>,
-    /// wake waiters when the endpoint is retired.
-    pub closed: Notify,
+    /// stays set for this generation, even if the same address returns.
+    pub retired: ManualResetEvent,
     /// idle reusable HTTP/1 connections.
     pub idle: RefCell<Vec<Idle>>,
     /// multiplexed HTTP/2 transports.
@@ -66,12 +65,23 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// retire this pool or endpoint and wake pending requests.
-    fn close(&self) {
-        self.enabled.set(false);
+    /// stop new handshakes and release idle transports for this generation.
+    fn retire(&self) {
+        self.retired.set();
         self.idle.borrow_mut().clear();
         self.http2.borrow_mut().clear();
-        self.closed.notify_waiters();
+    }
+
+    /// retirement wins a tie with a completed handshake on this worker.
+    pub async fn dial<T>(
+        &self,
+        handshake: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.retired.wait() => anyhow::bail!("backend was removed while connecting"),
+            result = handshake => result,
+        }
     }
 
     /// evict closed and expired idle transports.
@@ -175,7 +185,7 @@ impl ConnectionPool {
                 true
             } else {
                 // leases retain this disabled generation across address removal/re-addition.
-                endpoint.close();
+                endpoint.retire();
                 false
             }
         });
@@ -183,8 +193,7 @@ impl ConnectionPool {
             endpoints.entry(key.clone()).or_insert_with(|| {
                 Rc::new(Endpoint {
                     key: key.clone(),
-                    enabled: Cell::new(true),
-                    closed: Notify::new(),
+                    retired: ManualResetEvent::new(),
                     idle: RefCell::new(Vec::new()),
                     http2: RefCell::new(Vec::new()),
                     connecting: Cell::new(false),
@@ -205,7 +214,7 @@ impl ConnectionPool {
         self.closed.set(true);
         self.reaper.borrow_mut().take();
         for endpoint in self.endpoints.borrow().values() {
-            endpoint.close();
+            endpoint.retire();
         }
         self.budget.changed.notify_waiters();
     }
@@ -230,7 +239,7 @@ impl ConnectionPool {
     pub fn watch_capacity(&self, endpoint: &Endpoint) -> anyhow::Result<Notified<'_>> {
         // retirement may have already woken the waiters for this endpoint.
         anyhow::ensure!(
-            !self.closed.get() && endpoint.enabled.get(),
+            !self.closed.get() && !endpoint.retired.is_set(),
             "backend was removed or pool closed"
         );
         // notify_waiters covers changes after creation, even before the first poll.
@@ -248,24 +257,6 @@ impl ConnectionPool {
         }
         self.budget.live.set(live + 1);
         Some(Slot { budget: self.budget.clone() })
-    }
-
-    /// cancel a handshake if its endpoint is removed.
-    pub async fn dial<T>(
-        &self,
-        endpoint: &Endpoint,
-        handshake: impl Future<Output = anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        let transport = tokio::select! {
-            result = handshake => result?,
-            _ = endpoint.closed.notified() => anyhow::bail!("backend was removed while connecting"),
-        };
-        // the handshake and retirement can both be ready when select polls them.
-        anyhow::ensure!(
-            endpoint.enabled.get() && !self.closed.get(),
-            "backend was removed while connecting"
-        );
-        Ok(transport)
     }
 }
 

@@ -39,7 +39,7 @@ impl Idle {
 impl Endpoint {
     /// publish a reusable connection and notify waiting requests.
     fn put(&self, connection: Connection) {
-        if self.enabled.get() && connection.socket.finished() {
+        if !self.retired.is_set() && connection.socket.finished() {
             self.idle
                 .borrow_mut()
                 .push(Idle { connection, since: Instant::now() });
@@ -59,7 +59,7 @@ impl ConnectionPool {
             let changed = self.watch_capacity(&endpoint)?;
             let idle = if reuse { endpoint.idle.borrow_mut().pop() } else { None };
             if let Some(idle) = idle {
-                if idle.reusable(self.idle_timeout) && endpoint.enabled.get() {
+                if idle.reusable(self.idle_timeout) {
                     return Ok(Lease {
                         connection: idle.connection,
                         endpoint,
@@ -70,7 +70,7 @@ impl ConnectionPool {
                 continue;
             }
             if let Some(slot) = self.try_reserve() {
-                let io = self.dial(&endpoint, open(&endpoint.key, &self.tcp)).await?;
+                let io = endpoint.dial(open(&endpoint.key, &self.tcp)).await?;
                 let socket = Socket::new(io, self.http1.clone());
                 let connection = Connection { socket, _slot: slot };
                 return Ok(Lease { connection, endpoint, reused: false, upload: None });

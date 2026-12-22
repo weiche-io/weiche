@@ -48,7 +48,7 @@ impl ConnectionPool {
                 let transport = tokio::select! {
                     biased;
                     lease = self.wait_http2(endpoint) => return lease,
-                    result = self.dial(endpoint, self.connect_http2(endpoint)) => result?,
+                    result = endpoint.dial(self.connect_http2(endpoint)) => result?,
                 };
                 let connection = Rc::new(Http2Connection {
                     transport,
