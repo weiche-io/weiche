@@ -49,7 +49,7 @@ send_wrapper = "0.6"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
-stellio = { git = "https://github.com/weiche-io/stellio.git", rev = "e8b526239d1c2c62a598948980f49aaa8b768c90" }
+stellio = { git = "https://github.com/weiche-io/stellio.git", rev = "1e7b37f7f35c2b31b2f3914f9f3a3ca71a45dfde" }
 tokio-rustls = { version = "0.26", default-features = false, features = [
     "aws_lc_rs",
 ] }

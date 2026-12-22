@@ -23,8 +23,8 @@ use stellio::net::{self, BufResult, Recv, TcpStream};
 pub struct Receiver(Option<Recv>);
 
 impl Receiver {
-    /// lend only the unused tail. the codec can still consume its existing prefix
-    /// while the kernel fills the next window.
+    /// move an empty window directly into the receive. when the codec still
+    /// owns a prefix, lend only the spare tail until the completion arrives.
     fn receive(
         &mut self,
         cx: &mut Context<'_>,
@@ -34,7 +34,12 @@ impl Receiver {
     ) -> Poll<io::Result<usize>> {
         let pending = self.0.get_or_insert_with(|| {
             buf.reserve(window);
-            socket.recv_limit(buf.split_off(buf.len()), window)
+            let tail = if buf.is_empty() {
+                std::mem::take(buf)
+            } else {
+                buf.split_off(buf.len())
+            };
+            socket.recv_limit(tail, window)
         });
         let BufResult(result, tail) = ready!(Pin::new(pending).poll(cx));
         self.0 = None;
