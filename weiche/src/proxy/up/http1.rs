@@ -44,7 +44,7 @@ impl Watch {
                 let Some(key) = watch.key.get() else { return Poll::Pending };
                 let Some(endpoint) = endpoint.upgrade() else { return Poll::Ready(()) };
                 // EOF, unsolicited data and errors all invalidate an idle socket.
-                let ready = endpoint.idle.borrow()[&key].socket.poll_readable(cx);
+                let ready = endpoint.idle.borrow()[&key].socket.poll_prefetch(cx);
                 if ready.is_pending() {
                     return Poll::Pending;
                 }
@@ -100,7 +100,7 @@ impl ConnectionPool {
                 // before sending anything on a potentially closed transport.
                 let socket = &connection.socket;
                 if since.elapsed() < self.idle_timeout
-                    && poll_fn(|cx| Poll::Ready(socket.poll_readable(cx).is_pending()))
+                    && poll_fn(|cx| Poll::Ready(socket.poll_prefetch(cx).is_pending()))
                         .await
                 {
                     drop(changed);

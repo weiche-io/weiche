@@ -14,6 +14,7 @@ use std::{
     pin::pin,
     rc::Rc,
 };
+use stellio::net::BufResult;
 
 /// the response lease owns the writer. delivery borrows it for one poll at a time.
 pub type Upload = RefCell<LocalBoxFuture<'static, ()>>;
@@ -46,14 +47,14 @@ impl Socket {
         let method = head.method.clone();
         // only the first send can prove that a stale connection accepted no bytes.
         let bytes = buf.freeze();
-        let stellio::net::BufResult(result, mut bytes) = match &*self.writer {
+        let BufResult(result, mut bytes) = match &*self.writer {
             Writer::Plain(writer, _) => writer.send(bytes).await,
             Writer::Tls(tls) => {
                 let result = poll_fn(|cx| {
                     tls.borrow_mut().write_plaintext(cx, &[IoSlice::new(&bytes)])
                 })
                 .await;
-                stellio::net::BufResult(result, bytes)
+                BufResult(result, bytes)
             }
         };
         let n = match result {
@@ -69,16 +70,16 @@ impl Socket {
         bytes.advance(n);
         if !bytes.is_empty() || matches!(&*self.writer, Writer::Tls(_)) {
             // rustls may have accepted the entire head into its record queue.
-            self.write_bytes(bytes).await?;
+            self.writer.write_bytes(bytes).await?;
         }
 
         if body.is_end_stream() {
             // even an empty chunked message needs its terminating chunk.
-            self.write_body(plan.encoder, body).await?;
+            self.writer.write_body(plan.encoder, body).await?;
             return self.response(&method, plan.keep_alive).await;
         }
         let mut receive = pin!(self.response(&method, plan.keep_alive));
-        let mut writer = self.clone();
+        let writer = self.writer.clone();
         let mut send =
             Box::pin(async move { writer.write_body(plan.encoder, body).await });
         let (mut reply, pending) = tokio::select! {
@@ -104,10 +105,10 @@ impl Socket {
             && !reply.response.body().is_end_stream()
             && let Some(send) = pending
         {
-            let socket = self.clone();
+            let writer = self.writer.clone();
             let upload: LocalBoxFuture<'static, ()> = Box::pin(async move {
                 if send.await.is_err() {
-                    let _ = socket.shutdown().await;
+                    let _ = writer.shutdown().await;
                 }
             });
             reply.upload = Some(Rc::new(RefCell::new(upload)));

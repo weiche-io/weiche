@@ -245,7 +245,7 @@ impl Server {
                         Some(end) => end,
                         None => {
                             // idle expiry follows the same bounded FIN path as peer EOF.
-                            match timeout(self.idle, socket.readable()).await {
+                            match timeout(self.idle, socket.prefetch()).await {
                                 Ok(Ok(true)) => {}
                                 Ok(Err(error)) => return Err(error),
                                 _ => return Ok(None),
@@ -272,7 +272,7 @@ impl Server {
                     tokio::select! {
                         biased;
                         result = &mut route => result?,
-                        more = socket.readable(), if socket.finished() => {
+                        more = socket.prefetch(), if socket.finished() => {
                             // FIN ends the request side only. the peer can still
                             // read the current response (RFC 9112 §9.6).
                             info.keep_alive &= more?;

@@ -173,7 +173,7 @@ async fn serve_connection(io: Io, render: &impl Fn() -> String) -> anyhow::Resul
                 .body(Full::new(Bytes::new())),
         }
         .expect("valid metrics response");
-        if !socket.respond(&info, response, false).await? || !socket.readable().await? {
+        if !socket.respond(&info, response, false).await? || !socket.prefetch().await? {
             break;
         }
     }

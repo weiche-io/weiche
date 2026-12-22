@@ -4,23 +4,25 @@ use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use http_kit_h1::proto::{BodyDecoder, BodyKind, Decoded};
 use std::{
+    cell::RefCell,
     io,
     pin::Pin,
+    rc::Rc,
     task::{Context, Poll, ready},
 };
 
 /// the only reader until the current message reaches its boundary.
 pub struct Incoming {
-    socket: Option<Socket>,
+    input: Option<Rc<RefCell<Input>>>,
     fixed: bool,
 }
 
 impl Socket {
     pub fn incoming(&self, kind: BodyKind) -> Incoming {
         let decoder = BodyDecoder::new(kind);
-        let socket = (!decoder.is_done()).then(|| self.clone());
+        let input = (!decoder.is_done()).then(|| self.input.clone());
         self.input.borrow_mut().decoder = decoder;
-        Incoming { socket, fixed: matches!(kind, BodyKind::Length(_)) }
+        Incoming { input, fixed: matches!(kind, BodyKind::Length(_)) }
     }
 }
 
@@ -54,10 +56,10 @@ impl Body for Incoming {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        let Some(socket) = &self.socket else { return Poll::Ready(None) };
-        let result = ready!(socket.input.borrow_mut().poll_decode(cx));
-        if result.is_err() || socket.finished() {
-            self.socket = None;
+        let Some(input) = &self.input else { return Poll::Ready(None) };
+        let result = ready!(input.borrow_mut().poll_decode(cx));
+        if result.is_err() || input.borrow().decoder.is_done() {
+            self.input = None;
         }
         Poll::Ready(match result {
             Ok(Decoded::Data(data)) => Some(Ok(Frame::data(data))),
@@ -68,14 +70,14 @@ impl Body for Incoming {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.socket.is_none()
+        self.input.is_none()
     }
 
     fn size_hint(&self) -> SizeHint {
-        match &self.socket {
+        match &self.input {
             None => SizeHint::with_exact(0),
-            Some(socket) if self.fixed => SizeHint::with_exact(
-                socket.input.borrow().decoder.raw_run().expect("fixed body"),
+            Some(input) if self.fixed => SizeHint::with_exact(
+                input.borrow().decoder.raw_run().expect("fixed body"),
             ),
             Some(_) => SizeHint::default(),
         }
