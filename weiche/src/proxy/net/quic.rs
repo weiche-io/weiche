@@ -3,7 +3,7 @@
 use super::super::super::log;
 use super::super::driver::{Driver, datagrams};
 use super::super::{
-    admission::Permit,
+    admission::{Admission, Permit},
     http::ProxyService,
     http::server::Binding,
     tls::ServerTls,
@@ -21,7 +21,13 @@ use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
-use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    io,
+    net::SocketAddr,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use stellio::time::{timeout, timeout_at};
 use tokio::sync::watch;
 
@@ -75,7 +81,7 @@ impl Drop for Listener {
 impl Listener {
     /// configure the TLS identity, QUIC version and transport limits before accepting.
     pub fn bind(
-        worker: &Rc<Worker>,
+        worker: &Worker,
         address: SocketAddr,
         http: &HttpListener,
     ) -> io::Result<(Self, Task)> {
@@ -113,7 +119,20 @@ impl Listener {
             Some(quic.advertised_port.map_or(binding.port, |port| port.get())),
         );
         let incoming = Acceptor { endpoint, config, keys, updates };
-        let serve = serve(incoming, worker.clone(), binding.clone(), stop.clone());
+        let sessions = Sessions {
+            service: service.clone(),
+            binding: binding.clone(),
+            stop: stop.clone(),
+            handshake: worker.runtime.tls_handshake_timeout,
+            buffer: worker.runtime.http_max_buffer,
+            drain: worker.runtime.connection_drain_timeout,
+        };
+        let serve = serve(
+            incoming,
+            sessions,
+            worker.admission.clone(),
+            worker.runtime.worker_drain_timeout,
+        );
         // keep polling Quinn through wait_idle. dropping this listener also drops
         // every driver, including submissions still waiting in the channel.
         let task = async move {
@@ -141,15 +160,31 @@ struct Acceptor {
     updates: watch::Receiver<Rc<[Arc<ServerTls>]>>,
 }
 
+/// established sessions need neither the listener registry nor its admission budget.
+struct Sessions {
+    /// route requests on the listener that accepted this connection.
+    service: Rc<ProxyService>,
+    /// immutable listener identity.
+    binding: Rc<Binding>,
+    /// broadcast removal to all connections in this generation.
+    stop: Rc<ManualResetEvent>,
+    /// deadline for establishing QUIC and HTTP/3.
+    handshake: Duration,
+    /// decoded header limit.
+    buffer: usize,
+    /// time to finish a session on listener removal.
+    drain: Duration,
+}
+
 /// drive admissions concurrently, then bound the lifetime of all remaining work.
 async fn serve(
     acceptor: Acceptor,
-    worker: Rc<Worker>,
-    binding: Rc<Binding>,
-    stop: Rc<ManualResetEvent>,
+    sessions: Sessions,
+    admission: Arc<Admission>,
+    drain: Duration,
 ) -> io::Result<()> {
     let Acceptor { endpoint, mut config, mut keys, mut updates } = acceptor;
-    let stopping = stop.wait();
+    let stopping = sessions.stop.wait();
     tokio::pin!(stopping);
     let mut connections = FuturesUnordered::new();
     loop {
@@ -166,10 +201,10 @@ async fn serve(
             Some(()) = connections.next(), if !connections.is_empty() => {},
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                if let Some(permit) = worker.admission.acquire() {
+                if let Some(permit) = admission.acquire() {
                     // the first packet may predate a reload. pin the resolver used by this handshake.
                     match incoming.accept_with(Arc::new(config.clone())) {
-                        Ok(connecting) => connections.push(connection(connecting, keys.clone(), &worker, &binding, permit, &stop)),
+                        Ok(connecting) => connections.push(sessions.connection(connecting, keys.clone(), permit)),
                         Err(error) => log!(debug, "quic accept failed", error = error.to_string()),
                     }
                 } else {
@@ -179,7 +214,7 @@ async fn serve(
         }
     }
     endpoint.set_server_config(None);
-    let deadline = Instant::now() + worker.runtime.worker_drain_timeout;
+    let deadline = Instant::now() + drain;
     let _ =
         timeout_at(deadline, async { while connections.next().await.is_some() {} }).await;
     drop(connections);
@@ -189,51 +224,46 @@ async fn serve(
     Ok(())
 }
 
-/// hold admission through QUIC negotiation, HTTP/3 setup and the session's drain.
-async fn connection(
-    connecting: Connecting,
-    keys: Arc<Certificates>,
-    worker: &Worker,
-    binding: &Binding,
-    _permit: Permit,
-    stop: &ManualResetEvent,
-) {
-    let config = &worker.runtime;
-    let mut stopping = std::pin::pin!(stop.wait());
-    let handshake = async {
-        let transport = connecting.await?;
-        // only a completed rustls handshake can select a listener for this session.
-        let hello = transport
-            .handshake_data()
-            .and_then(|data| data.downcast::<HandshakeData>().ok())
-            .ok_or_else(|| io::Error::other("missing QUIC TLS handshake"))?;
-        // a resumed connection must still select a listener from its handshake configuration.
-        let selected = ServerTls::for_sni(&keys.0, hello.server_name.as_deref())
-            .ok_or_else(|| io::Error::other("SNI does not match a listener hostname"))?
-            .hostname
-            .clone();
-        drop(keys);
-        Ok::<_, anyhow::Error>((
-            h3::Session::new(transport, config.http_max_buffer).await?,
-            selected,
-        ))
-    };
-    let (session, selected) = tokio::select! {
-        biased;
-        _ = &mut stopping => return,
-        result = timeout(config.tls_handshake_timeout, handshake) => match result {
-            Ok(Ok(session)) => session,
-            Ok(Err(error)) => { log!(debug, "quic handshake failed", error = error.to_string()); return; }
-            Err(_) => { log!(debug, "quic handshake timed out"); return; }
-        }
-    };
-    session
-        .serve(
-            &worker.server.service,
-            binding,
-            &selected,
-            stopping,
-            config.connection_drain_timeout,
-        )
-        .await;
+impl Sessions {
+    /// hold admission through QUIC negotiation, HTTP/3 setup and the session's drain.
+    async fn connection(
+        &self,
+        connecting: Connecting,
+        keys: Arc<Certificates>,
+        _permit: Permit,
+    ) {
+        let mut stopping = std::pin::pin!(self.stop.wait());
+        let handshake = async {
+            let transport = connecting.await?;
+            // only a completed rustls handshake can select a listener for this session.
+            let hello = transport
+                .handshake_data()
+                .and_then(|data| data.downcast::<HandshakeData>().ok())
+                .ok_or_else(|| io::Error::other("missing QUIC TLS handshake"))?;
+            // a resumed connection must still select a listener from its handshake configuration.
+            let selected = ServerTls::for_sni(&keys.0, hello.server_name.as_deref())
+                .ok_or_else(|| {
+                    io::Error::other("SNI does not match a listener hostname")
+                })?
+                .hostname
+                .clone();
+            drop(keys);
+            Ok::<_, anyhow::Error>((
+                h3::Session::new(transport, self.buffer).await?,
+                selected,
+            ))
+        };
+        let (session, selected) = tokio::select! {
+            biased;
+            _ = &mut stopping => return,
+            result = timeout(self.handshake, handshake) => match result {
+                Ok(Ok(session)) => session,
+                Ok(Err(error)) => { log!(debug, "quic handshake failed", error = error.to_string()); return; }
+                Err(_) => { log!(debug, "quic handshake timed out"); return; }
+            }
+        };
+        session
+            .serve(&self.service, &self.binding, &selected, stopping, self.drain)
+            .await;
+    }
 }

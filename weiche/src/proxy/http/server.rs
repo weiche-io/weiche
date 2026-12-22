@@ -70,6 +70,12 @@ impl Listener {
 pub struct Server {
     /// worker-local routes and connection pools.
     pub service: Rc<ProxyService>,
+    /// settings used after TCP admission, independent of listener ownership.
+    nodelay: bool,
+    /// bound incomplete TLS handshakes.
+    handshake: Duration,
+    /// allow active exchanges to finish after shutdown.
+    drain: Duration,
     /// HTTP/1 server with upgrade support.
     http1: Limits,
     /// time allowed to finish each request head.
@@ -89,6 +95,9 @@ impl Server {
         Self {
             http1,
             service: Rc::new(service),
+            nodelay: config.tcp.nodelay,
+            handshake: config.tls_handshake_timeout,
+            drain: config.connection_drain_timeout,
             http2,
             header: config.http_header_timeout,
             idle: config.downstream_idle_timeout,
@@ -99,7 +108,7 @@ impl Server {
 impl Worker {
     /// bind an HTTP socket and watch its certificate table until the accept loop drains.
     pub fn bind_http(
-        self: &Rc<Self>,
+        &self,
         address: SocketAddr,
         listener: &Listener,
     ) -> io::Result<(HttpListener, Task)> {
@@ -107,22 +116,25 @@ impl Worker {
         let binding = Rc::new(listener.binding.clone());
         let (certs, mut rx) = watch::channel(Rc::from(listener.tls.as_slice()));
         let http = HttpListener { binding: binding.clone(), certs };
-        let worker = self.clone();
+        let admission = self.admission.clone();
+        let server = self.server.clone();
+        let protocol = self.proxy_protocol.clone();
+        let drain = self.runtime.worker_drain_timeout;
         let task = async move {
             let (stop, guard) = shutdown::new();
             let guard = guard.into_watch();
             let mut connections = stream::FuturesUnordered::new();
             let result = tcp::accept(
-                &worker.admission,
+                &admission,
                 socket,
                 &mut rx,
                 &mut connections,
                 |accepted, certs, permit| {
-                    worker.clone().serve(
+                    server.clone().serve(
                         binding.clone(),
                         certs.borrow().clone(),
                         accepted,
-                        worker.proxy_protocol.get(),
+                        protocol.get(),
                         permit,
                         guard.clone(),
                     )
@@ -130,13 +142,15 @@ impl Worker {
             )
             .await;
             stop.request_shutdown();
-            (result, tcp::drain(connections, worker.runtime.worker_drain_timeout))
+            (result, tcp::drain(connections, drain))
         };
         Ok((http, task.boxed_local()))
     }
+}
 
+impl Server {
     /// retain admission through HTTP serving and any subsequent tunnel.
-    pub async fn serve(
+    async fn serve(
         self: Rc<Self>,
         listener: Rc<Binding>,
         certs: Rc<[Arc<ServerTls>]>,
@@ -148,7 +162,7 @@ impl Worker {
         if guard.is_shutdown_requested() {
             return;
         }
-        if let Err(error) = stream.set_nodelay(self.runtime.tcp.nodelay) {
+        if let Err(error) = stream.set_nodelay(self.nodelay) {
             log!(
                 warn,
                 "failed to set tcp nodelay",
@@ -167,35 +181,34 @@ impl Worker {
             .await
             .ok()?;
             if !listener.tls {
-                let first = Instant::now() + self.server.header;
+                let first = Instant::now() + self.header;
                 let h2 = timeout_at(first, tcp::http2(&stream)).await.ok()?.ok()?;
                 return Some((peer, Io::downstream(stream), h2, None, first));
             }
             let handshake = accept_tls(stream, &certs);
-            let (stream, selected) =
-                match timeout(self.runtime.tls_handshake_timeout, handshake).await {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(error)) => {
-                        log!(
-                            debug,
-                            "tls handshake failed",
-                            peer = peer.to_string(),
-                            error = error.to_string()
-                        );
-                        return None;
-                    }
-                    Err(_) => {
-                        log!(debug, "tls handshake timed out", peer = peer.to_string());
-                        return None;
-                    }
-                };
+            let (stream, selected) = match timeout(self.handshake, handshake).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    log!(
+                        debug,
+                        "tls handshake failed",
+                        peer = peer.to_string(),
+                        error = error.to_string()
+                    );
+                    return None;
+                }
+                Err(_) => {
+                    log!(debug, "tls handshake timed out", peer = peer.to_string());
+                    return None;
+                }
+            };
             let h2 = stream.negotiated_alpn() == Some(b"h2");
             Some((
                 peer,
                 Io::tls(stream),
                 h2,
                 Some(selected),
-                Instant::now() + self.server.header,
+                Instant::now() + self.header,
             ))
         };
         let negotiated = tokio::select! {
@@ -205,12 +218,12 @@ impl Worker {
         };
         let Some((peer, stream, h2, tls_listener, first)) = negotiated else { return };
         drop(certs);
-        let drain = self.runtime.connection_drain_timeout;
+        let drain = self.drain;
         let owner = Owner { _permit: permit, tls_listener, drain, guard, first };
         let result = if h2 {
-            self.server.serve_http2(stream, &listener, peer, &owner).await
+            self.serve_http2(stream, &listener, peer, &owner).await
         } else {
-            self.server.serve_http1(stream, &listener, peer, &owner).await
+            self.serve_http1(stream, &listener, peer, &owner).await
         };
         if let Err(error) = result {
             log!(
@@ -221,9 +234,7 @@ impl Worker {
             );
         }
     }
-}
 
-impl Server {
     /// process pipelined requests in order, draining only the active exchange.
     async fn serve_http1(
         &self,

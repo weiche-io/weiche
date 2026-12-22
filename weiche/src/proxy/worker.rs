@@ -57,7 +57,7 @@ impl HttpListener {
     }
 }
 
-/// resources shared by listener tasks on one Stellio runtime.
+/// the reconciliation loop owns the worker and lends resources at bind time.
 pub struct Worker {
     /// index in the reuseport group and worker status table.
     pub id: usize,
@@ -70,7 +70,7 @@ pub struct Worker {
     /// datagram reservations and status reports for the group.
     pub group: Arc<ListenerGroup>,
     /// worker-local HTTP service shared by TCP and QUIC listeners.
-    pub server: Server,
+    pub server: Rc<Server>,
 }
 
 /// each bind owns its completion, so a late exit cannot retire a replacement.
@@ -107,11 +107,7 @@ struct Listeners {
 
 impl Listeners {
     /// apply routes and report actual bindings after retiring obsolete socket owners.
-    fn reconcile(
-        &mut self,
-        worker: &Rc<Worker>,
-        snapshot: Arc<PublishedSnapshot>,
-    ) -> bool {
+    fn reconcile(&mut self, worker: &Worker, snapshot: Arc<PublishedSnapshot>) -> bool {
         worker.server.service.apply(&snapshot);
         let gateway = &snapshot.gateway;
         worker.proxy_protocol.set(gateway.proxy_protocol);
@@ -211,7 +207,7 @@ impl Listeners {
     /// follow terminating HTTP bindings unless an explicit UDP route owns the address.
     fn reconcile_http3(
         &mut self,
-        worker: &Rc<Worker>,
+        worker: &Worker,
         gateway: &GatewaySnapshot,
         changed: bool,
     ) -> bool {
@@ -366,15 +362,15 @@ pub async fn run(
     let incoming = group.steering.start(id, stop.clone());
     let snapshot = config.borrow_and_update().clone();
     let service = ProxyService::new(snapshot, &runtime, metrics);
-    let server = Server::new(service, &runtime);
-    let worker = Rc::new(Worker {
+    let server = Rc::new(Server::new(service, &runtime));
+    let worker = Worker {
         id,
         runtime,
         proxy_protocol: Rc::default(),
         admission,
         group,
         server,
-    });
+    };
     let mut listeners = Listeners::default();
     let stopping = stop.shutdown_requested();
     tokio::pin!(stopping);
