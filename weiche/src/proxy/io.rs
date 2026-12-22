@@ -10,11 +10,10 @@ use super::super::traffic::{Event, Flow, Protocol};
 use bytes::BytesMut;
 use std::{
     io,
-    net::Shutdown,
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use stellio::net::{Recv, TcpStream};
+use stellio::net::{BufResult, Reader, Recv, TcpStream, Writer};
 
 /// outstanding receive retained across protocol events, timeouts and writer wakes.
 #[derive(Default)]
@@ -26,7 +25,7 @@ impl Receiver {
     fn receive(
         &mut self,
         cx: &mut Context<'_>,
-        socket: &TcpStream,
+        socket: &Reader,
         buf: &mut BytesMut,
         window: usize,
     ) -> Poll<io::Result<usize>> {
@@ -34,18 +33,17 @@ impl Receiver {
             buf.reserve(window);
             socket.recv_limit(buf.split_off(buf.len()), window)
         });
-        let result = ready!(Pin::new(pending).poll(cx));
+        let BufResult(result, tail) = ready!(Pin::new(pending).poll(cx));
         self.0 = None;
-        let (tail, n) = result?;
         buf.unsplit(tail);
-        Poll::Ready(Ok(n))
+        Poll::Ready(result)
     }
 }
 
 /// worker-local HTTP transport covering plain TCP and encrypted records.
 pub enum Io {
     /// cleartext socket with optional downstream accounting and a live receive.
-    Plain(TcpStream, Flow, Receiver),
+    Plain(Reader, Writer, Flow, Receiver),
     /// rustls session with independent ciphertext operations.
     Tls(Box<TlsIo>),
 }
@@ -53,12 +51,17 @@ pub enum Io {
 impl Io {
     /// build a plain HTTP transport over an established socket.
     pub fn plain(stream: TcpStream) -> Self {
-        Self::Plain(stream, Flow::default(), Receiver::default())
+        Self::tcp(stream, Flow::default())
     }
 
     /// keep upstream connections and metrics sockets outside downstream sampling.
     pub fn downstream(stream: TcpStream) -> Self {
-        Self::Plain(stream, Flow::open(Protocol::Http), Receiver::default())
+        Self::tcp(stream, Flow::open(Protocol::Http))
+    }
+
+    fn tcp(stream: TcpStream, flow: Flow) -> Self {
+        let (reader, writer) = stream.into_split();
+        Self::Plain(reader, writer, flow, Receiver::default())
     }
 
     /// retain handshake read-ahead for the HTTP codec.
@@ -75,7 +78,7 @@ impl Io {
     ) -> Poll<io::Result<usize>> {
         match self {
             Self::Tls(tls) => tls.plaintext(cx, buf, window),
-            Self::Plain(socket, flow, rx) => {
+            Self::Plain(socket, _, flow, rx) => {
                 let n = ready!(rx.receive(cx, socket, buf, window))?;
                 flow.read(n);
                 Poll::Ready(Ok(n))
@@ -90,9 +93,9 @@ impl Io {
     ) -> Poll<io::Result<impl Future<Output = io::Result<()>> + use<>>> {
         let (socket, flow) = match self {
             Self::Tls(tls) => (ready!(tls.close_notify(cx))?, Flow::default()),
-            Self::Plain(socket, flow, _) => (&*socket, flow.clone()),
+            Self::Plain(_, socket, flow, _) => (&*socket, flow.clone()),
         };
-        let shutdown = socket.shutdown(Shutdown::Write);
+        let shutdown = socket.shutdown();
         Poll::Ready(Ok(async move {
             match shutdown.await {
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => {}

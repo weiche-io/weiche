@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll, ready},
 };
-use stellio::net::{SendBytes, TcpStream};
+use stellio::net::{BufResult, Reader, SendBytes, TcpStream, Writer};
 
 /// either half can drive the same send while the other is waiting on it.
 #[derive(Default)]
@@ -33,8 +33,10 @@ impl ArcWake for SendWake {
 pub struct Transport {
     /// downstream ciphertext only, including the handshake.
     pub trace: Flow,
-    /// socket shared by independent receive and send requests.
-    pub socket: TcpStream,
+    /// record input stays live while rustls flushes the previous flight.
+    reader: Reader,
+    /// send records and the final FIN on the same direction.
+    pub writer: Writer,
     /// received records and the next unread byte.
     pub input: Cursor<BytesMut>,
     /// pending receive shared by the handshake and application.
@@ -52,9 +54,11 @@ pub struct Transport {
 impl Transport {
     /// reserve the reusable record buffer once per connection.
     pub fn new(socket: TcpStream) -> Self {
+        let (reader, writer) = socket.into_split();
         Self {
             trace: Flow::default(),
-            socket,
+            reader,
+            writer,
             input: Cursor::default(),
             rx: Receiver::default(),
             output: Vec::new(),
@@ -71,7 +75,7 @@ impl Transport {
         }
         let buf = self.input.get_mut();
         buf.clear();
-        let n = ready!(self.rx.receive(cx, &self.socket, buf, 64 * 1024))?;
+        let n = ready!(self.rx.receive(cx, &self.reader, buf, 64 * 1024))?;
         self.trace.read(n);
         self.input.set_position(0);
         Poll::Ready(Ok(()))
@@ -107,32 +111,36 @@ impl Transport {
                 if self.output.is_empty() {
                     return Poll::Ready(Ok(()));
                 }
-                self.send = Some(self.socket.send(mem::take(&mut self.output).into()));
+                self.send = Some(self.writer.send(mem::take(&mut self.output).into()));
             }
             let slot = if from_read { &self.wake.reader } else { &self.wake.writer };
             slot.register(cx.waker());
             let waker = waker_ref(&self.wake);
             let pending = self.send.as_mut().unwrap();
-            let result = ready!(Pin::new(pending).poll(&mut Context::from_waker(&waker)));
+            let BufResult(result, mut bytes) =
+                ready!(Pin::new(pending).poll(&mut Context::from_waker(&waker)));
             slot.take();
             self.send = None;
             match result {
                 // a zero send with records pending cannot make progress.
-                Ok((_, 0)) => {
+                Ok(0) => {
                     return Poll::Ready(Err(
                         self.fail_send(io::ErrorKind::WriteZero.into())
                     ));
                 }
-                Ok((mut bytes, n)) => {
+                Ok(n) => {
                     self.trace.record(Event::Down, n);
                     if n == bytes.len() {
                         self.output = bytes.into();
                     } else {
                         bytes.advance(n);
-                        self.send = Some(self.socket.send(bytes));
+                        self.send = Some(self.writer.send(bytes));
                     }
                 }
-                Err(error) => return Poll::Ready(Err(self.fail_send(error))),
+                Err(error) => {
+                    self.output = bytes.into();
+                    return Poll::Ready(Err(self.fail_send(error)));
+                }
             }
         }
     }

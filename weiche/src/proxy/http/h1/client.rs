@@ -50,9 +50,9 @@ impl Socket {
         let mut first = None;
         let encrypted = matches!(self.0.borrow().io, Io::Tls(_));
         let result = poll_fn(|cx| match &mut self.0.borrow_mut().io {
-            Io::Plain(socket, ..) => {
+            Io::Plain(_, socket, ..) => {
                 let send = first.get_or_insert_with(|| socket.send(bytes.clone()));
-                std::pin::Pin::new(send).poll(cx).map_ok(|(_, n)| n)
+                std::pin::Pin::new(send).poll(cx).map(|completion| completion.0)
             }
             Io::Tls(tls) => tls.write_plaintext(cx, &[IoSlice::new(&bytes)]),
         })

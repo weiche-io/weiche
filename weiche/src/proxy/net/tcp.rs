@@ -19,7 +19,7 @@ use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use rustls::pki_types::DnsName;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use stellio::{
-    net::{TcpListener, TcpStream},
+    net::{BufResult, TcpListener, TcpStream},
     time,
 };
 use tokio::sync::watch;
@@ -244,8 +244,9 @@ async fn read_prefix(
     wire.reserve(end - wire.len());
     while wire.len() < end {
         let remaining = end - wire.len();
-        let n;
-        (wire, n) = reader.recv_limit(wire, remaining).await?;
+        let BufResult(result, buf) = reader.recv_limit(wire, remaining).await;
+        wire = buf;
+        let n = result?;
         trace.read(n);
         // only a complete TLS record can be replayed upstream.
         if n == 0 {

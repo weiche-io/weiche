@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use stellio::net::{SendBatch, SendQueue};
+use stellio::net::{BufResult, SendBatch, SendQueue};
 
 /// a cancelled driver wait leaves the operation and its exact cursor intact.
 #[derive(Default)]
@@ -37,7 +37,7 @@ impl Batch {
         io: &mut Io,
     ) -> Poll<io::Result<()>> {
         let tls = match io {
-            Io::Plain(socket, flow, _) => {
+            Io::Plain(_, socket, flow, _) => {
                 let (request, reported) = self.sending.get_or_insert_with(|| {
                     (socket.send_vectored(mem::take(&mut self.queue)), 0)
                 });
@@ -47,9 +47,10 @@ impl Batch {
                     flow.record(Event::Down, sent - *reported);
                     *reported = sent;
                 }
-                self.queue = ready!(result)?;
+                let BufResult(result, queue) = ready!(result);
+                self.queue = queue;
                 self.sending = None;
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(result.map(drop));
             }
             Io::Tls(tls) => tls,
         };

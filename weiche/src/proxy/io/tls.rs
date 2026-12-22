@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll, ready},
 };
-use stellio::net::TcpStream;
+use stellio::net::Writer;
 
 /// convert a rustls protocol failure to an invalid-data socket error.
 pub fn tls_error(error: rustls::Error) -> io::Error {
@@ -133,12 +133,12 @@ impl TlsIo {
     }
 
     /// send the alert once and wait for the final ciphertext completion.
-    pub fn close_notify(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&TcpStream>> {
+    pub fn close_notify(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&Writer>> {
         if !self.closing {
             self.conn.send_close_notify();
             self.closing = true;
         }
         ready!(self.poll_output(cx, false))?;
-        Poll::Ready(Ok(&self.transport.socket))
+        Poll::Ready(Ok(&self.transport.writer))
     }
 }

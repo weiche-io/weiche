@@ -2266,10 +2266,11 @@ dependencies = [
 [[package]]
 name = "stellio"
 version = "0.1.0"
-source = "git+https://github.com/weiche-io/stellio.git?rev=e2ec4440527ef84661ef4ae2a5ea96146bf9a024#e2ec4440527ef84661ef4ae2a5ea96146bf9a024"
+source = "git+https://github.com/weiche-io/stellio.git?rev=e8b526239d1c2c62a598948980f49aaa8b768c90#e8b526239d1c2c62a598948980f49aaa8b768c90"
 dependencies = [
  "asyncband",
  "bytes",
+ "compio-buf",
  "futures-channel",
  "io-uring",
  "libbpf-sys",
