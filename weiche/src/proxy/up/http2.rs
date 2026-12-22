@@ -6,6 +6,7 @@ use super::{
     pool::{ConnectionPool, Endpoint, Slot},
     upstream::Exchange,
 };
+use futures::future::LocalBoxFuture;
 use http::{Request, Response};
 use http_body::Body;
 use std::{
@@ -14,7 +15,7 @@ use std::{
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
-use stellio::{self as runtime, time::timeout_at};
+use stellio::time::timeout_at;
 
 enum Admission {
     Reuse(Rc<Http2Lease>),
@@ -165,26 +166,19 @@ impl Drop for Http2Lease {
     }
 }
 
-/// an early response owns the writer until both halves have finished.
-/// cancelling delivery or discarding a retry drops the task and resets the stream.
+/// keep the pinned writer and stream reservation across early response headers.
 pub struct Upload {
-    /// dropping the handle cancels the writer, including a pending flow-control wait.
-    task: runtime::Task<anyhow::Result<()>>,
-    /// do not retain an unbounded writer after the response has been sent.
+    pub writer: LocalBoxFuture<'static, anyhow::Result<()>>,
+    _lease: Rc<Http2Lease>,
     grace: Duration,
 }
 
 impl Upload {
-    /// a late upload failure cannot change a status already sent downstream.
+    /// after the response flush, bound the remaining upload even on untimed routes.
     pub async fn finish(self, deadline: Option<Instant>) {
         let end = Instant::now() + self.grace;
         let end = deadline.map_or(end, |limit| end.min(limit));
-        let mut task = self.task;
-        if timeout_at(end, &mut task).await.is_err() {
-            // release the writer's lease before returning to connection reuse.
-            task.abort();
-            let _ = task.await;
-        }
+        let _ = timeout_at(end, self.writer).await;
     }
 }
 
@@ -214,17 +208,11 @@ impl Http2Lease {
                 }
                 result = &mut response => {
                     let response = result?;
-                    // only an early response needs an independent writer. move
-                    // the pinned future intact, including its flow-control wait.
-                    let lease = self.clone();
-                    let task = runtime::spawn(async move {
-                        let _lease = lease;
-                        match end {
-                            Some(end) => timeout_at(end, upload).await?,
-                            None => upload.await,
-                        }
+                    writer = Some(Upload {
+                        writer: upload,
+                        _lease: self.clone(),
+                        grace: self.connection.upload_drain,
                     });
-                    writer = Some(Upload { task, grace: self.connection.upload_drain });
                     response
                 }
             }

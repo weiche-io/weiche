@@ -44,7 +44,7 @@ use wire::{
 impl Exchange {
     /// log the selected status immediately but count success only after the codec flushes.
     pub async fn deliver<T>(
-        self,
+        mut self,
         access: Option<Access>,
         metric: RequestGuard,
         send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
@@ -53,16 +53,9 @@ impl Exchange {
         if let Some(access) = access {
             access.responded(status);
         }
-        // one timer owns the full write. a blocked transport must drop the
-        // response and its upstream lease even if it never polls a body frame.
         let write = send(self.response);
-        let result = match self.deadline {
-            Some(end) => stellio::time::timeout_at(end, write).await?,
-            None => write.await,
-        }?;
+        let result = Self::write(write, &mut self.upload, self.deadline).await??;
         metric.finish(status);
-        // keep the writer owned across delivery, including an empty response.
-        // on any earlier error dropping the exchange cancels the upload.
         if let Some(upload) = self.upload {
             upload.finish(self.deadline).await;
         }

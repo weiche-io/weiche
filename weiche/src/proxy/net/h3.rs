@@ -24,7 +24,7 @@ use http::Response;
 use http_body_util::BodyExt;
 use quinn::Connection;
 use std::{io, net::SocketAddr, time::Duration};
-use stellio::time::{timeout, timeout_at};
+use stellio::time::timeout;
 pub use upload::Upload;
 
 /// established HTTP/3 control streams and their underlying QUIC connection.
@@ -132,13 +132,12 @@ async fn request(
                     sent?;
                     route.await
                 }
-                reply = &mut route => {
+                mut reply = &mut route => {
                     // a blocked QUIC write must not suspend admission or its timer.
-                    if let Ok(exchange) = &reply {
-                        match exchange.deadline {
-                            Some(end) => timeout_at(end, write).await?,
-                            None => write.await,
-                        }?;
+                    if let Ok(exchange) = &mut reply {
+                        super::super::up::Exchange::write(
+                            write, &mut exchange.upload, exchange.deadline,
+                        ).await??;
                     }
                     reply
                 }

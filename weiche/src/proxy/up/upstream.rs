@@ -11,7 +11,7 @@ use super::{
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use std::{mem::DropGuard, rc::Rc, time::Instant};
+use std::{io, mem::DropGuard, rc::Rc, time::Instant};
 
 /// a response with its streaming budget and optional upgraded transport.
 pub struct Exchange {
@@ -26,6 +26,29 @@ pub struct Exchange {
 }
 
 impl Exchange {
+    /// poll the request writer even while a downstream write stalls. a late
+    /// upload error cannot replace the response already selected for delivery.
+    pub async fn write<T>(
+        write: impl Future<Output = T>,
+        upload: &mut Option<Upload>,
+        end: Option<Instant>,
+    ) -> io::Result<T> {
+        let write = async {
+            let mut write = std::pin::pin!(write);
+            if let Some(active) = upload {
+                tokio::select! {
+                    result = &mut write => return result,
+                    _ = &mut active.writer => *upload = None,
+                }
+            }
+            write.await
+        };
+        match end {
+            Some(end) => stellio::time::timeout_at(end, write).await,
+            None => Ok(write.await),
+        }
+    }
+
     /// complete a local response without an upstream transport or attempt deadline.
     pub fn local(status: StatusCode, content: impl Into<Bytes>) -> Self {
         let body = Full::new(content.into());
