@@ -20,8 +20,18 @@ use futures::{
 use http::Request;
 use http_kit_h1::Limits;
 use serde::{Deserialize, Serialize};
-use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
-use stellio::{self as runtime, net::TcpStream, time::timeout};
+use std::{
+    io,
+    net::SocketAddr,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use stellio::{
+    self as runtime,
+    net::TcpStream,
+    time::{sleep_until, timeout, timeout_at},
+};
 use tokio::sync::watch;
 
 /// identity shared by the socket, its live connections and the active router.
@@ -63,6 +73,10 @@ pub struct Server {
     pub service: Rc<ProxyService>,
     /// HTTP/1 server with upgrade support.
     http1: Limits,
+    /// time allowed to finish each request head.
+    header: Duration,
+    /// time allowed between requests.
+    idle: Duration,
     /// HTTP/2 server with per-stream informational responses.
     http2: h2::Server,
 }
@@ -73,7 +87,13 @@ impl Server {
         let http2 =
             h2::Server::new(config.http2_max_concurrent_streams, config.http_max_buffer);
         let http1 = h1::limits(config);
-        Self { http1, service: Rc::new(service), http2 }
+        Self {
+            http1,
+            service: Rc::new(service),
+            http2,
+            header: config.http_header_timeout,
+            idle: config.downstream_idle_timeout,
+        }
     }
 }
 
@@ -150,8 +170,9 @@ impl Worker {
             .await
             .ok()?;
             if !listener.tls {
-                let h2 = tcp::http2(&stream).await.ok()?;
-                return Some((peer, Io::downstream(stream), h2, None));
+                let first = Instant::now() + self.server.header;
+                let h2 = timeout_at(first, tcp::http2(&stream)).await.ok()?.ok()?;
+                return Some((peer, Io::downstream(stream), h2, None, first));
             }
             let handshake = accept_tls(stream, &certs);
             let (stream, selected) =
@@ -172,17 +193,23 @@ impl Worker {
                     }
                 };
             let h2 = stream.negotiated_alpn() == Some(b"h2");
-            Some((peer, Io::tls(stream), h2, Some(selected)))
+            Some((
+                peer,
+                Io::tls(stream),
+                h2,
+                Some(selected),
+                Instant::now() + self.server.header,
+            ))
         };
         let negotiated = tokio::select! {
             biased;
             _ = guard.shutdown_requested() => return,
             result = negotiate => result,
         };
-        let Some((peer, stream, h2, tls_listener)) = negotiated else { return };
+        let Some((peer, stream, h2, tls_listener, first)) = negotiated else { return };
         drop(certs);
         let drain = self.runtime.connection_drain_timeout;
-        let owner = Owner { _permit: permit, tls_listener, drain, guard };
+        let owner = Owner { _permit: permit, tls_listener, drain, guard, first };
         let result = if h2 {
             self.server.serve_http2(stream, &listener, peer, &owner).await
         } else {
@@ -210,11 +237,27 @@ impl Server {
     ) -> anyhow::Result<()> {
         let mut socket = h1::Socket::new(io, self.http1.clone());
         let mut stopping = std::pin::pin!(owner.guard.shutdown_requested());
+        let mut first = Some(owner.first);
+        let mut close_by = None;
         loop {
             let next = tokio::select! {
                 biased;
                 _ = &mut stopping => break,
-                request = socket.request() => request?,
+                request = async {
+                    let end = match first.take() {
+                        Some(end) => end,
+                        None => {
+                            // idle expiry follows the same bounded FIN path as peer EOF.
+                            match timeout(self.idle, socket.readable()).await {
+                                Ok(Ok(true)) => {}
+                                Ok(Err(error)) => return Err(error),
+                                _ => return Ok(None),
+                            }
+                            Instant::now() + self.header
+                        }
+                    };
+                    timeout_at(end, socket.request()).await?
+                } => request?,
             };
             let Some((mut info, request)) = next else { break };
             let mut active = std::pin::pin!(async {
@@ -255,12 +298,15 @@ impl Server {
             tokio::select! {
                 result = &mut active => if !result? { break },
                 _ = &mut stopping => {
-                    let _ = timeout(owner.drain, active).await;
+                    let end = Instant::now() + owner.drain;
+                    close_by = Some(end);
+                    let _ = timeout_at(end, active).await;
                     break;
                 }
             }
         }
-        socket.close(owner.drain).await?;
+        let end = close_by.unwrap_or_else(|| Instant::now() + owner.drain);
+        timeout_at(end, socket.close()).await??;
         Ok(())
     }
 
@@ -275,6 +321,7 @@ impl Server {
         let mut connection = self.http2.serve(io);
         let mut stopping = std::pin::pin!(owner.guard.shutdown_requested());
         let mut streams = stream::FuturesUnordered::new();
+        let mut idle = std::pin::pin!(sleep_until(owner.first).fuse());
         let mut cutoff = std::pin::pin!(Fuse::terminated());
         loop {
             // process available DATA and trailers before a newly accepted
@@ -286,13 +333,19 @@ impl Server {
                     cutoff.as_mut().set(runtime::time::sleep(owner.drain).fuse());
                 }
                 _ = &mut cutoff => return Ok(()),
+                _ = &mut idle => return Ok(()),
                 next = connection.accept() => {
                     let Some((request, respond)) = next? else { return Ok(()) };
+                    idle.as_mut().set(Fuse::terminated());
                     streams.push(self.request_http2(listener, peer, owner, request, respond).unwrap_or_else(move |error| {
                         log!(debug, "http/2 stream ended", peer = peer.to_string(), error = error.to_string());
                     }));
                 }
-                Some(()) = streams.next(), if !streams.is_empty() => {},
+                Some(()) = streams.next(), if !streams.is_empty() => {
+                    if streams.is_empty() {
+                        idle.as_mut().set(sleep_until(Instant::now() + self.idle).fuse());
+                    }
+                },
             }
         }
     }
@@ -345,6 +398,8 @@ struct Owner {
     guard: ShutdownGuard,
     /// grace period for a tunnel that is still transferring bytes.
     drain: Duration,
+    /// protocol detection and initial request share this deadline.
+    first: Instant,
 }
 
 /// a listener without a hostname also accepts clients that omit SNI.

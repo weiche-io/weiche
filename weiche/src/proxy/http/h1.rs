@@ -23,7 +23,6 @@ use std::{
     io,
     rc::Rc,
     task::{Context, Poll},
-    time::Duration,
 };
 
 /// apply the worker's header limits on both sides of the proxy.
@@ -108,18 +107,15 @@ impl Socket {
     /// stage teardown after an early reply (RFC 9112 §9.6). dropping a TCP
     /// socket with unread uploads can reset the connection before the client
     /// receives the response. never compete with a live body for reads.
-    pub async fn close(mut self, grace: Duration) -> io::Result<()> {
+    pub async fn close(mut self) -> io::Result<()> {
         self.shutdown().await?;
         if !self.finished() && Rc::get_mut(&mut self.0).is_some() {
-            let _ = stellio::time::timeout(grace, async {
-                loop {
-                    self.0.borrow_mut().buf.clear();
-                    if self.more().await? == 0 {
-                        return Ok::<_, io::Error>(());
-                    }
+            loop {
+                self.0.borrow_mut().buf.clear();
+                if self.more().await? == 0 {
+                    break;
                 }
-            })
-            .await;
+            }
         }
         Ok(())
     }

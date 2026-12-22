@@ -259,7 +259,6 @@ impl Listeners {
         self.streams.clear();
         self.tls.clear();
         while self.serving.next().await.is_some() {}
-        worker.server.service.close();
     }
 }
 
@@ -384,8 +383,10 @@ pub async fn run(
             }
         }
     }
-    listeners.drain(&worker).await;
+    let end = std::time::Instant::now() + drain;
+    let _ = stellio::time::timeout_at(end, listeners.drain(&worker)).await;
+    worker.server.service.close();
     // remote admissions have their own source worker enforcing cancellation.
-    let _ = stellio::time::timeout(drain, incoming).await;
+    let _ = stellio::time::timeout_at(end, incoming).await;
     Ok(())
 }

@@ -64,6 +64,10 @@ pub struct RuntimeConfig {
     pub downstream_connections_global: NonZeroUsize,
     /// maximum backend connections on each worker.
     pub upstream_connections_per_worker: NonZeroUsize,
+    /// absolute budget for protocol detection and the first downstream request.
+    pub http_header_timeout: Duration,
+    /// maximum wait for another request on a quiescent downstream connection.
+    pub downstream_idle_timeout: Duration,
     /// idle timeout for pooled HTTP backends.
     pub upstream_idle_timeout: Duration,
     /// maximum time a downstream socket may occupy a permit before TLS completes.
@@ -115,6 +119,8 @@ impl RuntimeConfig {
             workers,
             downstream_connections_global: NonZeroUsize::new(1024).unwrap(),
             upstream_connections_per_worker: NonZeroUsize::new(1024).unwrap(),
+            http_header_timeout: Duration::from_secs(10),
+            downstream_idle_timeout: Duration::from_secs(60),
             upstream_idle_timeout: Duration::from_secs(30),
             tls_handshake_timeout: Duration::from_secs(10),
             connection_drain_timeout: Duration::from_secs(5),
