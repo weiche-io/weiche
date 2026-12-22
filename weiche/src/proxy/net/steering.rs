@@ -11,7 +11,7 @@ use std::{
     io,
     net::{self, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use stellio::{Handle, RelayPermit, net::TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -169,7 +169,7 @@ impl Directory {
         })
     }
 
-    /// only a failed local reservation can cause a cross-worker handoff.
+    /// stay local unless the worker is delayed or has no free relay slot.
     fn reserve(&self, id: usize) -> Option<Reservation<'_>> {
         let local = self.lanes[id].handle.get()?;
         let home = || {
@@ -179,7 +179,9 @@ impl Directory {
                 inbox: None,
             })
         };
-        if let Some(reservation) = home() {
+        const DELAY: Duration = Duration::from_millis(1);
+        let delayed = local.delayed(DELAY);
+        if !delayed && let Some(reservation) = home() {
             return Some(reservation);
         }
         let remote = |owner: usize| {
@@ -189,16 +191,30 @@ impl Directory {
             let relay_permit = handle.try_reserve()?;
             Some(Reservation { owner, relay_permit, inbox: Some(inbox) })
         };
-        match self.lanes.len() {
-            1 => return None,
-            2 => remote(id ^ 1),
-            count => {
-                let mut peers: Vec<_> = (0..count).filter(|&i| i != id).collect();
-                fastrand::shuffle(&mut peers);
-                peers.into_iter().find_map(remote)
-            }
+        let peers = self.lanes.len() - 1;
+        if peers == 0 {
+            return home();
         }
-        .or_else(home)
+        // sample two distinct peers. leave some headroom on a destination
+        // before paying for a voluntary cross-worker transfer.
+        let start = fastrand::usize(..peers);
+        let peer = |offset| (id + 1 + (start + offset) % peers) % self.lanes.len();
+        let best = (0..peers.min(2))
+            .map(peer)
+            .filter_map(|i| {
+                let handle = self.lanes[i].handle.get()?;
+                let slots = handle.capacity();
+                let free = slots.available();
+                (free > slots.limit / 8 && !handle.delayed(DELAY)).then_some((free, i))
+            })
+            .max_by_key(|&(free, _)| free);
+        if let Some((_, i)) = best
+            && let Some(slot) = remote(i)
+        {
+            return Some(slot);
+        }
+        // only exhaust the other lanes when local capacity is actually gone.
+        home().or_else(|| (0..peers).map(peer).find_map(remote)).or_else(home)
     }
 }
 
