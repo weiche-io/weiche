@@ -1,5 +1,8 @@
 //! compile the parallel rule and backend filter schemas into the same operations.
-use super::super::ir::{Cors, Filters, HeaderChange, Origin, PathModifier, Redirect};
+use super::super::proxy::http::{
+    cors::{Cors, Origin},
+    filter::{Filters, HeaderChange, PathModifier, Redirect},
+};
 use super::ResolveError;
 use http::{HeaderName, HeaderValue, StatusCode, header};
 use std::{collections::HashSet, net::IpAddr};

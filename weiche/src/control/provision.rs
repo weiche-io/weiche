@@ -1,9 +1,9 @@
 //! reconcile Gateway-owned resources in platform-approved namespaces.
 use super::{
     super::{
-        distribution::Snapshot,
-        ir::{GatewaySnapshot, digest},
+        distribution::{self, Snapshot},
         log,
+        proxy::config::GatewaySnapshot,
         traffic::Config,
     },
     GatewayStores, Resources,
@@ -64,7 +64,7 @@ impl Applied {
         fields["apiVersion"] = json!(kind.api_version);
         fields["kind"] = json!(kind.kind);
         let key = (target.namespace.to_owned(), name.clone(), kind.kind.clone());
-        let digest = digest::version(&serde_json::to_vec(&fields)?);
+        let digest = distribution::version(&serde_json::to_vec(&fields)?);
         if self.0.get(&key).is_some_and(|(old, _)| old == &digest) {
             return Ok(());
         }

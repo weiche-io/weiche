@@ -1,7 +1,7 @@
 //! validate HTTP/1 upgrade negotiation and relay the switched protocol locally.
 use super::{
     super::{
-        super::ir::Protocol,
+        admission::Protocol,
         http::{
             h1::Socket,
             wire::{ProxyError, header_tokens},

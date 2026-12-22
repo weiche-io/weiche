@@ -1,6 +1,6 @@
 //! absolute deadlines shared by admission, dispatch and body streaming.
-use super::super::super::ir::Timeouts;
 use http_body::{Body, Frame, SizeHint};
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     io,
@@ -10,6 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 use stellio::{self as runtime, time::sleep_until};
+
+/// independent request and per-attempt budgets, with zero disabling a budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timeouts {
+    /// maximum time across all attempts and body frames.
+    pub request: Option<Duration>,
+    /// maximum time for a single backend exchange.
+    pub backend_request: Option<Duration>,
+}
 
 /// the request deadline survives retries while each attempt gets a fresh backend budget.
 #[derive(Clone, Copy)]
@@ -24,11 +33,12 @@ pub struct Deadlines {
 
 impl Deadlines {
     /// preserve the original header-only default on unconfigured routes.
-    pub fn new(start: Instant, timeouts: Timeouts, default: Duration) -> Self {
+    pub fn new(start: Instant, timeouts: Timeouts) -> Self {
         Self {
             request: timeouts.request.filter(|d| !d.is_zero()).map(|d| start + d),
             backend: timeouts.backend_request.filter(|d| !d.is_zero()),
-            headers: (timeouts == Timeouts::default()).then(|| start + default),
+            headers: (timeouts == Timeouts::default())
+                .then(|| start + Duration::from_secs(10)),
         }
     }
 

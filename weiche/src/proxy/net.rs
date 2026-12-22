@@ -4,15 +4,13 @@ pub mod datagram;
 mod group;
 pub mod h3;
 pub mod quic;
+pub mod route;
 pub mod steering;
 pub mod tcp;
 pub mod udp;
 
 use super::super::log;
-use super::{
-    super::ir::Revision,
-    config::{RuntimeConfig, SocketBuffers, TcpConfig},
-};
+use super::config::{Revision, RuntimeConfig, SocketBuffers, TcpConfig};
 pub use group::BoundUdp;
 use group::DatagramMode;
 use socket2::{Domain, Protocol, Socket, Type};

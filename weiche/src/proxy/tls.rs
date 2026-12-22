@@ -1,6 +1,6 @@
 //! prepared TLS settings shared by workers and compared by certificate content.
 mod san;
-use super::Protocol;
+use super::{admission::Protocol, hostname_matches};
 use anyhow::ensure;
 use ring::digest::{self, SHA256};
 use rustls::{
@@ -21,7 +21,7 @@ use std::{
 struct Config<T, S> {
     /// validated runtime configuration.
     inner: T,
-    /// original inputs used to reconstruct the configuration on another worker.
+    /// original inputs used to reconstruct the configuration on the proxy.
     source: S,
     /// immutable identity for comparisons across snapshots.
     fingerprint: [u8; 32],
@@ -119,7 +119,7 @@ impl ServerTls {
         certs
             .iter()
             .map(Arc::as_ref)
-            .find(|tls| super::hostname_matches(&tls.hostname, &host))
+            .find(|tls| hostname_matches(&tls.hostname, &host))
     }
 
     /// validate the leaf certificate and its key before publishing the listener.

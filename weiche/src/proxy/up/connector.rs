@@ -2,8 +2,7 @@
 use super::super::super::log;
 use super::{
     super::{
-        super::ir::Protocol,
-        admission::EndpointKey,
+        admission::{EndpointKey, Protocol},
         config::TcpConfig,
         http::h2,
         io::{Io, TlsIo},

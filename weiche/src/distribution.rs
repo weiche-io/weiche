@@ -1,6 +1,7 @@
 //! one authenticated stream per proxy. snapshots travel downstream, versions upstream.
-use super::{ir::GatewaySnapshot, traffic::Config};
+use super::{proxy::config::GatewaySnapshot, traffic::Config};
 use anyhow::{Context, ensure};
+use ring::digest::{SHA256, digest};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
@@ -15,7 +16,7 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 /// a distinct protocol name prevents interpreting an incompatible frame format.
-pub const ALPN: &[u8] = b"weiche/1";
+pub const ALPN: &[u8] = b"weiche/2";
 /// server name verified against the private root even when dialing a pod IP.
 pub const SERVER: &str = "controller.weiche";
 /// control listener advertised with the leader pod address.
@@ -93,9 +94,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// named fields preserve optional entries and non-string transport keys.
+    /// encode the agreed field order without repeating keys for every rule.
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
-        let payload = rmp_serde::to_vec_named(self)?;
+        let payload = rmp_serde::to_vec(self)?;
         // refuse a configuration that would exceed the proxy's frame budget.
         ensure!(payload.len() <= MAX_SNAPSHOT, "gateway snapshot too large");
         Ok(payload)
@@ -130,4 +131,39 @@ pub async fn write(
         Ok(())
     })
     .await?
+}
+
+impl GatewaySnapshot {
+    /// hash only gateway-owned listener bindings, certificates and reserved hostnames.
+    pub fn listener_version(&self) -> anyhow::Result<String> {
+        let sockets: Vec<_> = self
+            .sockets
+            .values()
+            .map(|s| (&s.binding, &s.tls, s.routes.names().collect::<Vec<_>>()))
+            .collect();
+        let streams: Vec<_> = self
+            .streams
+            .iter()
+            .map(|(key, s)| (key, s.gateway_uid.as_str()))
+            .collect();
+        let tls: Vec<_> = self
+            .tls
+            .iter()
+            .map(|(addr, t)| {
+                let hosts: Vec<_> = t.hosts.keys().map(String::as_str).collect();
+                (addr, t.gateway_uid.as_str(), hosts)
+            })
+            .collect();
+        let bytes = rmp_serde::to_vec(&(&sockets, &streams, &tls))?;
+        Ok(version(&bytes))
+    }
+}
+
+/// a content digest survives controller restarts and is comparable across pods.
+pub fn version(payload: &[u8]) -> String {
+    digest(&SHA256, payload)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }

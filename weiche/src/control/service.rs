@@ -1,11 +1,14 @@
 //! compile one Gateway and expose its proxy pods at the declared listener ports.
 use super::{
-    super::ir::{
-        GatewaySnapshot, Listener, SocketRoutes, StreamListener, TlsSocket, Transport,
+    super::proxy::{
+        config::GatewaySnapshot,
+        http::server::{Binding as HttpBinding, Listener},
+        net::route::{StreamListener, TlsSocket, Transport},
     },
     Inputs,
     compile::{Binding, ListenerReport, compile},
     hub::Publication,
+    resolve::Clusters,
     tls::{Policies, PolicyReports},
 };
 use kube::ResourceExt;
@@ -108,11 +111,15 @@ impl Plan {
         let uid = gateway.uid().unwrap_or_default();
         let mut snapshot = GatewaySnapshot::default();
         let mut policies = Policies::default();
+        let mut clusters = Clusters::default();
         self.listeners.clear();
         for listener in &gateway.spec.listeners {
             let address = SocketAddr::new(bind, listener.port);
-            let (report, binding) = compile(inputs, gateway, listener, &mut policies);
+            let (report, binding) =
+                compile(inputs, gateway, listener, &mut policies, &mut clusters);
             self.listeners.push(report);
+            let hostname =
+                || listener.hostname.as_deref().unwrap_or_default().to_ascii_lowercase();
             match binding {
                 None => continue,
                 Some(Binding::Stream(transport, route)) => {
@@ -131,42 +138,36 @@ impl Plan {
                             hosts: Default::default(),
                         })
                     });
-                    Arc::make_mut(socket).hosts.insert(
-                        listener
-                            .hostname
-                            .as_deref()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase(),
-                        routes,
-                    );
+                    Arc::make_mut(socket).hosts.insert(hostname(), routes);
                 }
-                Some(Binding::Http { tls, routes }) => {
+                Some(Binding::Http { tls, mut routes }) => {
                     let socket =
-                        snapshot.sockets.entry(address).or_insert_with(|| SocketRoutes {
-                            listener: Listener {
+                        snapshot.sockets.entry(address).or_insert_with(|| Listener {
+                            binding: HttpBinding {
                                 address,
                                 port: listener.port,
                                 gateway_uid: uid.clone(),
-                                tls: vec![],
+                                tls: tls.is_some(),
                             },
-                            routes: vec![],
-                            hostnames: Vec::new(),
+                            tls: vec![],
+                            routes: Default::default(),
                         });
-                    socket.listener.tls.extend(tls);
-                    if let Some(hostname) = &listener.hostname {
-                        socket.hostnames.push(hostname.to_ascii_lowercase());
-                    }
-                    socket.routes.extend(routes);
+                    socket.tls.extend(tls);
+                    routes.rank();
+                    *socket.routes.entry(&hostname()) = routes;
                 }
             }
         }
+        snapshot.clusters = clusters.specs;
         self.policies = policies.reports;
         // only an explicit opt-in lets trusted TCP peers supply connection identity.
         snapshot.proxy_protocol = gateway
             .annotations()
             .get("weiche.io/proxy-protocol")
             .is_some_and(|v| v == "true");
-        snapshot.order_certificates();
+        for socket in snapshot.sockets.values_mut() {
+            socket.order_certificates();
+        }
         snapshot
     }
 

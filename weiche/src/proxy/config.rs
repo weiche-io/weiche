@@ -1,10 +1,14 @@
 //! configure the workers and publish immutable gateway snapshots.
-use super::super::{
-    control::ProxySettings,
-    ir::{GatewaySnapshot, PublishedSnapshot, Revision},
+use super::{
+    super::control::ProxySettings,
+    admission::ClusterSpec,
+    http::server::Listener,
+    net::route::{StreamListener, TlsSocket, Transport},
 };
 use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env::{self, VarError},
     net::{Ipv6Addr, SocketAddr},
     num::{NonZeroU16, NonZeroUsize},
@@ -147,6 +151,36 @@ impl RuntimeConfig {
     }
 }
 
+/// immutable routing tables shared by every worker serving one Gateway.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySnapshot {
+    pub proxy_protocol: bool,
+    pub sockets: BTreeMap<SocketAddr, Listener>,
+    /// each upstream membership and TLS configuration travels once.
+    pub clusters: Vec<Arc<ClusterSpec>>,
+    pub streams: BTreeMap<(Transport, SocketAddr), StreamListener>,
+    pub tls: BTreeMap<SocketAddr, Arc<TlsSocket>>,
+}
+
+impl GatewaySnapshot {
+    /// check whether this gateway has any sockets to bind.
+    pub fn is_empty(&self) -> bool {
+        self.sockets.is_empty() && self.streams.is_empty() && self.tls.is_empty()
+    }
+}
+
+/// sequence number of a published configuration.
+pub type Revision = usize;
+
+/// gateway configuration and revision distributed to workers.
+#[derive(Debug)]
+pub struct PublishedSnapshot {
+    /// revision acknowledged by each worker after switching configurations.
+    pub revision: Revision,
+    /// configuration installed at this revision.
+    pub gateway: GatewaySnapshot,
+}
+
 /// single-writer handle owned by the proxy watch thread.
 pub struct Writer {
     /// publishes the current snapshot to all workers.
@@ -156,7 +190,7 @@ pub struct Writer {
 /// worker-side handle observing the latest published snapshot.
 pub type Reader = watch::Receiver<Arc<PublishedSnapshot>>;
 
-/// create a snapshot publication channel starting at revision zero.
+/// create a snapshot publication channel starting at revision one.
 pub fn channel(initial: GatewaySnapshot) -> (Writer, Reader) {
     // zero identifies workers that have not reported a snapshot or have stopped.
     let initial = Arc::new(PublishedSnapshot { revision: 1, gateway: initial });

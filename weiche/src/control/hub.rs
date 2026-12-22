@@ -2,7 +2,6 @@
 use super::{
     super::{
         distribution::{self, ALPN, HEARTBEAT, REVOKED},
-        ir::digest,
         log,
     },
     authority::Authority,
@@ -105,7 +104,7 @@ impl<'a> Hub<'a> {
             Entry::Occupied(entry) => {
                 let existing = entry.into_mut();
                 if existing.updates.borrow().as_ref() != bytes.as_slice() {
-                    existing.publication.version = digest::version(&bytes);
+                    existing.publication.version = distribution::version(&bytes);
                     existing.updates.send_replace(bytes.into());
                 }
                 existing
@@ -113,7 +112,7 @@ impl<'a> Hub<'a> {
             Entry::Vacant(entry) => {
                 let identity = self.authority.identity(self.address, uid)?;
                 let publication = Publication {
-                    version: digest::version(&bytes),
+                    version: distribution::version(&bytes),
                     reports: Reports::default(),
                 };
                 entry.insert(Gateway {

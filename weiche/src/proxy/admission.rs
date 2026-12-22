@@ -1,5 +1,6 @@
 //! select worker-local endpoints and bound downstream connection admission.
-use super::super::ir::{BackendTls, ClusterSpec, Protocol};
+use super::tls::BackendTls;
+use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     net::SocketAddr,
@@ -8,6 +9,27 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+/// membership and wire protocol shared by rules targeting the same upstream.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ClusterSpec {
+    /// ready backend endpoint addresses.
+    pub endpoints: Vec<SocketAddr>,
+    /// upstream HTTP wire protocol spoken by the backend.
+    pub protocol: Protocol,
+    /// optional authentication settings for upstream TLS.
+    pub tls: Option<Arc<BackendTls>>,
+}
+
+/// supported upstream HTTP wire protocols.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Protocol {
+    /// use HTTP/1.1 for upstream requests.
+    #[default]
+    Http1,
+    /// use HTTP/2 for upstream requests.
+    Http2,
+}
 
 /// identity of a pooled upstream transport.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

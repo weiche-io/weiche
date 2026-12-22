@@ -1,17 +1,21 @@
 //! reconcile all listeners on the worker's Stellio runtime.
 use super::super::{log, traffic};
 use super::{
-    super::{
-        ir::{
-            Binding, GatewaySnapshot, Listener, PublishedSnapshot, Revision, ServerTls,
-            StreamListener, StreamRoute, TlsSocket, Transport,
-        },
-        metrics::WorkerMetrics,
-    },
+    super::metrics::WorkerMetrics,
     admission::Admission,
-    config::{Reader, RuntimeConfig},
-    http::{ProxyService, server::Server},
-    net::{ListenerGroup, datagram::Input, quic, tcp, udp},
+    config::{GatewaySnapshot, PublishedSnapshot, Reader, Revision, RuntimeConfig},
+    http::{
+        ProxyService,
+        server::{Binding, Listener, Server},
+    },
+    net::{
+        ListenerGroup,
+        datagram::Input,
+        quic,
+        route::{StreamListener, StreamRoute, TlsSocket, Transport},
+        tcp, udp,
+    },
+    tls::ServerTls,
 };
 use asyncband::shutdown::ShutdownWatch;
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
@@ -40,7 +44,7 @@ pub struct HttpListener {
 impl HttpListener {
     /// reload certificates in place if the existing binding can serve this listener.
     fn reload(&self, listener: &Listener) -> bool {
-        if listener.binding() != *self.binding {
+        if listener.binding != *self.binding {
             return false;
         }
         let certs = listener.tls.as_slice();
@@ -105,19 +109,17 @@ impl Listeners {
         &mut self,
         worker: &Rc<Worker>,
         snapshot: Arc<PublishedSnapshot>,
-    ) -> anyhow::Result<bool> {
-        worker.server.service.apply(&snapshot)?;
+    ) -> bool {
+        worker.server.service.apply(&snapshot);
         let gateway = &snapshot.gateway;
         worker.proxy_protocol.set(gateway.proxy_protocol);
-        retain(&mut self.http, &gateway.sockets, |http, socket| {
-            http.reload(&socket.listener)
-        });
+        retain(&mut self.http, &gateway.sockets, |http, socket| http.reload(socket));
         let retry_http = bind_listeners(
             &self.serving,
             &mut self.http,
             &gateway.sockets,
             |_, _| {},
-            |address, socket| worker.bind_http(address, &socket.listener),
+            |address, socket| worker.bind_http(address, socket),
             |address, error| {
                 log!(
                     warn,
@@ -200,7 +202,7 @@ impl Listeners {
         let retry = retry_http || retry_quic || retry_tls || retry_streams;
         let ready = !retry && !gateway.is_empty();
         worker.group.report(worker.id, ready.then_some(snapshot.revision));
-        Ok(retry)
+        retry
     }
 
     /// follow terminating HTTP bindings unless an explicit UDP route owns the address.
@@ -351,7 +353,7 @@ pub async fn run(
     let drain = runtime.worker_drain_timeout;
     let incoming = group.steering.start(id, stop.clone());
     let snapshot = config.borrow_and_update().clone();
-    let service = ProxyService::new(snapshot, &runtime, metrics)?;
+    let service = ProxyService::new(snapshot, &runtime, metrics);
     let server = Server::new(service, &runtime);
     let worker = Rc::new(Worker {
         id,
@@ -366,7 +368,7 @@ pub async fn run(
     tokio::pin!(stopping);
     'worker: loop {
         let snapshot = config.borrow_and_update().clone();
-        let retry = listeners.reconcile(&worker, snapshot)?;
+        let retry = listeners.reconcile(&worker, snapshot);
         let mut timer = std::pin::pin!(sleep(retry_interval));
         loop {
             tokio::select! {

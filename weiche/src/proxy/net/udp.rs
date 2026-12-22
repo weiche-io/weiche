@@ -1,12 +1,10 @@
 //! proxy UDP datagrams with a connected upstream socket per downstream peer.
 use super::super::super::traffic::{Event, Flow as Trace, Protocol};
 use super::{
-    super::{
-        super::ir::StreamRoute,
-        admission::{Admission, Permit},
-    },
+    super::admission::{Admission, Permit},
     BoundUdp,
     datagram::{BATCH, Input, PAYLOAD},
+    route::StreamRoute,
 };
 use futures::{
     StreamExt,

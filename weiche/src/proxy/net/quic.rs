@@ -3,9 +3,10 @@
 use super::super::super::log;
 use super::super::driver::{Driver, datagrams};
 use super::super::{
-    super::ir::{Binding, ServerTls},
     admission::Permit,
     http::ProxyService,
+    http::server::Binding,
+    tls::ServerTls,
     worker::{HttpListener, Task, Worker},
 };
 use super::{cid, h3};

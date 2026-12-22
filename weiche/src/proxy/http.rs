@@ -2,31 +2,29 @@
 pub mod access;
 mod batch;
 mod body;
-mod cors;
-mod filter;
+pub mod cors;
+pub mod filter;
 pub mod h1;
 pub mod h2;
 mod hops;
 mod replay;
 mod retry;
-mod router;
+pub mod router;
 pub mod server;
 mod upload;
 pub mod wire;
 
 use super::{
-    super::{
-        ir::{Binding, ClusterSpec, PublishedSnapshot, Revision},
-        metrics::{RequestGuard, WorkerMetrics},
-    },
+    super::metrics::{RequestGuard, WorkerMetrics},
     admission::{Cluster, EndpointKey},
-    config::RuntimeConfig,
+    config::{PublishedSnapshot, RuntimeConfig},
     up::{ConnectionPool, Exchange, Upgrade},
 };
 use access::Access;
 pub use body::{RequestBody, ResponseBody};
 use http::{HeaderValue, Method, Request, StatusCode, Version, header, uri::Authority};
-use router::{Hosts, Router, Selection};
+use router::Selection;
+use server::Binding;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -34,84 +32,50 @@ use std::{
     net::SocketAddr,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use wire::{
     ProxyError, is_grpc, join_cookies, normalize_authority, prepare_request,
     strip_hop_headers,
 };
 
-/// routing state installed atomically on one worker.
+/// each worker owns its rotation cursors, indexed by the shared Gateway's backend IDs.
 struct WorkerView {
-    /// active snapshot revision.
-    revision: Revision,
-    /// gateway default for receiving backend headers.
-    deadline: Duration,
-    /// round-robin state shared by every occurrence of an active backend.
-    clusters: HashMap<Arc<ClusterSpec>, Rc<Cluster>>,
-    /// accepted binding and hostname routers at each downstream address.
-    routes: BTreeMap<SocketAddr, (Binding, Hosts<Router>)>,
+    snapshot: Arc<PublishedSnapshot>,
+    clusters: Vec<Rc<Cluster>>,
 }
 
 impl WorkerView {
-    /// compile immutable rules and reuse cluster selection state.
+    /// preserve round-robin positions when the controller changes index assignments.
     #[expect(
         clippy::mutable_key_type,
         reason = "TLS configuration identity hashes only immutable certificate and protocol data"
     )]
     fn prepare(
-        snapshot: &PublishedSnapshot,
+        snapshot: Arc<PublishedSnapshot>,
         previous: Option<&WorkerView>,
-    ) -> anyhow::Result<(Self, HashSet<EndpointKey>)> {
-        let gateway = &snapshot.gateway;
-        let mut clusters = HashMap::new();
+    ) -> (Self, HashSet<EndpointKey>) {
+        let reusable: HashMap<_, _> = previous
+            .into_iter()
+            .flat_map(|view| &view.clusters)
+            .map(|cluster| (&cluster.spec, cluster))
+            .collect();
         let mut endpoints = HashSet::new();
-        let mut resolve = |spec: &Arc<ClusterSpec>| {
-            clusters
-                .entry(spec.clone())
-                .or_insert_with(|| {
-                    let cluster = previous
-                        .and_then(|view| view.clusters.get(spec))
-                        .cloned()
-                        .unwrap_or_else(|| Rc::new(Cluster::new(spec.clone())));
-                    endpoints.extend(
-                        spec.endpoints.iter().map(|&addr| cluster.endpoint(addr)),
-                    );
-                    cluster
-                })
-                .clone()
-        };
-        let mut routes = BTreeMap::new();
-        for (&address, socket) in &gateway.sockets {
-            // a TLS listener owns its hostname even when no route is attached to it.
-            let mut by_listener: BTreeMap<_, Vec<_>> = socket
-                .hostnames
-                .iter()
-                .map(String::as_str)
-                .chain(
-                    socket.listener.tls.iter().map(|identity| identity.hostname.as_str()),
-                )
-                .map(|name| (name, Vec::new()))
-                .collect();
-            for route in &socket.routes {
-                let listener = route.host.as_ref().map_or("", |h| h.listener.as_str());
-                by_listener.entry(listener).or_default().push(route);
-            }
-            let target = by_listener
-                .into_iter()
-                .map(|(host, rules)| {
-                    Ok((host.to_owned(), Router::compile(rules, &mut resolve)?))
-                })
-                .collect::<Result<_, regex::Error>>()?;
-            routes.insert(address, (socket.listener.binding(), target));
-        }
-        let view = Self {
-            revision: snapshot.revision,
-            deadline: gateway.forwarding.response_header_timeout,
-            routes,
-            clusters,
-        };
-        Ok((view, endpoints))
+        let clusters = snapshot
+            .gateway
+            .clusters
+            .iter()
+            .map(|spec| {
+                let cluster = reusable
+                    .get(spec)
+                    .map(|&cluster| cluster.clone())
+                    .unwrap_or_else(|| Rc::new(Cluster::new(spec.clone())));
+                endpoints
+                    .extend(spec.endpoints.iter().map(|&addr| cluster.endpoint(addr)));
+                cluster
+            })
+            .collect();
+        (Self { snapshot, clusters }, endpoints)
     }
 }
 
@@ -133,29 +97,28 @@ impl ProxyService {
         snapshot: Arc<PublishedSnapshot>,
         runtime: &RuntimeConfig,
         metrics: Arc<WorkerMetrics>,
-    ) -> anyhow::Result<Self> {
-        let (view, endpoints) = WorkerView::prepare(&snapshot, None)?;
+    ) -> Self {
+        let (view, endpoints) = WorkerView::prepare(snapshot, None);
         let pool = ConnectionPool::new(runtime);
         pool.reconcile(&endpoints);
-        Ok(Self {
+        Self {
             view: RefCell::new(view),
             advertised: RefCell::default(),
             pool,
             metrics,
-        })
+        }
     }
 
     /// publish the snapshot and retire endpoints removed by the controller.
-    pub fn apply(&self, snapshot: &PublishedSnapshot) -> anyhow::Result<Revision> {
-        if self.view.borrow().revision == snapshot.revision {
-            return Ok(snapshot.revision);
+    pub fn apply(&self, snapshot: &Arc<PublishedSnapshot>) {
+        if self.view.borrow().snapshot.revision == snapshot.revision {
+            return;
         }
-        // preparation cannot mutate the live view or retire its connections.
-        let (next, endpoints) = WorkerView::prepare(snapshot, Some(&self.view.borrow()))?;
-        // commit has no await or fallible operation; requests observe one complete local view.
+        let (next, endpoints) =
+            WorkerView::prepare(snapshot.clone(), Some(&self.view.borrow()));
+        // no await separates retiring old endpoints from publishing the new index.
         self.pool.reconcile(&endpoints);
         *self.view.borrow_mut() = next;
-        Ok(snapshot.revision)
     }
 
     /// publish or withdraw the default alternative for one bound QUIC endpoint.
@@ -192,23 +155,28 @@ impl ProxyService {
     ) -> Result<Selection, ProxyError> {
         let view = self.view.borrow();
         let hostname = authority.host().to_ascii_lowercase();
-        let (binding, hosts) =
-            view.routes.get(&listener.address).ok_or(ProxyError::NoRoute)?;
-        if binding != listener {
+        let socket = view
+            .snapshot
+            .gateway
+            .sockets
+            .get(&listener.address)
+            .ok_or(ProxyError::NoRoute)?;
+        if &socket.binding != listener {
             return Err(ProxyError::NoRoute);
         }
-        let (pattern, router) =
-            hosts.matching(&hostname).next().ok_or(if tls_listener.is_some() {
+        let (pattern, router) = socket.routes.matching(&hostname).next().ok_or(
+            if tls_listener.is_some() {
                 ProxyError::NoHttpsListener
             } else {
                 ProxyError::NoRoute
-            })?;
+            },
+        )?;
         // compare listener patterns so different hosts on the same wildcard can share TLS.
         if tls_listener.is_some_and(|selected| selected != pattern) {
             return Err(ProxyError::Misdirected);
         }
         router
-            .find(&hostname, request, grpc, start, view.deadline)
+            .find(&hostname, request, grpc, start, &view.clusters)
             .ok_or(ProxyError::NoRoute)
     }
 

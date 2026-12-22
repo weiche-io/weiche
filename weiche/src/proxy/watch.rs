@@ -1,13 +1,7 @@
 //! apply controller snapshots and acknowledge only fully bound revisions.
 use super::{
-    super::{
-        control::ProxySettings,
-        ir::{GatewaySnapshot, Revision},
-        log,
-        metrics::ProxyMetrics,
-        traffic::Capture,
-    },
-    config,
+    super::{control::ProxySettings, log, metrics::ProxyMetrics, traffic::Capture},
+    config::{self, GatewaySnapshot, Revision},
     net::WorkerGroupState,
     subscription::{self, Update},
 };

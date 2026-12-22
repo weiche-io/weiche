@@ -6,18 +6,18 @@ pub mod http;
 mod io;
 pub mod net;
 mod subscription;
-mod up;
+pub mod tls;
+pub mod up;
 mod watch;
 mod worker;
 
 use super::affinity::{self, Affinity};
 use super::control::ProxySettings;
-use super::ir::GatewaySnapshot;
 use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
 use asyncband::shutdown::{self, Shutdown, ShutdownGuard, ShutdownWatch};
-use config::RuntimeConfig;
+use config::{GatewaySnapshot, RuntimeConfig};
 pub use io::Io;
 use net::ListenerGroup;
 use std::{mem::DropGuard, num::NonZeroUsize, sync::Arc, thread};
@@ -232,4 +232,14 @@ pub async fn run(
     )
     .await;
     threads.join(result.context("worker 0")).await
+}
+
+/// match an exact, wildcard or unrestricted hostname.
+pub fn hostname_matches(pattern: &str, host: &str) -> bool {
+    pattern.is_empty()
+        || pattern == host
+        || pattern.strip_prefix("*.").is_some_and(|suffix| {
+            host.strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+        })
 }

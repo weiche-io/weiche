@@ -1,7 +1,7 @@
 //! translate HTTP wire formats and produce local HTTP and gRPC responses.
 use super::super::super::log;
 use super::super::{
-    super::ir::{ClusterSpec, Protocol},
+    admission::{ClusterSpec, Protocol},
     up::Exchange,
 };
 use super::{RequestBody, ResponseBody};

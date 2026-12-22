@@ -6,7 +6,6 @@ compile_error!("weiche supports only Linux");
 mod affinity;
 mod control;
 mod distribution;
-mod ir;
 mod logging;
 mod metrics;
 mod proxy;

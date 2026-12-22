@@ -2,8 +2,7 @@
 
 use super::{
     super::{
-        super::ir::Protocol,
-        admission::EndpointKey,
+        admission::{EndpointKey, Protocol},
         config::{RuntimeConfig, TcpConfig},
         http::h1::{self, Incoming},
     },

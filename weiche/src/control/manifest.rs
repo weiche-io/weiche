@@ -2,7 +2,7 @@
 use super::{
     super::{
         distribution::{IDENTITY, SECRET},
-        ir::Transport,
+        proxy::net::route::Transport,
     },
     config::{
         IpFamily, IpFamilyPolicy, ProxySettings, ServiceAddresses, ServiceSettings,

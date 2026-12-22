@@ -8,9 +8,9 @@ use super::super::super::{
     traffic::{Flow, Protocol},
 };
 use super::super::{
-    super::ir::{StreamRoute, TlsSocket},
     admission::{Admission, Permit},
     config::{RuntimeConfig, TcpConfig},
+    net::route::{StreamRoute, TlsSocket},
     worker::{Task, Worker},
 };
 pub use super::listen_tcp as listen;

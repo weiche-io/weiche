@@ -1,7 +1,6 @@
 //! follow one leader stream, reloading the mounted identity on every reconnect.
 use super::super::{
     distribution::{self, HEARTBEAT, Identity, MAX_SNAPSHOT, REVOKED, Snapshot},
-    ir::digest,
     log,
 };
 use std::time::Duration;
@@ -52,7 +51,7 @@ async fn session(
                     return Ok(());
                 }
                 _ => Update::Snapshot(
-                    digest::version(&bytes),
+                    distribution::version(&bytes),
                     rmp_serde::from_slice(&bytes)?,
                 ),
             };

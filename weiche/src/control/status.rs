@@ -1,8 +1,8 @@
 //! report gateway and route conditions for the applied worker revision.
 use super::{
-    super::ir::RefError,
     CONTROLLER_NAME, Resources,
     compile::RouteReport,
+    resolve::RefError,
     service::{Plan, Programming, Rejection},
     tls::TlsError,
 };

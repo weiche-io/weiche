@@ -7,7 +7,7 @@ use super::super::super::{
     traffic::{Event, Flow, Protocol},
 };
 use super::super::{
-    super::ir::Binding,
+    http::server::Binding,
     http::{
         ProxyService, RequestBody, ResponseBody,
         access::Access,

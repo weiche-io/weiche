@@ -4,8 +4,12 @@
 //! a BackendTLSPolicy selects a Service or named port, its SNI and peer identities, and either
 //! one ConfigMap containing ca.crt or the process's system trust store.
 use super::{
-    super::ir::{BackendTls, Protocol, RefError, ServerTls, SubjectAltName},
+    super::proxy::{
+        admission::Protocol,
+        tls::{BackendTls, ServerTls, SubjectAltName},
+    },
     Inputs,
+    resolve::RefError,
 };
 use k8s_openapi::api::core::v1::Service;
 use kube::{ResourceExt, runtime::reflector::ObjectRef};

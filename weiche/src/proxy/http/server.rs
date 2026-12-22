@@ -1,14 +1,15 @@
 //! serve downstream HTTP/1 and HTTP/2 connections on their owning runtime.
 use super::super::super::log;
 use super::super::{
-    super::ir::{Binding, Listener, ServerTls},
     admission::Permit,
     config::RuntimeConfig,
     io::{AcceptedTls, Io, TlsIo},
     net::tcp,
     stop_on_exit,
+    tls::ServerTls,
     worker::{HttpListener, Task, Worker},
 };
+use super::router::{Hosts, Router};
 use super::{ProxyService, RequestBody, access::Access, h1, h2, wire::continue_response};
 use asyncband::shutdown::{self, ShutdownGuard};
 use futures::{
@@ -18,6 +19,7 @@ use futures::{
 };
 use http::Request;
 use http_kit_h1::Limits;
+use serde::{Deserialize, Serialize};
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use stellio::{
     self as runtime,
@@ -25,6 +27,39 @@ use stellio::{
     time::{timeout, timeout_at},
 };
 use tokio::sync::watch;
+
+/// identity shared by the socket, its live connections and the active router.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    /// local socket address including the IPv4 or IPv6 bind address.
+    pub address: SocketAddr,
+    /// advertised port of the listener.
+    pub port: u16,
+    /// identity of the gateway that accepted the connection.
+    pub gateway_uid: String,
+    /// whether the listener terminates TLS.
+    pub tls: bool,
+}
+
+/// terminating identities and virtual hosts sharing a downstream socket.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listener {
+    pub binding: Binding,
+    /// ordered from most to least specific SNI hostname.
+    pub tls: Vec<Arc<ServerTls>>,
+    /// every reserved listener hostname, including those with no attached rules.
+    pub routes: Hosts<Router>,
+}
+
+impl Listener {
+    /// prefer an exact SNI, then the longest wildcard, then an unrestricted listener.
+    pub fn order_certificates(&mut self) {
+        self.tls.sort_by_key(|tls| {
+            let name = &tls.hostname;
+            std::cmp::Reverse((!name.is_empty() && !name.starts_with("*."), name.len()))
+        });
+    }
+}
 
 /// downstream HTTP/1 and HTTP/2 server configured for one worker.
 pub struct Server {
@@ -54,7 +89,7 @@ impl Worker {
         listener: &Listener,
     ) -> io::Result<(HttpListener, Task)> {
         let socket = tcp::listen(address, &self.runtime.tcp, self.id)?;
-        let binding = Rc::new(listener.binding());
+        let binding = Rc::new(listener.binding.clone());
         let (certs, mut rx) = watch::channel(Rc::from(listener.tls.as_slice()));
         let http = HttpListener { binding: binding.clone(), certs };
         let worker = self.clone();

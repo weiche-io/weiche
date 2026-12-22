@@ -1,17 +1,80 @@
 //! apply validated HTTPRoute filters without decoding the request path or query.
-use super::super::super::ir::{Binding, Filters, HeaderChange, PathModifier, Redirect};
 use super::super::up::Exchange;
 use super::router::Selection;
 use super::wire::{
     ProxyError, header_tokens, host_authority, join_cookies, strip_hop_headers,
     supply_host,
 };
+use super::{cors::Cors, server::Binding};
 use http::{
-    HeaderMap, HeaderValue, Uri, Version, header,
+    HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header,
     request::Parts,
     uri::{Authority, PathAndQuery},
 };
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+
+/// transformations shared by rule and backend reference filters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filters {
+    /// ordered changes to outgoing headers, including hostname rewrites.
+    pub headers: Vec<HeaderChange>,
+    /// ordered changes to returning headers.
+    pub response_headers: Vec<HeaderChange>,
+    /// local response terminating the request.
+    pub redirect: Option<Redirect>,
+    /// replacement for the upstream path.
+    pub path: Option<PathModifier>,
+    /// cross-origin sharing policy for the selected resource.
+    pub cors: Option<Cors>,
+}
+
+/// validated response status and target components.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Redirect {
+    /// status sent to the downstream client.
+    #[serde(with = "http_serde_ext::status_code")]
+    pub status: StatusCode,
+    /// replacement DNS name, without a port.
+    pub hostname: Option<String>,
+    /// target scheme, defaulting to the listener scheme.
+    pub scheme: Option<String>,
+    /// explicit redirect port.
+    pub port: Option<u16>,
+    /// replacement applied before the original query string.
+    pub path: Option<PathModifier>,
+}
+
+/// validated transformation of a URI path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathModifier {
+    /// replace the entire path.
+    Full(String),
+    /// replace the matched path elements and retain their suffix.
+    Prefix {
+        /// matching prefix without its trailing slash.
+        matched: String,
+        /// new prefix without its trailing slash.
+        replacement: String,
+    },
+}
+
+/// validated header transformations in filter order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeaderChange {
+    /// replace all values for a header.
+    Set(
+        #[serde(with = "http_serde_ext::header_name")] HeaderName,
+        #[serde(with = "http_serde_ext::header_value")] HeaderValue,
+    ),
+    /// append an additional header value.
+    Add(
+        #[serde(with = "http_serde_ext::header_name")] HeaderName,
+        #[serde(with = "http_serde_ext::header_value")] HeaderValue,
+    ),
+    /// remove all values for the header.
+    Remove(#[serde(with = "http_serde_ext::header_name")] HeaderName),
+}
 
 /// apply set, add and remove in the order supplied by the controller.
 pub fn modify(headers: &mut HeaderMap, changes: &[HeaderChange]) {

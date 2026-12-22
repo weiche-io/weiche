@@ -1,5 +1,4 @@
 //! route raw TCP, UDP and TLS passthrough traffic to weighted backends.
-use super::RefError;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
@@ -41,8 +40,8 @@ impl Transport {
 /// invalid targets retain their share of connection or packet rejections.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamRoute {
-    /// weighted target lists and resolution errors.
-    pub backends: Vec<(u32, Result<Vec<SocketAddr>, RefError>)>,
+    /// unresolved references have no addresses and retain their configured weight.
+    pub backends: Vec<(u32, Vec<SocketAddr>)>,
 }
 impl StreamRoute {
     /// enumerate addresses still reachable through resolved, positive-weight backends.
@@ -50,15 +49,14 @@ impl StreamRoute {
         self.backends
             .iter()
             .filter(|(weight, _)| *weight > 0)
-            .filter_map(|(_, target)| target.as_ref().ok())
-            .flatten()
+            .flat_map(|(_, target)| target)
             .copied()
     }
 
     /// sample a weighted backend and one of its ready addresses.
     pub fn select(&self) -> Option<SocketAddr> {
         let (_, target) = weighted_by(&self.backends, |(weight, _)| *weight)?;
-        fastrand::choice(target.as_ref().ok()?).copied()
+        fastrand::choice(target).copied()
     }
 }
 
@@ -72,7 +70,28 @@ pub struct StreamListener<R = Arc<StreamRoute>> {
 }
 
 /// highest-precedence attached route for each original route hostname.
-pub type SniRoutes = BTreeMap<String, Arc<StreamRoute>>;
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SniRoutes {
+    hosts: BTreeMap<String, usize>,
+    routes: Vec<StreamRoute>,
+}
+
+impl SniRoutes {
+    /// an older attachment takes precedence, even when none of its targets are ready.
+    pub fn add(&mut self, names: Vec<String>, route: StreamRoute) {
+        let index = self.routes.len();
+        let mut attached = false;
+        for name in names {
+            self.hosts.entry(name).or_insert_with(|| {
+                attached = true;
+                index
+            });
+        }
+        if attached {
+            self.routes.push(route);
+        }
+    }
+}
 
 /// virtual listeners sharing a TLS passthrough socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +107,8 @@ impl TlsSocket {
     pub fn select(&self, hostname: &str) -> Option<SocketAddr> {
         let hostname = hostname.to_ascii_lowercase();
         let listener = lookup(&self.hosts, &hostname)?;
-        lookup(listener, &hostname)?.select()
+        let index = *lookup(&listener.hosts, &hostname)?;
+        listener.routes[index].select()
     }
 }
 

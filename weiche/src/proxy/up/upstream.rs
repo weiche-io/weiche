@@ -1,7 +1,7 @@
 //! request dispatch and conservative retry over the worker's connection pool.
 use super::super::http::{RequestBody, ResponseBody, h1::Reply};
 use super::{
-    super::super::ir::Protocol,
+    super::admission::Protocol,
     deadline::TimedBody,
     http1::Lease,
     http2::Http2Lease,
