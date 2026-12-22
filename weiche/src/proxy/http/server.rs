@@ -6,9 +6,11 @@ use super::super::{
     config::RuntimeConfig,
     io::{AcceptedTls, Io, TlsIo},
     net::tcp,
+    stop_on_exit,
     worker::{HttpListener, Task, Worker},
 };
 use super::{ProxyService, RequestBody, access::Access, h1, h2, wire::continue_response};
+use asyncband::shutdown::{self, ShutdownGuard};
 use futures::{
     FutureExt, StreamExt, TryFutureExt,
     future::{Fuse, FusedFuture},
@@ -57,8 +59,9 @@ impl Worker {
         let http = HttpListener { binding: binding.clone(), certs };
         let worker = self.clone();
         let task = async move {
-            let (connections, _) = watch::channel(false);
-            // track active connections and tunnels through listener shutdown.
+            let (stop, connections) = shutdown::new();
+            // a failed accept must also stop detached connections and tunnels.
+            let _on_exit = stop_on_exit(stop.clone());
             tcp::accept(
                 &worker.admission,
                 socket,
@@ -71,15 +74,14 @@ impl Worker {
                         accepted,
                         worker.proxy_protocol.get(),
                         permit,
-                        connections.subscribe(),
+                        connections.clone(),
                     );
                     runtime::spawn(connection).detach();
                 },
             )
             .await?;
-            connections.send_replace(true);
-            let _ =
-                timeout(worker.runtime.worker_drain_timeout, connections.closed()).await;
+            drop(connections);
+            let _ = timeout(worker.runtime.worker_drain_timeout, stop).await;
             Ok(())
         };
         Ok((http, task.boxed_local()))
@@ -93,9 +95,9 @@ impl Worker {
         (stream, peer): (TcpStream, SocketAddr),
         proxy_protocol: bool,
         permit: Permit,
-        mut shutdown: watch::Receiver<bool>,
+        guard: ShutdownGuard,
     ) {
-        if *shutdown.borrow() || shutdown.has_changed().unwrap_or(true) {
+        if guard.is_shutdown_requested() {
             return;
         }
         if let Err(error) = stream.set_nodelay(self.runtime.tcp.nodelay) {
@@ -107,56 +109,53 @@ impl Worker {
             );
             return;
         }
-        let peer = tokio::select! {
-            _ = shutdown.changed() => return,
-            result = tcp::client_addr(&stream, peer, proxy_protocol, tcp::PROXY_HEADER_TIMEOUT) => match result {
-                Ok(peer) => peer,
-                Err(_) => return,
-            },
-        };
-        let (stream, h2, tls_listener) = if listener.tls {
-            let (stream, selected) = tokio::select! {
-                _ = shutdown.changed() => return,
-                result = timeout(self.runtime.tls_handshake_timeout, accept_tls(stream, &certs)) => match result {
+        let negotiate = async {
+            let peer = tcp::client_addr(
+                &stream,
+                peer,
+                proxy_protocol,
+                tcp::PROXY_HEADER_TIMEOUT,
+            )
+            .await
+            .ok()?;
+            if !listener.tls {
+                let h2 = tcp::http2(&stream).await.ok()?;
+                return Some((peer, Io::downstream(stream), h2, None));
+            }
+            let handshake = accept_tls(stream, &certs);
+            let (stream, selected) =
+                match timeout(self.runtime.tls_handshake_timeout, handshake).await {
                     Ok(Ok(stream)) => stream,
                     Ok(Err(error)) => {
-                        log!(debug, "tls handshake failed", peer = peer.to_string(), error = error.to_string());
-                        return;
+                        log!(
+                            debug,
+                            "tls handshake failed",
+                            peer = peer.to_string(),
+                            error = error.to_string()
+                        );
+                        return None;
                     }
                     Err(_) => {
                         log!(debug, "tls handshake timed out", peer = peer.to_string());
-                        return;
+                        return None;
                     }
-                },
-            };
+                };
             let h2 = stream.negotiated_alpn() == Some(b"h2");
-            (Io::tls(stream), h2, Some(selected))
-        } else {
-            let h2 = tokio::select! {
-                _ = shutdown.changed() => return,
-                result = tcp::http2(&stream) => match result {
-                    Ok(h2) => h2,
-                    Err(_) => return,
-                },
-            };
-            (Io::downstream(stream), h2, None)
+            Some((peer, Io::tls(stream), h2, Some(selected)))
         };
+        let negotiated = tokio::select! {
+            biased;
+            _ = guard.shutdown_requested() => return,
+            result = negotiate => result,
+        };
+        let Some((peer, stream, h2, tls_listener)) = negotiated else { return };
         drop(certs);
         let drain = self.runtime.connection_drain_timeout;
-        let owner = Owner {
-            _permit: permit,
-            tls_listener,
-            drain,
-            shutdown: shutdown.clone(),
-        };
+        let owner = Owner { _permit: permit, tls_listener, drain, guard };
         let result = if h2 {
-            self.server
-                .serve_http2(stream, &listener, peer, &owner, shutdown)
-                .await
+            self.server.serve_http2(stream, &listener, peer, &owner).await
         } else {
-            self.server
-                .serve_http1(stream, &listener, peer, &owner, shutdown)
-                .await
+            self.server.serve_http1(stream, &listener, peer, &owner).await
         };
         if let Err(error) = result {
             log!(
@@ -177,13 +176,13 @@ impl Server {
         listener: &Binding,
         peer: SocketAddr,
         owner: &Owner,
-        mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let mut socket = h1::Socket::new(io, self.http1.clone());
+        let mut stopping = std::pin::pin!(owner.guard.shutdown_requested());
         loop {
             let next = tokio::select! {
                 biased;
-                _ = shutdown.changed() => break,
+                _ = &mut stopping => break,
                 request = socket.request() => request?,
             };
             let Some((mut info, request)) = next else { break };
@@ -214,7 +213,7 @@ impl Server {
                 if let Some(access) = access {
                     access.responded(status);
                 }
-                let close = *owner.shutdown.borrow();
+                let close = owner.guard.is_shutdown_requested();
                 let write = socket.respond(&info, exchange.response, close);
                 let keep_alive = match exchange.deadline {
                     Some(end) => timeout_at(end, write).await?,
@@ -228,7 +227,7 @@ impl Server {
             });
             tokio::select! {
                 result = &mut active => if !result? { break },
-                _ = shutdown.changed() => {
+                _ = &mut stopping => {
                     let _ = timeout(owner.drain, active).await;
                     break;
                 }
@@ -245,9 +244,9 @@ impl Server {
         listener: &Binding,
         peer: SocketAddr,
         owner: &Owner,
-        mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let mut connection = self.http2.serve(io);
+        let mut stopping = std::pin::pin!(owner.guard.shutdown_requested());
         let mut streams = stream::FuturesUnordered::new();
         let mut cutoff = std::pin::pin!(Fuse::terminated());
         loop {
@@ -255,7 +254,7 @@ impl Server {
             // request chooses framing. never wait for another socket read.
             tokio::select! {
                 biased;
-                _ = shutdown.changed(), if cutoff.is_terminated() => {
+                _ = &mut stopping, if cutoff.is_terminated() => {
                     connection.shutdown();
                     cutoff.as_mut().set(runtime::time::sleep(owner.drain).fuse());
                 }
@@ -323,8 +322,8 @@ struct Owner {
     tls_listener: Option<String>,
     /// keep the downstream capacity reserved through tunnel EOF.
     _permit: Permit,
-    /// observe removal of the accepting listener.
-    shutdown: watch::Receiver<bool>,
+    /// keep the listener draining through the entire exchange or tunnel.
+    guard: ShutdownGuard,
     /// grace period for a tunnel that is still transferring bytes.
     drain: Duration,
 }
