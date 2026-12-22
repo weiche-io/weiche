@@ -174,29 +174,29 @@ impl Http2Lease {
         let response = if body.is_end_stream() {
             response.await?
         } else {
-            // a dropped attempt cancels its upload. only after receiving a
-            // final response can a duplex upload outlive the header deadline.
-            let lease = self.clone();
+            // admission already times this entire attempt through response
+            // headers. keep the upload here until the two halves diverge.
             let sender = stream.clone();
-            let mut upload = runtime::spawn(async move {
-                let _lease = lease;
-                let write = sender.send(body);
-                match end {
-                    Some(end) => timeout_at(end, write).await?,
-                    None => write.await,
-                }
-            });
+            let mut upload = Box::pin(async move { sender.send(body).await });
             tokio::select! {
                 biased;
-                // a failed upload also cancels the stream. preserve its original
-                // error if the cancellation wakes both halves together.
+                // preserve the upload error when its reset also wakes the reader.
                 result = &mut upload => {
-                    result??;
+                    result?;
                     response.await?
                 }
                 result = &mut response => {
                     let response = result?;
-                    upload.detach();
+                    // only an early response needs an independent writer. move
+                    // the pinned future intact, including its flow-control wait.
+                    let lease = self.clone();
+                    runtime::spawn(async move {
+                        let _lease = lease;
+                        match end {
+                            Some(end) => timeout_at(end, upload).await?,
+                            None => upload.await,
+                        }
+                    }).detach();
                     response
                 }
             }
