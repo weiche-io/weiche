@@ -2,7 +2,7 @@
 use super::super::super::traffic::{Flow, Protocol};
 use super::{
     tls::{TlsIo, tls_error},
-    transport::Transport,
+    transport::{self, Input, Output},
 };
 use rustls::{
     ClientConfig, ClientConnection, Error, ServerConfig,
@@ -14,11 +14,10 @@ use stellio::net::TcpStream;
 
 /// send a rustls alert before reporting the original handshake failure.
 async fn reject(
-    transport: &mut Transport,
+    output: &mut Output,
     (error, mut alert): (Error, AcceptedAlert),
 ) -> io::Error {
-    let _ =
-        poll_fn(|cx| transport.poll_send(cx, false, |buf| alert.write_all(buf))).await;
+    let _ = poll_fn(|cx| output.poll_send(cx, false, |buf| alert.write_all(buf))).await;
     tls_error(error)
 }
 
@@ -26,25 +25,27 @@ async fn reject(
 pub struct AcceptedTls {
     /// parsed client hello awaiting its server configuration.
     accepted: Accepted,
-    /// original socket with unread records from the first flight.
-    transport: Transport,
+    /// unread records from the first flight.
+    input: Input,
+    /// send the handshake or a rejection alert.
+    output: Output,
 }
 
 impl AcceptedTls {
     /// read a ClientHello over io_uring before choosing a server configuration.
     pub async fn accept(stream: TcpStream) -> io::Result<Self> {
-        let mut transport = Transport::new(stream);
-        transport.trace = Flow::open(Protocol::Https);
+        let (mut input, mut output) =
+            transport::split(stream, Flow::open(Protocol::Https));
         let mut acceptor = Acceptor::default();
         loop {
-            poll_fn(|cx| transport.poll_input(cx)).await?;
-            if acceptor.read_tls(&mut transport.input)? == 0 {
+            poll_fn(|cx| input.poll_input(cx)).await?;
+            if acceptor.read_tls(&mut input.records)? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             match acceptor.accept() {
-                Ok(Some(accepted)) => return Ok(Self { accepted, transport }),
+                Ok(Some(accepted)) => return Ok(Self { accepted, input, output }),
                 Ok(None) => {}
-                Err(error) => return Err(reject(&mut transport, error).await),
+                Err(error) => return Err(reject(&mut output, error).await),
             }
         }
     }
@@ -58,9 +59,9 @@ impl AcceptedTls {
     pub async fn into_stream(mut self, config: Arc<ServerConfig>) -> io::Result<TlsIo> {
         let conn = match self.accepted.into_connection(config) {
             Ok(conn) => conn,
-            Err(error) => return Err(reject(&mut self.transport, error).await),
+            Err(error) => return Err(reject(&mut self.output, error).await),
         };
-        TlsIo::handshake(self.transport, conn.into()).await
+        TlsIo::handshake(self.input, self.output, conn.into()).await
     }
 }
 
@@ -71,8 +72,8 @@ impl TlsIo {
         name: ServerName<'static>,
         config: Arc<ClientConfig>,
     ) -> io::Result<Self> {
-        let transport = Transport::new(stream);
+        let (input, output) = transport::split(stream, Flow::default());
         let conn = ClientConnection::new(config, name).map_err(tls_error)?;
-        Self::handshake(transport, conn.into()).await
+        Self::handshake(input, output, conn.into()).await
     }
 }

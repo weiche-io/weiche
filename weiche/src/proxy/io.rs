@@ -59,13 +59,13 @@ pub struct Io {
 /// a codec keeps its receive across idle watches and exchange boundaries.
 pub enum Reader {
     Plain(net::Reader, Flow, Receiver),
-    Tls(Rc<RefCell<TlsIo>>),
+    Tls(transport::Input, Rc<RefCell<tls::Session>>),
 }
 
 /// each HTTP encoder owns its pending batch separately.
 pub enum Writer {
     Plain(net::Writer, Flow),
-    Tls(Rc<RefCell<TlsIo>>),
+    Tls(Rc<RefCell<tls::Session>>),
 }
 
 impl Io {
@@ -89,9 +89,9 @@ impl Io {
 
     /// retain handshake read-ahead for the HTTP codec.
     pub fn tls(stream: TlsIo) -> Self {
-        let tls = Rc::new(RefCell::new(stream));
+        let tls = Rc::new(RefCell::new(stream.session));
         Self {
-            reader: Reader::Tls(tls.clone()),
+            reader: Reader::Tls(stream.input, tls.clone()),
             writer: Writer::Tls(tls),
         }
     }
@@ -106,7 +106,7 @@ impl Reader {
         window: usize,
     ) -> Poll<io::Result<usize>> {
         match self {
-            Self::Tls(tls) => tls.borrow_mut().plaintext(cx, buf, window),
+            Self::Tls(input, tls) => tls.borrow_mut().plaintext(input, cx, buf, window),
             Self::Plain(socket, flow, rx) => {
                 let n = ready!(rx.receive(cx, socket, buf, window))?;
                 flow.read(n);

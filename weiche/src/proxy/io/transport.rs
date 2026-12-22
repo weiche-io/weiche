@@ -29,18 +29,26 @@ impl ArcWake for SendWake {
     }
 }
 
-/// preserve read-ahead and partial writes while rustls processes other records.
-pub struct Transport {
-    /// downstream ciphertext only, including the handshake.
-    pub trace: Flow,
-    /// record input stays live while rustls flushes the previous flight.
+/// only the reader owns encrypted input and its pending receive.
+pub struct Input {
+    /// downstream ciphertext accounting, including the handshake.
+    trace: Flow,
+    /// receive direction of the underlying TCP connection.
     reader: Reader,
+    /// preserve trailing records when the handshake finishes.
+    pub records: Cursor<BytesMut>,
+    /// receive retained across multiple protocol polls.
+    rx: Receiver,
+    /// report a record error after any remaining plaintext.
+    pub error: Option<Arc<io::Error>>,
+}
+
+/// either rustls direction can generate records for this ordered output.
+pub struct Output {
+    /// account for each completed prefix only once.
+    trace: Flow,
     /// send records and the final FIN on the same direction.
     pub writer: Writer,
-    /// received records and the next unread byte.
-    pub input: Cursor<BytesMut>,
-    /// pending receive shared by the handshake and application.
-    rx: Receiver,
     /// ciphertext retained until the full batch is written.
     output: Vec<u8>,
     /// the kernel owns the ciphertext until this operation completes.
@@ -51,36 +59,43 @@ pub struct Transport {
     wake: Arc<SendWake>,
 }
 
-impl Transport {
-    /// reserve the reusable record buffer once per connection.
-    pub fn new(socket: TcpStream) -> Self {
-        let (reader, writer) = socket.into_split();
-        Self {
-            trace: Flow::default(),
-            reader,
-            writer,
-            input: Cursor::default(),
-            rx: Receiver::default(),
-            output: Vec::new(),
-            send: None,
-            send_error: None,
-            wake: Arc::default(),
-        }
-    }
+/// use the same TCP halves for the handshake and application records.
+pub fn split(socket: TcpStream, trace: Flow) -> (Input, Output) {
+    let (reader, writer) = socket.into_split();
+    let input = Input {
+        trace: trace.clone(),
+        reader,
+        records: Cursor::default(),
+        rx: Receiver::default(),
+        error: None,
+    };
+    let output = Output {
+        trace,
+        writer,
+        output: Vec::new(),
+        send: None,
+        send_error: None,
+        wake: Arc::default(),
+    };
+    (input, output)
+}
 
+impl Input {
     /// keep any bytes that followed the ClientHello in the same read.
     pub fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.input.position() < self.input.get_ref().len() as u64 {
+        if self.records.position() < self.records.get_ref().len() as u64 {
             return Poll::Ready(Ok(()));
         }
-        let buf = self.input.get_mut();
+        let buf = self.records.get_mut();
         buf.clear();
         let n = ready!(self.rx.receive(cx, &self.reader, buf, 64 * 1024))?;
         self.trace.read(n);
-        self.input.set_position(0);
+        self.records.set_position(0);
         Poll::Ready(Ok(()))
     }
+}
 
+impl Output {
     /// report a previous send failure even if another task consumed its completion.
     pub fn check_send(&self) -> io::Result<()> {
         match &self.send_error {
