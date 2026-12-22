@@ -124,9 +124,10 @@ impl Tunnel {
         restore(headers, &self.protocols);
     }
 
-    /// copy both directions with half-closes using poll-trait adapters on the Stellio worker.
+    /// preserve both codecs' read-ahead and close each direction independently.
     pub async fn relay(mut self, down: &mut Socket) -> anyhow::Result<()> {
-        tokio::io::copy_bidirectional(down, self.lease.socket()).await?;
+        let up = self.lease.socket();
+        futures::try_join!(down.forward(up), up.forward(down))?;
         Ok(())
     }
 }

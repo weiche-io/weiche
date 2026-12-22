@@ -25,7 +25,7 @@ impl Socket {
 }
 
 impl State {
-    /// drive the decoder until it emits a frame or needs another readiness event.
+    /// drive the decoder until it emits a frame or needs another receive completion.
     fn poll_decode(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Decoded>> {
         loop {
             if let Some(frame) = self

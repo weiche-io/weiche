@@ -1,14 +1,17 @@
 //! drive an HTTP/1 request and response concurrently on one connection.
 use super::{
-    super::wire::decoded, Incoming, Socket, State, WriteFailure, normalize_length,
+    super::wire::decoded, Incoming, Io, Socket, State, WriteFailure, normalize_length,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{Method, Request, Response, Version};
 use http_body::Body;
 use http_kit_h1::proto::{self, RequestTarget};
-use std::{io, pin::pin};
+use std::{
+    future::poll_fn,
+    io::{self, IoSlice},
+    pin::pin,
+};
 use stellio::{Task, spawn};
-use tokio::io::AsyncWriteExt;
 
 /// an early response can still depend on the rest of the request body.
 pub struct Reply {
@@ -18,7 +21,7 @@ pub struct Reply {
 }
 
 impl Socket {
-    /// leave the original request with the caller until a write accepts bytes.
+    /// retry a stale connection only after a failed first send.
     pub async fn send<B>(
         &mut self,
         pending: &mut Option<Request<B>>,
@@ -36,15 +39,34 @@ impl Socket {
             &mut buf,
         )?;
         let method = head.method.clone();
-        *pending = Some(Request::from_parts(head, body));
-        let n = self.write(&buf).await?;
-        if n == 0 {
-            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+        let mut bytes = buf.freeze();
+        // once submitted, cancellation can race a successful write. restore the
+        // original request only if TCP or rustls accepted no bytes.
+        let mut first = None;
+        let encrypted = matches!(self.0.borrow().io, Io::Tls(_));
+        let result = poll_fn(|cx| match &mut self.0.borrow_mut().io {
+            Io::Plain(socket, ..) => {
+                let send = first.get_or_insert_with(|| socket.send(bytes.clone()));
+                std::pin::Pin::new(send).poll(cx).map_ok(|(_, n)| n)
+            }
+            Io::Tls(tls) => tls.write_plaintext(cx, &[IoSlice::new(&bytes)]),
+        })
+        .await;
+        let n = match result {
+            Ok(n) if n > 0 => n,
+            unsent => {
+                *pending = Some(Request::from_parts(head, body));
+                return Err(unsent
+                    .err()
+                    .unwrap_or_else(|| io::ErrorKind::WriteZero.into())
+                    .into());
+            }
+        };
+        bytes.advance(n);
+        if !bytes.is_empty() || encrypted {
+            // rustls may have accepted the entire head into its record queue.
+            self.write_bytes(bytes).await?;
         }
-        let body = pending.take().expect("dispatched upload").into_body();
-        self.write_all(&buf[n..]).await?;
-        self.flush().await?;
-        drop(buf);
 
         if body.is_end_stream() {
             // even an empty chunked message needs its terminating chunk.
@@ -78,7 +100,7 @@ impl Socket {
             && !reply.response.body().is_end_stream()
             && let Some(send) = pending
         {
-            let mut socket = self.clone();
+            let socket = self.clone();
             reply.upload = Some(spawn(async move {
                 if send.await.is_err() {
                     let _ = socket.shutdown().await;

@@ -7,7 +7,7 @@ use super::{
     batch::Batch,
 };
 use anyhow::Context as _;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 pub use client::Reply;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, header};
 use http_body::Body;
@@ -20,13 +20,11 @@ pub use incoming::Incoming;
 use std::{
     cell::RefCell,
     future::poll_fn,
-    io::{self, IoSlice},
-    pin::{Pin, pin},
+    io,
     rc::Rc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// apply the worker's header limits on both sides of the proxy.
 pub fn limits(config: &RuntimeConfig) -> Limits {
@@ -76,8 +74,7 @@ struct State {
 impl State {
     /// read into the codec's buffer without holding a borrow across a yield.
     fn poll_more(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        self.buf.reserve(8192);
-        pin!(self.io.read_buf(&mut self.buf)).poll(cx)
+        self.io.receive(cx, &mut self.buf, 8192)
     }
 }
 
@@ -114,9 +111,15 @@ impl Socket {
     pub async fn close(mut self, grace: Duration) -> io::Result<()> {
         self.shutdown().await?;
         if !self.finished() && Rc::get_mut(&mut self.0).is_some() {
-            let mut sink = tokio::io::sink();
-            let _ = stellio::time::timeout(grace, tokio::io::copy(&mut self, &mut sink))
-                .await;
+            let _ = stellio::time::timeout(grace, async {
+                loop {
+                    self.0.borrow_mut().buf.clear();
+                    if self.more().await? == 0 {
+                        return Ok::<_, io::Error>(());
+                    }
+                }
+            })
+            .await;
         }
         Ok(())
     }
@@ -139,8 +142,10 @@ impl Socket {
                         && !body.is_end_stream()
                         && self.0.borrow().buf.is_empty()
                     {
-                        self.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-                        self.flush().await?;
+                        self.write_bytes(Bytes::from_static(
+                            b"HTTP/1.1 100 Continue\r\n\r\n",
+                        ))
+                        .await?;
                     }
                     return Ok(Some((info, Request::from_parts(head.parts, body))));
                 }
@@ -160,8 +165,7 @@ impl Socket {
             let response = format!(
                 "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
             );
-            self.write_all(response.as_bytes()).await?;
-            self.flush().await?;
+            self.write_bytes(response.into()).await?;
         }
         Ok(())
     }
@@ -190,8 +194,7 @@ impl Socket {
             None,
             &mut buf,
         )?;
-        self.write_all(&buf).await?;
-        self.flush().await?;
+        self.write_bytes(buf.freeze()).await?;
         self.write_body(plan.encoder, body).await?;
         Ok(plan.keep_alive)
     }
@@ -227,60 +230,39 @@ impl Socket {
                     break;
                 }
             }
-            batch.write(self).await.context(WriteFailure)?;
+            self.write_batch(&mut batch).await.context(WriteFailure)?;
         }
         batch.parts.extend(encoder.finish()?);
         if !batch.is_empty() {
-            batch.write(self).await.context(WriteFailure)?;
+            self.write_batch(&mut batch).await.context(WriteFailure)?;
         }
         Ok(())
     }
-}
 
-impl AsyncRead for Socket {
-    /// a tunnel owns all bytes beyond the HTTP handshake.
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        dst: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let mut state = self.0.borrow_mut();
-        if state.buf.is_empty() {
-            return Pin::new(&mut state.io).poll_read(cx, dst);
+    /// keep the connection borrow local to a single poll during duplex uploads.
+    async fn write_batch(&self, batch: &mut Batch) -> io::Result<()> {
+        poll_fn(|cx| batch.poll_write(cx, &mut self.0.borrow_mut().io)).await
+    }
+
+    /// complete one encoded head or one block of upgraded protocol data.
+    async fn write_bytes(&self, bytes: Bytes) -> io::Result<()> {
+        let mut batch = Batch::default();
+        batch.parts.push(bytes);
+        self.write_batch(&mut batch).await
+    }
+
+    /// finish pending records before submitting FIN without a live state borrow.
+    async fn shutdown(&self) -> io::Result<()> {
+        let fin = poll_fn(|cx| self.0.borrow_mut().io.finish(cx)).await?;
+        fin.await
+    }
+
+    /// forward read-ahead first and propagate the source FIN in this direction.
+    pub async fn forward(&self, destination: &Self) -> io::Result<()> {
+        while self.readable().await? {
+            let bytes = self.0.borrow_mut().buf.split().freeze();
+            destination.write_bytes(bytes).await?;
         }
-        let n = dst.remaining().min(state.buf.len());
-        dst.put_slice(&state.buf[..n]);
-        state.buf.advance(n);
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for Socket {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0.borrow_mut().io).poll_write(cx, data)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0.borrow_mut().io).poll_write_vectored(cx, data)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.0.borrow().io.is_write_vectored()
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0.borrow_mut().io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0.borrow_mut().io).poll_shutdown(cx)
+        destination.shutdown().await
     }
 }

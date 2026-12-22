@@ -39,7 +39,12 @@ impl Idle {
 impl Endpoint {
     /// publish a reusable connection and notify waiting requests.
     fn put(&self, connection: Connection) {
-        if !self.retired.is_set() && connection.socket.finished() {
+        // arm the idle receive while returning the lease. a newly submitted
+        // operation cannot report EOF on its first poll.
+        if !self.retired.is_set()
+            && connection.socket.finished()
+            && connection.socket.readable().now_or_never().is_none()
+        {
             self.idle
                 .borrow_mut()
                 .push(Idle { connection, since: Instant::now() });
