@@ -2266,8 +2266,9 @@ dependencies = [
 [[package]]
 name = "stellio"
 version = "0.1.0"
-source = "git+https://github.com/weiche-io/stellio.git?rev=2e4a66cf1f09175f67651d7588849cb80807372b#2e4a66cf1f09175f67651d7588849cb80807372b"
+source = "git+https://github.com/weiche-io/stellio.git?rev=1fe74bdcc91760f4e87cbea3ac007aac73edcd2e#1fe74bdcc91760f4e87cbea3ac007aac73edcd2e"
 dependencies = [
+ "asyncband",
  "futures-channel",
  "io-uring",
  "libbpf-sys",
@@ -2275,6 +2276,7 @@ dependencies = [
  "linux-raw-sys",
  "slab",
  "socket2",
+ "tokio",
 ]
 
 [[package]]

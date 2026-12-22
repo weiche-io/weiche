@@ -337,15 +337,15 @@ pub async fn run(
     stop: ShutdownWatch,
 ) -> anyhow::Result<()> {
     // record the resident ring after setup so fallback is visible on every worker.
-    let pressure = stellio::Handle::current().pressure();
+    let handle = stellio::Handle::current();
     log!(
         info,
         "starting proxy worker",
         runtime = "stellio",
         worker = id,
-        relay = traffic::driver_label(pressure.driver),
-        fallback = pressure.fallback,
-        capacity = pressure.capacity
+        relay = traffic::driver_label(handle.driver()),
+        fallback = handle.setup_error().is_some(),
+        capacity = handle.capacity().capacity
     );
     let retry_interval = runtime.listener_retry_interval;
     let drain = runtime.worker_drain_timeout;

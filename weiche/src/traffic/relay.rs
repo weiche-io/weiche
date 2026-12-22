@@ -1,14 +1,13 @@
 //! project sampled downstream counters onto the existing trace vocabulary.
 use super::{Event, Flow, Recorder, Selected, driver_label};
 use std::{
-    cell::Cell,
     collections::HashMap,
     sync::atomic::Ordering::{Acquire, Relaxed},
     time::Instant,
 };
 use std::{io, time::Duration};
 use stellio::{
-    Admission, RelayPermit, RelayProgress, RelayStats, host::CpuProfile, net::TcpStream,
+    Admission, Relay, RelayProgress, RelayStats, host::CpuProfile, time::timeout,
 };
 
 /// only selected TCP transfers need a timer. a short relay emits its final
@@ -39,7 +38,7 @@ impl Flow {
     }
 
     /// a progress sample and the final completion cover disjoint byte ranges.
-    fn advance(&self, previous: &mut RelayProgress, now: RelayProgress) {
+    fn advance(&self, previous: RelayProgress, now: RelayProgress) {
         self.delta(Event::Up, now.upload - previous.upload);
         self.delta(Event::Down, now.download - previous.download);
         if now.up_eof && !previous.up_eof {
@@ -48,7 +47,6 @@ impl Flow {
         if now.down_eof && !previous.down_eof {
             self.record(Event::DownEof, 0);
         }
-        *previous = now;
     }
 }
 
@@ -83,13 +81,13 @@ pub struct Activity {
     /// current stage, including when dropped during an await.
     pub stage: &'static str,
     /// admission to the destination ring.
-    admission: Cell<Option<(Admission, Instant)>>,
+    admission: Option<(Admission, Instant)>,
     /// sampled downstream trace.
     flow: Flow,
     /// first reservation, including inbox delay.
     start: Instant,
     /// latest known cumulative counters, absent before the first observation.
-    last: Cell<Option<RelayProgress>>,
+    last: Option<RelayProgress>,
     /// terminal outcome defaults to cancellation.
     state: &'static str,
     /// positive Linux errno where available.
@@ -107,10 +105,10 @@ impl Activity {
             Self {
                 steering,
                 stage: "handoff",
-                admission: Cell::new(None),
+                admission: None,
                 flow,
                 start,
-                last: Cell::new(None),
+                last: None,
                 state: "cancelled",
                 errno: None,
                 result: None,
@@ -146,57 +144,38 @@ impl Activity {
     }
 
     /// update downstream timing exactly once per observed byte.
-    fn advance(&self, sample: RelayProgress) {
-        let mut previous = self.last.replace(Some(sample)).unwrap_or_default();
-        self.flow.advance(&mut previous, sample);
+    fn advance(&mut self, sample: RelayProgress) {
+        let previous = self.last.replace(sample).unwrap_or_default();
+        self.flow.advance(previous, sample);
     }
 
-    /// use the reserved slot even when tracing is disabled.
-    pub async fn relay(
-        &mut self,
-        permit: RelayPermit,
-        client: TcpStream,
-        upstream: TcpStream,
-    ) -> io::Result<()> {
-        self.stage = "relay";
+    /// sample only while this recording generation is active. timing out a
+    /// borrowed relay leaves its transfer running on the same worker.
+    pub async fn relay(&mut self, mut relay: Relay) -> io::Result<()> {
         let Some(selected) = &self.flow.0 else {
-            return permit.relay(client, upstream).await.map(|_| ());
+            return relay.await.map(drop);
         };
+        let active = &selected.recorder.active;
+        let generation = selected.generation;
+        self.admission = Some((relay.admission(), Instant::now()));
         let mut checkpoint = Instant::now();
-        let report = permit
-            .relay_observed(
-                client,
-                upstream,
-                PERIOD,
-                |admission| self.admission.set(Some((admission, Instant::now()))),
-                |sample| {
-                    self.advance(sample);
-                    if checkpoint.elapsed() >= Duration::from_secs(1) {
-                        self.record("active");
-                        checkpoint = Instant::now();
-                    }
-                    selected.recorder.active.load(Acquire) == selected.generation
-                },
-            )
-            .await?;
-        let mut final_sample = RelayProgress {
-            upload: report.upload,
-            download: report.download,
-            up_eof: true,
-            down_eof: true,
-            completions: report.completions,
-            read_waits: report.read_waits,
-            write_waits: report.write_waits,
-            ..Default::default()
-        };
-        if let Some(lanes) = &report.multishot {
-            for lane in lanes {
-                final_sample.starved += lane.starved;
-                final_sample.short_sends += lane.short_sends;
+        let report = loop {
+            // stop scheduling timers after the recording has been revoked.
+            if active.load(Acquire) != generation {
+                break relay.await?;
             }
-        }
-
-        self.advance(final_sample);
+            if let Ok(result) = timeout(PERIOD, &mut relay).await {
+                break result?;
+            }
+            if let Some(sample) = relay.progress() {
+                self.advance(sample);
+            }
+            if checkpoint.elapsed() >= Duration::from_secs(1) {
+                self.record("active");
+                checkpoint = Instant::now();
+            }
+        };
+        self.advance(report.progress);
         self.result = Some(report);
         Ok(())
     }
@@ -205,7 +184,7 @@ impl Activity {
     fn record(&self, state: &'static str) {
         let Some(selected) = &self.flow.0 else { return };
         let now = Instant::now();
-        let admission = self.admission.get();
+        let admission = self.admission;
         selected.send(Point {
             flow: selected.id,
             t_ns: now.duration_since(selected.recorder.start).as_nanos() as u64,
@@ -218,11 +197,11 @@ impl Activity {
                 stage: self.stage,
                 state,
                 errno: self.errno,
-                progress: self.last.get(),
+                progress: self.last,
                 // safety: sched_getcpu has no arguments or borrowed state.
                 cpu: unsafe { libc::sched_getcpu() },
                 enters: self.result.as_ref().map(|report| report.enters),
-                buffers: self.result.as_ref().and_then(|r| r.multishot.as_ref()).map(
+                buffers: self.result.as_ref().and_then(|r| r.buffers.as_ref()).map(
                     |[a, b]| {
                         [
                             a.shots + b.shots,

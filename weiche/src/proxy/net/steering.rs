@@ -74,15 +74,17 @@ impl Transfer {
             let client = client?;
             self.activity.adopted();
             client.set_nodelay(self.tcp.nodelay)?;
-            let (upstream, relay_permit) = stellio::time::timeout(
+            let session = self.relay_permit.bind(client)?;
+            let session = stellio::time::timeout(
                 self.tcp.connect_timeout,
-                self.relay_permit.connect(self.target),
+                session.connect(self.target),
             )
             .await??;
-            upstream.set_nodelay(self.tcp.nodelay)?;
+            session.upstream().set_nodelay(self.tcp.nodelay)?;
             self.activity.stage = "prefix";
-            let relay_permit = relay_permit.write_all(&upstream, &self.prefix).await?;
-            self.activity.relay(relay_permit, client, upstream).await
+            let session = session.write_prefix(&self.prefix).await?;
+            self.activity.stage = "relay";
+            self.activity.relay(session.relay()?).await
         }
         .await;
         self.activity.outcome(result)

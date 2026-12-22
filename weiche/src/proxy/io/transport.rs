@@ -1,14 +1,14 @@
 //! buffer rustls records across worker-local readiness polls.
 use super::super::super::traffic::{Event, Flow};
 use futures::task::{ArcWake, AtomicWaker, waker_ref};
-use socket2::SockRef;
 use std::{
-    io::{self, Cursor, Write},
-    net,
+    io::{self, Cursor},
+    pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
 };
-use stellio::net::{PollSocket, TcpStream};
+use stellio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// either half can drive the same send while the other is waiting on it.
 #[derive(Default)]
@@ -32,7 +32,7 @@ pub struct Transport {
     /// downstream ciphertext only, including the handshake.
     pub trace: Flow,
     /// socket with separate readiness state for each direction.
-    pub socket: PollSocket<net::TcpStream>,
+    pub socket: TcpStream,
     /// received records and the next unread byte.
     pub input: Cursor<Vec<u8>>,
     /// ciphertext retained until the full batch is written.
@@ -50,7 +50,7 @@ impl Transport {
     pub fn new(socket: TcpStream) -> Self {
         Self {
             trace: Flow::default(),
-            socket: socket.into_poll(),
+            socket,
             input: Cursor::new(Vec::with_capacity(64 * 1024)),
             output: Vec::new(),
             sent: 0,
@@ -66,10 +66,10 @@ impl Transport {
         }
         let buf = self.input.get_mut();
         buf.clear();
-        let n = ready!(self.socket.poll_read(cx, |socket| {
-            SockRef::from(socket).recv(buf.spare_capacity_mut())
-        }))?;
-        // safety: recv initialized the first n bytes of the empty buffer.
+        let mut read = ReadBuf::uninit(buf.spare_capacity_mut());
+        ready!(Pin::new(&mut self.socket).poll_read(cx, &mut read))?;
+        let n = read.filled().len();
+        // safety: ReadBuf initialized the first n bytes of the empty buffer.
         unsafe { buf.set_len(n) };
         self.trace.read(n);
         self.input.set_position(0);
@@ -111,12 +111,11 @@ impl Transport {
             let slot = if from_read { &self.wake.reader } else { &self.wake.writer };
             slot.register(cx.waker());
             let waker = waker_ref(&self.wake);
-            let result = ready!(
-                self.socket
-                    .poll_write(&mut Context::from_waker(&waker), |mut socket| {
-                        socket.write(&self.output[self.sent..])
-                    })
-            );
+            let result =
+                ready!(Pin::new(&mut self.socket).poll_write(
+                    &mut Context::from_waker(&waker),
+                    &self.output[self.sent..]
+                ));
             slot.take();
             match result {
                 // a zero write with records pending would spin without progress.

@@ -60,7 +60,17 @@ impl Placement {
 
 /// create one runtime for the entire data plane on this CPU.
 pub fn runtime(config: &RuntimeConfig, id: usize) -> std::io::Result<Runtime> {
-    Runtime::for_worker(slots(config, id), id, config.workers.get())
+    use stellio::Driver::{BpfSplice, Multishot, Splice};
+    // keep the gateway's mix of receive and splice workers local to deployment.
+    const CYCLE: [stellio::Driver; 4] = [Multishot, BpfSplice, Multishot, Splice];
+    // an invalid worker would advertise another issuer's share of the global budget.
+    if id >= config.workers.get() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Runtime::builder()
+        .capacity(slots(config, id))
+        .prefer(CYCLE[id % CYCLE.len()])
+        .build()
 }
 
 /// share a single slot budget across connection handoffs and resident rings.

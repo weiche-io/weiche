@@ -4,7 +4,6 @@ use rustls::Connection;
 use std::{
     future::poll_fn,
     io::{self, BufRead, IoSlice, Write},
-    net::Shutdown,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -201,11 +200,7 @@ impl AsyncWrite for TlsIo {
             self.closing = true;
         }
         ready!(self.poll_output(cx, false))?;
-        if let Err(error) = self.transport.socket.get_ref().shutdown(Shutdown::Write)
-            && error.kind() != io::ErrorKind::NotConnected
-        {
-            return Poll::Ready(Err(error));
-        }
+        ready!(Pin::new(&mut self.transport.socket).poll_shutdown(cx))?;
         self.closed = true;
         Poll::Ready(Ok(()))
     }
