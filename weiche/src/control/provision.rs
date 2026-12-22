@@ -223,7 +223,7 @@ pub async fn reconcile(
             && slice.owner_references().iter().any(|r| r.uid == service_uid)
     });
     if let Some(pods) = serving_pods(&slices) {
-        let ready = publication.current(&pods);
+        let ready = hub.current(&uid, &publication, &pods);
         plan.programming = Programming::Published { publication, pods, ready };
     }
     Ok(())

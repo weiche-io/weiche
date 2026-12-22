@@ -23,28 +23,16 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-/// only the newest connection for a pod may acknowledge a publication.
-type Confirmation = Rc<RefCell<Vec<u8>>>;
-/// pod uid to the active connection's last installed version.
-type Reports = Rc<RefCell<BTreeMap<String, Confirmation>>>;
-
-/// state observed by workload reconciliation, independent of open connection tasks.
+/// an immutable revision cannot keep a retired gateway or its reports alive.
 #[derive(Clone)]
-pub struct Publication {
-    version: String,
-    reports: Reports,
-}
+pub struct Publication(Rc<str>);
 
-impl Publication {
-    /// a disconnected pod cannot vouch for the configuration of its replacement.
-    pub fn current(&self, pods: &[String]) -> bool {
-        let reports = self.reports.borrow();
-        pods.iter().all(|uid| {
-            reports
-                .get(uid)
-                .is_some_and(|v| v.borrow().as_slice() == self.version.as_bytes())
-        })
-    }
+/// only the newest subscription for each pod may update its report.
+struct Report {
+    /// changes on reconnect, even when the pod uid stays the same.
+    owner: Rc<()>,
+    /// last revision acknowledged on this connection.
+    version: Vec<u8>,
 }
 
 /// dropping the sender revokes all subscribers, including slow readers.
@@ -53,6 +41,36 @@ struct Gateway {
     certificate: Vec<u8>,
     updates: watch::Sender<Arc<[u8]>>,
     publication: Publication,
+    /// current pod connections for this gateway generation.
+    reports: BTreeMap<String, Report>,
+}
+
+impl Gateway {
+    /// late acknowledgements and disconnects must leave a replacement untouched.
+    fn report(&mut self, pod: &str, owner: &Rc<()>, version: Option<Vec<u8>>) -> bool {
+        let Some(report) = self.reports.get_mut(pod) else { return false };
+        if !Rc::ptr_eq(&report.owner, owner) {
+            return false;
+        }
+        match version {
+            Some(version) if version == report.version => return false,
+            Some(version) => report.version = version,
+            None => {
+                self.reports.remove(pod);
+            }
+        }
+        true
+    }
+
+    /// only a live publication and its current pod sessions can establish readiness.
+    fn current(&self, publication: &Publication, pods: &[String]) -> bool {
+        Rc::ptr_eq(&self.publication.0, &publication.0)
+            && pods.iter().all(|pod| {
+                self.reports
+                    .get(pod)
+                    .is_some_and(|report| report.version == publication.0.as_bytes())
+            })
+    }
 }
 
 /// connections and publications belong to a single term of leadership.
@@ -91,6 +109,14 @@ impl<'a> Hub<'a> {
         self.pending.take()
     }
 
+    /// read reports from the gateway that still owns this publication.
+    pub fn current(&self, uid: &str, publication: &Publication, pods: &[String]) -> bool {
+        self.gateways
+            .borrow()
+            .get(uid)
+            .is_some_and(|g| g.current(publication, pods))
+    }
+
     /// encode once per gateway and coalesce updates independently for slow readers.
     pub fn publish(
         &self,
@@ -106,22 +132,21 @@ impl<'a> Hub<'a> {
             Entry::Occupied(entry) => {
                 let existing = entry.into_mut();
                 if existing.updates.borrow().as_ref() != bytes.as_slice() {
-                    existing.publication.version = distribution::version(&bytes);
+                    existing.publication =
+                        Publication(distribution::version(&bytes).into());
                     existing.updates.send_replace(bytes.into());
                 }
                 existing
             }
             Entry::Vacant(entry) => {
                 let identity = self.authority.identity(self.address, uid)?;
-                let publication = Publication {
-                    version: distribution::version(&bytes),
-                    reports: Reports::default(),
-                };
+                let publication = Publication(distribution::version(&bytes).into());
                 entry.insert(Gateway {
                     identity: rmp_serde::to_vec(&identity)?,
                     certificate: identity.certificate,
                     updates: watch::channel(bytes.into()).0,
                     publication,
+                    reports: BTreeMap::new(),
                 })
             }
         };
@@ -186,30 +211,33 @@ impl<'a> Hub<'a> {
             .peer_certificates()
             .and_then(|c| c.first())
             .context("missing client certificate")?;
+        let owner = Rc::new(());
         let subscription = self
             .gateways
-            .borrow()
-            .iter()
+            .borrow_mut()
+            .iter_mut()
             .find(|(_, g)| g.certificate == leaf.as_ref())
             .map(|(uid, g)| {
-                (uid.clone(), g.updates.subscribe(), g.publication.reports.clone())
+                let report = Report { owner: owner.clone(), version: Vec::new() };
+                g.reports.insert(pod.clone(), report);
+                (uid.clone(), g.updates.subscribe())
             });
         // a client may have missed withdrawal while disconnected from this leader.
-        let Some((uid, mut updates, reports)) = subscription else {
+        let Some((uid, mut updates)) = subscription else {
             return distribution::write(&mut stream, REVOKED).await;
         };
-        let version = Rc::new(RefCell::new(Vec::new()));
-        reports.borrow_mut().insert(pod.clone(), version.clone());
         self.mark(&uid);
-        let current =
-            || reports.borrow().get(&pod).is_some_and(|v| Rc::ptr_eq(v, &version));
-        let _disconnect = DropGuard::new((), |_| {
-            // a previous connection may finish after the same pod has reconnected.
-            if current() {
-                reports.borrow_mut().remove(&pod);
+        let report = |version| {
+            let changed = self
+                .gateways
+                .borrow_mut()
+                .get_mut(&uid)
+                .is_some_and(|g| g.report(&pod, &owner, version));
+            if changed {
                 self.mark(&uid);
             }
-        });
+        };
+        let _disconnect = DropGuard::new((), |_| report(None));
         let (mut reader, mut writer) = tokio::io::split(stream);
         let send = async {
             updates.mark_changed();
@@ -229,10 +257,7 @@ impl<'a> Hub<'a> {
         let receive = async {
             loop {
                 let next = distribution::read(&mut reader, 64).await?;
-                if *version.borrow() != next && current() {
-                    version.replace(next);
-                    self.mark(&uid);
-                }
+                report(Some(next));
             }
         };
         tokio::select! { result = send => result, result = receive => result }

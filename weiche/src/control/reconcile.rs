@@ -256,7 +256,7 @@ async fn reconcile(
                 else {
                     continue;
                 };
-                let current = publication.current(pods);
+                let current = hub.current(&uid, publication, pods);
                 if *ready == current {
                     continue;
                 }
