@@ -91,8 +91,6 @@ pub fn stop_on_exit(stop: Shutdown) -> impl Drop {
 /// threads that share a shutdown signal with the worker on the caller's runtime.
 struct Threads {
     stop: Shutdown,
-    /// one guard per OS thread, independent of its runtime's tasks.
-    guard: ShutdownGuard,
     /// retain results and panics, including after a partial startup failure.
     handles: Vec<thread::JoinHandle<anyhow::Result<()>>>,
 }
@@ -101,11 +99,12 @@ impl Threads {
     /// signal the group on return or unwind and retain the result for the supervisor.
     fn spawn(
         &mut self,
+        guard: &ShutdownGuard,
         name: String,
         run: impl FnOnce(ShutdownWatch) -> anyhow::Result<()> + Send + 'static,
     ) -> anyhow::Result<()> {
         let stop = self.stop.clone();
-        let guard = self.guard.clone();
+        let guard = guard.clone();
         let handle = thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
@@ -118,12 +117,16 @@ impl Threads {
     }
 
     /// request shutdown, join all threads and report each failure with its origin.
-    async fn join(self, local: anyhow::Result<()>) -> anyhow::Result<()> {
+    async fn join(
+        mut self,
+        guard: ShutdownGuard,
+        local: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         // keep driving worker zero while the other threads drain their runtimes.
-        drop(self.guard);
-        self.stop.await;
+        drop(guard);
+        (&mut self.stop).await;
         let mut errors: Vec<_> = local.err().into_iter().collect();
-        for handle in self.handles {
+        for handle in self.handles.drain(..) {
             let name = handle.thread().name().unwrap_or("proxy thread").to_owned();
             let result = handle
                 .join()
@@ -143,6 +146,16 @@ impl Threads {
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
+        }
+    }
+}
+
+impl Drop for Threads {
+    /// a failed issuer can drop the supervisor before or during its async join.
+    fn drop(&mut self) {
+        self.stop.request_shutdown();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
         }
     }
 }
@@ -181,10 +194,9 @@ pub async fn run(
     )?;
     let watch_traffic = traffic.clone();
     let (stop, guard) = shutdown::new();
-    let _on_exit = stop_on_exit(stop.clone());
-    let mut threads = Threads { stop, guard, handles: Vec::new() };
+    let mut threads = Threads { stop, handles: Vec::new() };
     let watch_affinity = placement.allowed.clone();
-    threads.spawn("weiche-proxy-watch".into(), move |stop| {
+    threads.spawn(&guard, "weiche-proxy-watch".into(), move |stop| {
         // threads inherit worker zero's CPU, so restore the watch's original mask.
         watch_affinity
             .apply()
@@ -213,7 +225,7 @@ pub async fn run(
         let listeners = listeners.clone();
         let worker_metrics = metrics.worker(id);
         let cpu = placement.worker_cpu(id);
-        let started = threads.spawn(format!("weiche-worker-{id}"), move |stop| {
+        let started = threads.spawn(&guard, format!("weiche-worker-{id}"), move |stop| {
             affinity::pin(cpu)?;
             super::logging::prepare_thread();
             let mut io = runtime(&policy, id).context("create Stellio worker")?;
@@ -228,7 +240,7 @@ pub async fn run(
             ))?
         });
         if started.is_err() {
-            return threads.join(started).await;
+            return threads.join(guard, started).await;
         }
     }
     let result = worker::run(
@@ -238,10 +250,10 @@ pub async fn run(
         admission,
         listeners.clone(),
         metrics.worker(0),
-        threads.guard.watch(),
+        guard.watch(),
     )
     .await;
-    threads.join(result.context("worker 0")).await
+    threads.join(guard, result.context("worker 0")).await
 }
 
 /// match an exact, wildcard or unrestricted hostname.
