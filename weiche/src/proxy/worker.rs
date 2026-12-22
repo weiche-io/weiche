@@ -12,8 +12,8 @@ use super::{
     config::{Reader, RuntimeConfig},
     http::{ProxyService, server::Server},
     net::{ListenerGroup, datagram::Input, quic, tcp, udp},
-    stopped,
 };
+use asyncband::shutdown::ShutdownWatch;
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use std::{
     cell::Cell,
@@ -334,7 +334,7 @@ pub async fn run(
     admission: Arc<Admission>,
     group: Arc<ListenerGroup>,
     metrics: Arc<WorkerMetrics>,
-    stop: watch::Receiver<bool>,
+    stop: ShutdownWatch,
 ) -> anyhow::Result<()> {
     // record the resident ring after setup so fallback is visible on every worker.
     let pressure = stellio::Handle::current().pressure();
@@ -362,7 +362,7 @@ pub async fn run(
         server,
     });
     let mut listeners = Listeners::default();
-    let stopping = stopped(stop);
+    let stopping = stop.shutdown_requested();
     tokio::pin!(stopping);
     'worker: loop {
         let snapshot = config.borrow_and_update().clone();

@@ -9,10 +9,10 @@ use super::{
     },
     config,
     net::WorkerGroupState,
-    stopped,
     subscription::{self, Update},
 };
 use anyhow::Context;
+use asyncband::shutdown::ShutdownWatch;
 use std::{fs, io, mem::DropGuard, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
@@ -95,7 +95,7 @@ pub async fn run(
     mut tx: config::Writer,
     mut workers: watch::Receiver<WorkerGroupState>,
     metrics: Arc<ProxyMetrics>,
-    stop: watch::Receiver<bool>,
+    stop: ShutdownWatch,
     traffic: Arc<Capture>,
 ) -> anyhow::Result<()> {
     pending()?;
@@ -112,7 +112,7 @@ pub async fn run(
     let connection =
         subscription::follow(&settings.gateway_uid, pod.trim(), updates, reports);
     let shutdown = super::super::shutdown();
-    let stop = stopped(stop);
+    let stop = stop.shutdown_requested();
     let stale = sleep(MAX_STALE);
     tokio::pin!(connection, stop, shutdown, stale);
     let mut desired = None;

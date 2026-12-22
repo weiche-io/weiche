@@ -6,10 +6,10 @@ use super::super::{
     super::ir::{Binding, ServerTls},
     admission::Permit,
     http::ProxyService,
-    stopped,
     worker::{HttpListener, Task, Worker},
 };
 use super::{cid, h3};
+use asyncband::event::ManualResetEvent;
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use quinn::{
     Connecting, Endpoint, EndpointConfig, ServerConfig, TransportConfig,
@@ -56,14 +56,15 @@ pub struct Listener {
     pub binding: Rc<Binding>,
     /// router shared with TCP and the owner of this listener's advertisement.
     service: Rc<ProxyService>,
-    /// closing this channel stops new handshakes and drains active connections.
-    _stop: watch::Sender<bool>,
+    /// signal the accept loop and every session when the binding is removed.
+    stop: Rc<ManualResetEvent>,
 }
 
 impl Drop for Listener {
     /// withdraw the HTTP/3 advertisement when this endpoint is retired.
     fn drop(&mut self) {
         self.service.set_http3(&self.binding, None);
+        self.stop.set();
     }
 }
 
@@ -100,15 +101,15 @@ impl Listener {
             datagrams(socket)?,
             Arc::new(Driver),
         )?;
-        let (stop, shutdown) = watch::channel(false);
+        let stop = Rc::new(ManualResetEvent::new());
         let service = worker.server.service.clone();
         service.set_http3(
             &binding,
             Some(quic.advertised_port.map_or(binding.port, |port| port.get())),
         );
         let incoming = Acceptor { endpoint, config, keys, updates };
-        let task = serve(incoming, worker.clone(), binding.clone(), shutdown);
-        Ok((Self { binding, service, _stop: stop }, task.boxed_local()))
+        let task = serve(incoming, worker.clone(), binding.clone(), stop.clone());
+        Ok((Self { binding, service, stop }, task.boxed_local()))
     }
 }
 
@@ -129,10 +130,10 @@ async fn serve(
     acceptor: Acceptor,
     worker: Rc<Worker>,
     binding: Rc<Binding>,
-    shutdown: watch::Receiver<bool>,
+    stop: Rc<ManualResetEvent>,
 ) -> io::Result<()> {
     let Acceptor { endpoint, mut config, mut keys, mut updates } = acceptor;
-    let stopping = stopped(shutdown.clone());
+    let stopping = stop.wait();
     tokio::pin!(stopping);
     let mut connections = FuturesUnordered::new();
     loop {
@@ -152,7 +153,7 @@ async fn serve(
                 if let Some(permit) = worker.admission.acquire() {
                     // the first packet may predate a reload. pin the resolver used by this handshake.
                     match incoming.accept_with(Arc::new(config.clone())) {
-                        Ok(connecting) => connections.push(connection(connecting, keys.clone(), &worker, &binding, permit, shutdown.clone())),
+                        Ok(connecting) => connections.push(connection(connecting, keys.clone(), &worker, &binding, permit, &stop)),
                         Err(error) => log!(debug, "quic accept failed", error = error.to_string()),
                     }
                 } else {
@@ -179,10 +180,10 @@ async fn connection(
     worker: &Worker,
     binding: &Binding,
     _permit: Permit,
-    shutdown: watch::Receiver<bool>,
+    stop: &ManualResetEvent,
 ) {
     let config = &worker.runtime;
-    let mut stopping = std::pin::pin!(stopped(shutdown));
+    let mut stopping = std::pin::pin!(stop.wait());
     let handshake = async {
         let transport = connecting.await?;
         // only a completed rustls handshake can select a listener for this session.

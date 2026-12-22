@@ -164,6 +164,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "asyncband"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2687,6 +2693,7 @@ name = "weiche"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "asyncband",
  "bytes",
  "chrono",
  "crossbeam-queue",

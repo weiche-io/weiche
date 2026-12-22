@@ -3,8 +3,8 @@ use super::super::{
     super::traffic::{Activity, Flow, Steering},
     admission::Permit,
     config::TcpConfig,
-    stopped,
 };
+use asyncband::shutdown::ShutdownWatch;
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
     io,
@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 use stellio::{Handle, RelayPermit, net::TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 /// shared gateway state, independent of trace sampling.
 pub struct Directory {
@@ -138,13 +138,13 @@ impl Directory {
     }
 
     /// keep servicing remote work while the local listeners drain.
-    pub fn start(&self, id: usize, stop: watch::Receiver<bool>) -> stellio::Task<()> {
+    pub fn start(&self, id: usize, stop: ShutdownWatch) -> stellio::Task<()> {
         let lane = &self.lanes[id];
         let mut rx = lane.rx.lock().unwrap().take().expect("one receiver per worker");
         lane.handle.get_or_init(Handle::current);
         stellio::spawn(async move {
             let mut running = FuturesUnordered::new();
-            let stop = stopped(stop);
+            let stop = stop.shutdown_requested();
             tokio::pin!(stop);
             let mut closing = false;
             loop {
