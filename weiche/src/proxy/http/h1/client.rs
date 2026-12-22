@@ -3,21 +3,26 @@ use super::{
     super::wire::decoded, Incoming, Io, Socket, State, WriteFailure, normalize_length,
 };
 use bytes::{Buf, Bytes, BytesMut};
+use futures::future::LocalBoxFuture;
 use http::{Method, Request, Response, Version};
 use http_body::Body;
 use http_kit_h1::proto::{self, RequestTarget};
 use std::{
+    cell::RefCell,
     future::poll_fn,
     io::{self, IoSlice},
     pin::pin,
+    rc::Rc,
 };
-use stellio::{Task, spawn};
+
+/// the response lease owns the writer. delivery borrows it for one poll at a time.
+pub type Upload = RefCell<LocalBoxFuture<'static, ()>>;
 
 /// an early response can still depend on the rest of the request body.
 pub struct Reply {
     pub response: Response<Incoming>,
     pub keep_alive: bool,
-    pub upload: Option<Task<()>>,
+    pub upload: Option<Rc<Upload>>,
 }
 
 impl Socket {
@@ -101,11 +106,12 @@ impl Socket {
             && let Some(send) = pending
         {
             let socket = self.clone();
-            reply.upload = Some(spawn(async move {
+            let upload: LocalBoxFuture<'static, ()> = Box::pin(async move {
                 if send.await.is_err() {
                     let _ = socket.shutdown().await;
                 }
-            }));
+            });
+            reply.upload = Some(Rc::new(RefCell::new(upload)));
         }
         Ok(reply)
     }

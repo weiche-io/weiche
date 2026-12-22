@@ -1,6 +1,6 @@
 //! exclusive HTTP/1 leases and idle connection reuse.
 use super::{
-    super::http::h1::Socket,
+    super::http::h1::{Socket, Upload},
     connector::open,
     pool::{ConnectionPool, Endpoint, Slot},
 };
@@ -136,7 +136,7 @@ pub struct Lease {
     /// whether this request acquired an idle socket.
     pub reused: bool,
     /// cancel a concurrent upload when the response is abandoned.
-    pub upload: Option<runtime::Task<()>>,
+    pub upload: Option<Rc<Upload>>,
 }
 
 impl Lease {

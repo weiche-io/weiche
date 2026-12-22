@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
-pub use client::Reply;
+pub use client::{Reply, Upload};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, header};
 use http_body::Body;
 use http_body_util::BodyExt;

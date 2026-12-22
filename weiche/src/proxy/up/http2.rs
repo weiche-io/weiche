@@ -4,9 +4,8 @@ use super::{
     connector::Connected,
     deadline::TimedBody,
     pool::{ConnectionPool, Endpoint, Slot},
-    upstream::Exchange,
+    upstream::{Exchange, Upload},
 };
-use futures::future::LocalBoxFuture;
 use http::{Request, Response};
 use http_body::Body;
 use std::{
@@ -15,7 +14,6 @@ use std::{
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
-use stellio::time::timeout_at;
 
 enum Admission {
     Reuse(Rc<Http2Lease>),
@@ -166,22 +164,6 @@ impl Drop for Http2Lease {
     }
 }
 
-/// keep the pinned writer and stream reservation across early response headers.
-pub struct Upload {
-    pub writer: LocalBoxFuture<'static, anyhow::Result<()>>,
-    _lease: Rc<Http2Lease>,
-    grace: Duration,
-}
-
-impl Upload {
-    /// after the response flush, bound the remaining upload even on untimed routes.
-    pub async fn finish(self, deadline: Option<Instant>) {
-        let end = Instant::now() + self.grace;
-        let end = deadline.map_or(end, |limit| end.min(limit));
-        let _ = timeout_at(end, self.writer).await;
-    }
-}
-
 impl Http2Lease {
     /// open the stream on this worker without handing it to a dispatch queue.
     pub async fn send(
@@ -208,7 +190,7 @@ impl Http2Lease {
                 }
                 result = &mut response => {
                     let response = result?;
-                    writer = Some(Upload {
+                    writer = Some(Upload::Http2 {
                         writer: upload,
                         _lease: self.clone(),
                         grace: self.connection.upload_drain,

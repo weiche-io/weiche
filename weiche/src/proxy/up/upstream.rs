@@ -1,17 +1,66 @@
 //! request dispatch and conservative retry over the worker's connection pool.
-use super::super::http::{RequestBody, ResponseBody, h1::Reply};
+use super::super::http::{
+    RequestBody, ResponseBody,
+    h1::{self, Reply},
+};
 use super::{
     super::admission::Protocol,
     deadline::TimedBody,
     http1::Lease,
-    http2::{Http2Lease, Upload},
+    http2::Http2Lease,
     pool::{ConnectionPool, Endpoint, PooledBody},
     upgrade::{Tunnel, Upgrade},
 };
 use bytes::Bytes;
+use futures::future::LocalBoxFuture;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use std::{io, mem::DropGuard, rc::Rc, time::Instant};
+use std::{
+    future::poll_fn,
+    io,
+    mem::DropGuard,
+    rc::{Rc, Weak},
+    task::Poll,
+    time::{Duration, Instant},
+};
+
+/// HTTP/1 stops at response EOF. an HTTP/2 stream can outlive the response.
+pub enum Upload {
+    Http1(Weak<h1::Upload>),
+    Http2 {
+        writer: LocalBoxFuture<'static, anyhow::Result<()>>,
+        _lease: Rc<Http2Lease>,
+        grace: Duration,
+    },
+}
+
+impl Upload {
+    /// only HTTP/2 permits the upload to continue after response delivery.
+    pub async fn finish(self, deadline: Option<Instant>) {
+        if let Self::Http2 { writer, grace, _lease } = self {
+            let end = Instant::now() + grace;
+            let end = deadline.map_or(end, |limit| end.min(limit));
+            let _ = stellio::time::timeout_at(end, writer).await;
+        }
+    }
+
+    /// never retain the HTTP/1 writer across a yield. the response can release
+    /// its lease before the downstream transport finishes flushing.
+    async fn progress(&mut self) {
+        match self {
+            Self::Http1(writer) => {
+                poll_fn(|cx| {
+                    let Some(writer) = writer.upgrade() else { return Poll::Ready(()) };
+                    writer.borrow_mut().as_mut().poll(cx)
+                })
+                .await
+            }
+            Self::Http2 { writer, .. } => {
+                let _ = writer.await;
+            }
+        }
+    }
+}
 
 /// a response with its streaming budget and optional upgraded transport.
 pub struct Exchange {
@@ -19,7 +68,7 @@ pub struct Exchange {
     pub response: Response<ResponseBody>,
     /// dedicated connection after a validated switching response.
     pub tunnel: Option<Tunnel>,
-    /// an early HTTP/2 response can still have a live request writer.
+    /// an early response can still have a live request writer.
     pub upload: Option<Upload>,
     /// absolute cutoff for streaming and flushing the response.
     pub deadline: Option<Instant>,
@@ -38,7 +87,7 @@ impl Exchange {
             if let Some(active) = upload {
                 tokio::select! {
                     result = &mut write => return result,
-                    _ = &mut active.writer => *upload = None,
+                    _ = active.progress() => *upload = None,
                 }
             }
             write.await
@@ -134,6 +183,7 @@ impl Lease {
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
+        let writer = upload.as_ref().map(|writer| Upload::Http1(Rc::downgrade(writer)));
         self.upload = upload;
         let (response, tunnel) = if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let offer = upgrade
@@ -147,7 +197,7 @@ impl Lease {
         Ok(Exchange {
             response: response.map(|body| ResponseBody::Http1(TimedBody::new(body, end))),
             tunnel,
-            upload: None,
+            upload: writer,
             deadline: end,
         })
     }
