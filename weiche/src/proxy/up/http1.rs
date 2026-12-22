@@ -4,45 +4,79 @@ use super::{
     connector::open,
     pool::{ConnectionPool, Endpoint, Slot},
 };
-use std::{future::poll_fn, task::Poll};
-use std::{rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    future::poll_fn,
+    rc::{Rc, Weak},
+    task::{Poll, Waker},
+    time::Instant,
+};
 use stellio as runtime;
 
 /// a transport and its exclusive connection slot.
-struct Connection {
+pub struct Connection {
     /// upstream HTTP/1 socket and its read-ahead buffer.
     socket: Socket,
     /// reserved worker capacity.
     _slot: Slot,
+    /// start monitoring only if this socket actually reaches keep-alive.
+    watch: Option<Rc<Watch>>,
 }
 
-/// idle HTTP/1 connection waiting for reuse or expiration.
-pub struct Idle {
-    /// exclusive upstream connection.
-    connection: Connection,
-    /// checkout or eviction cancels just the watcher, preserving the socket receive.
-    _watch: runtime::Task<()>,
+/// one task per reusable transport. a queued wake can arrive after checkout.
+struct Watch {
+    /// only a socket in the idle index may be read by this task.
+    key: Cell<Option<(Instant, usize)>>,
+    /// resume the task when the next exchange returns the socket.
+    parked: Cell<Option<Waker>>,
+    /// eviction cancels the monitor without holding the transport alive.
+    _task: runtime::Task<()>,
+}
+
+impl Watch {
+    /// the task owns neither the connection nor its endpoint generation.
+    fn new(endpoint: Weak<Endpoint>) -> Rc<Self> {
+        Rc::new_cyclic(|weak: &Weak<Self>| {
+            let weak = weak.clone();
+            let task = runtime::spawn(poll_fn(move |cx| {
+                let Some(watch) = weak.upgrade() else { return Poll::Ready(()) };
+                watch.parked.set(Some(cx.waker().clone()));
+                let Some(key) = watch.key.get() else { return Poll::Pending };
+                let Some(endpoint) = endpoint.upgrade() else { return Poll::Ready(()) };
+                // EOF, unsolicited data and errors all invalidate an idle socket.
+                let ready = endpoint.idle.borrow()[&key].socket.poll_readable(cx);
+                if ready.is_pending() {
+                    return Poll::Pending;
+                }
+                endpoint.idle.borrow_mut().remove(&key);
+                endpoint.refresh();
+                Poll::Ready(())
+            }));
+            Self {
+                key: Cell::default(),
+                parked: Cell::default(),
+                _task: task,
+            }
+        })
+    }
 }
 
 impl Endpoint {
-    /// unsolicited bytes, EOF and errors all invalidate an idle connection.
-    fn put(&self, connection: Connection) {
+    /// rearm the same monitor and receive across consecutive exchanges.
+    fn put(&self, mut connection: Connection) {
         if self.retired.is_set() || !connection.socket.finished() {
             return;
         }
-        let socket = connection.socket.clone();
-        let endpoint = self.weak.clone();
         let id = self.serial.get().wrapping_add(1);
         self.serial.set(id);
         let key = (Instant::now(), id);
-        let watch = runtime::spawn(async move {
-            let _ = socket.readable().await;
-            if let Some(endpoint) = endpoint.upgrade() {
-                endpoint.idle.borrow_mut().remove(&key);
-                endpoint.refresh();
-            }
-        });
-        self.idle.borrow_mut().insert(key, Idle { connection, _watch: watch });
+        let watch = connection.watch.get_or_insert_with(|| Watch::new(self.weak.clone()));
+        watch.key.set(Some(key));
+        let wake = watch.parked.take();
+        self.idle.borrow_mut().insert(key, connection);
+        if let Some(wake) = wake {
+            wake.wake();
+        }
         self.changed.notify_one();
         self.reclaimable();
     }
@@ -58,19 +92,20 @@ impl ConnectionPool {
         loop {
             let changed = self.watch_capacity(&endpoint)?;
             let idle = if reuse { endpoint.idle.borrow_mut().pop_last() } else { None };
-            if let Some(((since, _), idle)) = idle {
+            if let Some(((since, _), connection)) = idle {
+                // disarm before polling so a queued watcher cannot steal a response.
+                connection.watch.as_ref().unwrap().key.set(None);
                 endpoint.refresh();
-                drop(idle._watch);
                 // the CQE can beat the scheduled watcher. claim the same receive
                 // before sending anything on a potentially closed transport.
-                let socket = &idle.connection.socket;
+                let socket = &connection.socket;
                 if since.elapsed() < self.idle_timeout
                     && poll_fn(|cx| Poll::Ready(socket.poll_readable(cx).is_pending()))
                         .await
                 {
                     drop(changed);
                     return Ok(Lease {
-                        connection: idle.connection,
+                        connection,
                         endpoint,
                         reused: true,
                         upload: None,
@@ -84,7 +119,7 @@ impl ConnectionPool {
                     .dial(self.tcp.connect_timeout, open(&endpoint.key, &self.tcp))
                     .await?;
                 let socket = Socket::new(io, self.http1.clone());
-                let connection = Connection { socket, _slot: slot };
+                let connection = Connection { socket, _slot: slot, watch: None };
                 return Ok(Lease { connection, endpoint, reused: false, upload: None });
             }
             self.wait_slot(changed).await;

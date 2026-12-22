@@ -6,7 +6,7 @@ use super::{
         config::{RuntimeConfig, TcpConfig},
         http::h1::{self, Incoming},
     },
-    http1::{Idle, Lease},
+    http1::{Connection, Lease},
     http2::Http2Connection,
 };
 use asyncband::event::ManualResetEvent;
@@ -58,7 +58,7 @@ pub struct Endpoint {
     /// stays set for this generation, even if the same address returns.
     pub retired: ManualResetEvent,
     /// idle reusable HTTP/1 connections.
-    pub idle: RefCell<BTreeMap<(Instant, usize), Idle>>,
+    pub idle: RefCell<BTreeMap<(Instant, usize), Connection>>,
     /// distinguish returns that share a clock tick.
     pub serial: Cell<usize>,
     /// current position in the worker expiry index.
