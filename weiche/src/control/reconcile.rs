@@ -205,7 +205,7 @@ async fn reconcile(
             hub.retain(&active)?;
             previous = Some(active);
         }
-        if let Err(error) = update_status(client, &resources, &plans).await {
+        if let Err(error) = update_status(client, &resources, &mut plans).await {
             log!(warn, "could not update gateway status", error = error.to_string());
             retry = true;
         }

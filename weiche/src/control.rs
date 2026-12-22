@@ -165,10 +165,36 @@ where
         + Sync
         + 'static,
 {
-    let (reader, writer) = reflector::store();
-    let stream = reflector::reflector(writer, watcher::watcher(api, config))
+    let (reader, mut writer) = reflector::store::<K>();
+    let previous = reader.clone();
+    let gateway = K::kind(&()) == Gateway::kind(&());
+    let stream = watcher::watcher(api, config)
         .default_backoff()
-        .filter_map(|result| {
+        .filter_map(move |result| {
+            // the Gateway status subresource leaves generation and configuration
+            // metadata intact. still commit its resourceVersion for future patches.
+            let status_only = if gateway
+                && let Ok(watcher::Event::Apply(g)) = &result
+                && let Some(old) = previous.get(&ObjectRef::from_obj(g))
+            {
+                let (a, b) = (old.meta(), g.meta());
+                a.uid == b.uid
+                    && a.generation == b.generation
+                    && a.annotations == b.annotations
+                    && a.labels == b.labels
+                    && a.deletion_timestamp == b.deletion_timestamp
+                    && a.deletion_grace_period_seconds == b.deletion_grace_period_seconds
+                    && a.finalizers == b.finalizers
+                    && a.owner_references == b.owner_references
+            } else {
+                false
+            };
+            if let Ok(event) = &result {
+                writer.apply_watcher_event(event);
+            }
+            if status_only {
+                return ready(None);
+            }
             ready(match result {
                 Ok(
                     watcher::Event::Apply(resource) | watcher::Event::Delete(resource),

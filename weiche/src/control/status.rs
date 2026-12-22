@@ -110,7 +110,7 @@ async fn patch_status<K>(
     resource: &K,
     status: Option<&impl Serialize>,
     update: impl FnOnce(&mut Value),
-) -> anyhow::Result<()>
+) -> anyhow::Result<Option<K>>
 where
     K: Resource<DynamicType = ()> + Clone + std::fmt::Debug + DeserializeOwned,
 {
@@ -118,11 +118,26 @@ where
     let mut desired = old.clone();
     update(&mut desired);
     if old == desired {
-        return Ok(());
+        return Ok(None);
     }
     let patch = json!({"metadata":{"resourceVersion": resource.resource_version()}, "status":desired});
-    api.patch_status(&resource.name_any(), &PatchParams::default(), &Patch::Merge(patch))
+    let updated = api
+        .patch_status(&resource.name_any(), &PatchParams::default(), &Patch::Merge(patch))
         .await?;
+    Ok(Some(updated))
+}
+
+/// the next acknowledgement can arrive before the reflector sees our own write.
+pub async fn update_gateway(client: &Client, plan: &mut Plan) -> anyhow::Result<()> {
+    let g = plan.gateway.as_ref();
+    if let Some(updated) =
+        patch_status(namespaced(client, g), g, g.status.as_ref(), |old| {
+            gateway_status(plan, old)
+        })
+        .await?
+    {
+        plan.gateway = updated.into();
+    }
     Ok(())
 }
 
@@ -174,7 +189,7 @@ const FEATURES: &[&str] = &[
 pub async fn update_status(
     client: &Client,
     resources: &Resources,
-    plans: &[Plan],
+    plans: &mut [Plan],
 ) -> anyhow::Result<()> {
     for class in &resources.gateway_classes {
         // gateway API requires status only for classes naming this controller.
@@ -203,12 +218,8 @@ pub async fn update_status(
         )
         .await?;
     }
-    for plan in plans {
-        let g = plan.gateway.as_ref();
-        patch_status(namespaced(client, g), g, g.status.as_ref(), |old| {
-            gateway_status(plan, old)
-        })
-        .await?;
+    for plan in plans.iter_mut() {
+        update_gateway(client, plan).await?;
     }
     update_policies(client, resources, plans).await?;
 
