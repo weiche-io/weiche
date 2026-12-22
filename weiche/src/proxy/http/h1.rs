@@ -94,10 +94,16 @@ impl Socket {
 
     /// wait for the first byte of a message, including pipelined data.
     pub async fn readable(&self) -> io::Result<bool> {
-        if !self.0.borrow().buf.is_empty() {
-            return Ok(true);
+        poll_fn(|cx| self.poll_readable(cx)).await
+    }
+
+    /// transfer the existing receive to an idle watcher or the next exchange.
+    pub fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let mut state = self.0.borrow_mut();
+        if !state.buf.is_empty() {
+            return Poll::Ready(Ok(true));
         }
-        Ok(self.more().await? != 0)
+        state.poll_more(cx).map_ok(|n| n != 0)
     }
 
     async fn more(&self) -> io::Result<usize> {

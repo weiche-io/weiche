@@ -11,7 +11,7 @@ use http_body::Body;
 use std::{
     cell::Cell,
     mem::DropGuard,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 use stellio::{self as runtime, time::timeout_at};
@@ -34,32 +34,34 @@ impl ConnectionPool {
             if let Admission::Reuse(lease) = admission {
                 return Ok(lease);
             }
-            if matches!(admission, Admission::Dial)
-                && !endpoint.connecting.get()
-                && let Some(slot) = self.try_reserve()
-            {
+            if !matches!(admission, Admission::Dial) || endpoint.connecting.get() {
+                changed.await;
+                continue;
+            }
+            if let Some(slot) = self.try_reserve() {
                 endpoint.connecting.set(true);
                 let _connecting = DropGuard::new(endpoint, |endpoint| {
                     endpoint.connecting.set(false);
-                    endpoint.budget.changed.notify_waiters();
+                    endpoint.changed.notify_waiters();
                 });
                 // an existing connection can regain capacity while a
                 // new socket is still waiting on TCP, TLS or SETTINGS.
                 let transport = tokio::select! {
                     biased;
                     lease = self.wait_http2(endpoint) => return lease,
-                    result = endpoint.dial(self.connect_http2(endpoint)) => result?,
+                    result = endpoint.dial(self.tcp.connect_timeout, self.connect_http2(endpoint)) => result?,
                 };
                 let connection = Rc::new(Http2Connection {
                     transport,
-                    slot,
+                    _slot: slot,
+                    endpoint: endpoint.weak.clone(),
                     active: Cell::new(0),
                     idle_since: Cell::new(Instant::now()),
                 });
                 endpoint.http2.borrow_mut().push(connection.clone());
                 return Ok(connection.lease());
             }
-            changed.await;
+            self.wait_slot(changed).await;
         }
     }
 
@@ -73,7 +75,11 @@ impl ConnectionPool {
     }
 
     fn http2_admission(&self, endpoint: &Endpoint) -> Admission {
-        endpoint.prune(self.idle_timeout);
+        let before = endpoint.http2.borrow().len();
+        endpoint.http2.borrow_mut().retain(|c| !c.expired(self.idle_timeout));
+        if endpoint.http2.borrow().len() != before {
+            endpoint.refresh();
+        }
         let mut admission = Admission::Dial;
         for connection in endpoint.http2.borrow().iter() {
             match connection.transport.sender.capacity() {
@@ -95,7 +101,9 @@ pub struct Http2Connection {
     /// multiplexed sender and its worker driver.
     transport: Connected,
     /// reservation for the underlying connection.
-    slot: Slot,
+    _slot: Slot,
+    /// notify only the generation that owns this transport.
+    endpoint: Weak<Endpoint>,
     /// streams with either upload or response still active.
     active: Cell<usize>,
     /// last time the final stream completed.
@@ -103,10 +111,14 @@ pub struct Http2Connection {
 }
 
 impl Http2Connection {
+    /// a closing driver can no longer admit new streams.
+    pub fn closed(&self) -> bool {
+        self.transport.sender.closing()
+    }
+
     /// check whether the connection closed or sat idle past timeout.
     pub fn expired(&self, timeout: Duration) -> bool {
-        self.transport.sender.closing()
-            || self.idle_since().is_some_and(|since| since.elapsed() >= timeout)
+        self.closed() || self.idle_since().is_some_and(|since| since.elapsed() >= timeout)
     }
 
     /// return when the last active stream finished, or None while streams are active.
@@ -116,7 +128,13 @@ impl Http2Connection {
 
     /// reserve a stream slot across both halves.
     fn lease(self: &Rc<Self>) -> Rc<Http2Lease> {
-        self.active.set(self.active.get() + 1);
+        let active = self.active.get();
+        self.active.set(active + 1);
+        if active == 0
+            && let Some(endpoint) = self.endpoint.upgrade()
+        {
+            endpoint.refresh();
+        }
         Rc::new(Http2Lease { connection: self.clone() })
     }
 }
@@ -135,7 +153,12 @@ impl Drop for Http2Lease {
         if remaining == 0 {
             connection.idle_since.set(Instant::now());
         }
-        connection.slot.budget.changed.notify_waiters();
+        if let Some(endpoint) = connection.endpoint.upgrade() {
+            if remaining == 0 && !endpoint.retired.is_set() {
+                endpoint.reclaimable();
+            }
+            endpoint.changed.notify_waiters();
+        }
     }
 }
 

@@ -4,11 +4,8 @@ use super::{
     connector::open,
     pool::{ConnectionPool, Endpoint, Slot},
 };
-use futures::FutureExt;
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{future::poll_fn, task::Poll};
+use std::{rc::Rc, time::Instant};
 use stellio as runtime;
 
 /// a transport and its exclusive connection slot.
@@ -23,33 +20,31 @@ struct Connection {
 pub struct Idle {
     /// exclusive upstream connection.
     connection: Connection,
-    /// instant at which the connection became idle.
-    pub since: Instant,
-}
-
-impl Idle {
-    /// check whether this idle connection is still open and within the idle timeout.
-    pub fn reusable(&self, timeout: Duration) -> bool {
-        // EOF, errors and unsolicited bytes all invalidate an idle HTTP/1 socket.
-        self.since.elapsed() < timeout
-            && self.connection.socket.readable().now_or_never().is_none()
-    }
+    /// checkout or eviction cancels just the watcher, preserving the socket receive.
+    _watch: runtime::Task<()>,
 }
 
 impl Endpoint {
-    /// publish a reusable connection and notify waiting requests.
+    /// unsolicited bytes, EOF and errors all invalidate an idle connection.
     fn put(&self, connection: Connection) {
-        // arm the idle receive while returning the lease. a newly submitted
-        // operation cannot report EOF on its first poll.
-        if !self.retired.is_set()
-            && connection.socket.finished()
-            && connection.socket.readable().now_or_never().is_none()
-        {
-            self.idle
-                .borrow_mut()
-                .push(Idle { connection, since: Instant::now() });
-            self.budget.changed.notify_waiters();
+        if self.retired.is_set() || !connection.socket.finished() {
+            return;
         }
+        let socket = connection.socket.clone();
+        let endpoint = self.weak.clone();
+        let id = self.serial.get().wrapping_add(1);
+        self.serial.set(id);
+        let key = (Instant::now(), id);
+        let watch = runtime::spawn(async move {
+            let _ = socket.readable().await;
+            if let Some(endpoint) = endpoint.upgrade() {
+                endpoint.idle.borrow_mut().remove(&key);
+                endpoint.refresh();
+            }
+        });
+        self.idle.borrow_mut().insert(key, Idle { connection, _watch: watch });
+        self.changed.notify_one();
+        self.reclaimable();
     }
 }
 
@@ -62,9 +57,18 @@ impl ConnectionPool {
     ) -> anyhow::Result<Lease> {
         loop {
             let changed = self.watch_capacity(&endpoint)?;
-            let idle = if reuse { endpoint.idle.borrow_mut().pop() } else { None };
-            if let Some(idle) = idle {
-                if idle.reusable(self.idle_timeout) {
+            let idle = if reuse { endpoint.idle.borrow_mut().pop_last() } else { None };
+            if let Some(((since, _), idle)) = idle {
+                endpoint.refresh();
+                drop(idle._watch);
+                // the CQE can beat the scheduled watcher. claim the same receive
+                // before sending anything on a potentially closed transport.
+                let socket = &idle.connection.socket;
+                if since.elapsed() < self.idle_timeout
+                    && poll_fn(|cx| Poll::Ready(socket.poll_readable(cx).is_pending()))
+                        .await
+                {
+                    drop(changed);
                     return Ok(Lease {
                         connection: idle.connection,
                         endpoint,
@@ -75,12 +79,15 @@ impl ConnectionPool {
                 continue;
             }
             if let Some(slot) = self.try_reserve() {
-                let io = endpoint.dial(open(&endpoint.key, &self.tcp)).await?;
+                drop(changed);
+                let io = endpoint
+                    .dial(self.tcp.connect_timeout, open(&endpoint.key, &self.tcp))
+                    .await?;
                 let socket = Socket::new(io, self.http1.clone());
                 let connection = Connection { socket, _slot: slot };
                 return Ok(Lease { connection, endpoint, reused: false, upload: None });
             }
-            changed.await;
+            self.wait_slot(changed).await;
         }
     }
 }

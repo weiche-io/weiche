@@ -16,9 +16,9 @@ use http_body::{Body, Frame, SizeHint};
 use http_kit_h1::Limits;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     pin::Pin,
-    rc::Rc,
+    rc::{Rc, Weak},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -30,20 +30,24 @@ use tokio::sync::{Notify, futures::Notified};
 pub struct Budget {
     /// number of slots currently reserved.
     live: Cell<usize>,
-    /// wake admissions when capacity or stream availability changes.
-    pub changed: Notify,
+    /// only dials blocked on the global socket limit wait here.
+    available: Notify,
+    /// one entry per endpoint with a reclaimable transport.
+    oldest: RefCell<BTreeMap<(Instant, usize), Weak<Endpoint>>>,
+    /// wake the expiry task when an earlier deadline appears.
+    earlier: Notify,
 }
 
 /// exclusive reservation released when the transport is dropped.
 pub struct Slot {
     /// shared socket capacity on this worker.
-    pub budget: Rc<Budget>,
+    budget: Rc<Budget>,
 }
 impl Drop for Slot {
     /// release the socket slot and wake pending requests.
     fn drop(&mut self) {
         self.budget.live.set(self.budget.live.get() - 1);
-        self.budget.changed.notify_waiters();
+        self.budget.available.notify_one();
     }
 }
 
@@ -54,13 +58,21 @@ pub struct Endpoint {
     /// stays set for this generation, even if the same address returns.
     pub retired: ManualResetEvent,
     /// idle reusable HTTP/1 connections.
-    pub idle: RefCell<Vec<Idle>>,
+    pub idle: RefCell<BTreeMap<(Instant, usize), Idle>>,
+    /// distinguish returns that share a clock tick.
+    pub serial: Cell<usize>,
+    /// current position in the worker expiry index.
+    indexed: Cell<Option<Instant>>,
+    /// weak reference for expiry and transport callbacks.
+    pub weak: Weak<Endpoint>,
+    /// transport changes are local to this generation.
+    pub changed: Notify,
     /// multiplexed HTTP/2 transports.
     pub http2: RefCell<Vec<Rc<Http2Connection>>>,
     /// whether an HTTP/2 handshake is already in progress.
     pub connecting: Cell<bool>,
     /// shared socket capacity on this worker.
-    pub budget: Rc<Budget>,
+    budget: Rc<Budget>,
 }
 
 impl Endpoint {
@@ -69,32 +81,59 @@ impl Endpoint {
         self.retired.set();
         self.idle.borrow_mut().clear();
         self.http2.borrow_mut().clear();
+        self.refresh();
+        self.changed.notify_waiters();
     }
 
     /// retirement wins a tie with a completed handshake on this worker.
     pub async fn dial<T>(
         &self,
+        timeout: Duration,
         handshake: impl Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
         tokio::select! {
             biased;
             _ = self.retired.wait() => anyhow::bail!("backend was removed while connecting"),
-            result = handshake => result,
+            result = runtime::time::timeout(timeout, handshake) => result?,
         }
     }
 
-    /// evict closed and expired idle transports.
-    pub fn prune(&self, timeout: Duration) {
-        self.idle.borrow_mut().retain(|idle| idle.reusable(timeout));
-        self.http2
-            .borrow_mut()
-            .retain(|connection| !connection.expired(timeout));
+    /// move just this generation in the expiry index after an idle transition.
+    pub fn refresh(&self) {
+        let since = self.oldest_idle().map(|(time, _)| time);
+        let previous = self.indexed.replace(since);
+        if since == previous {
+            return;
+        }
+        let id = self.weak.as_ptr() as usize;
+        let mut index = self.budget.oldest.borrow_mut();
+        if let Some(old) = previous {
+            index.remove(&(old, id));
+        }
+        if let Some(time) = since {
+            let earlier =
+                index.first_key_value().is_none_or(|(&(first, _), _)| time < first);
+            index.insert((time, id), self.weak.clone());
+            if earlier {
+                self.budget.earlier.notify_one();
+            }
+        }
+    }
+
+    /// wake a dial that can now reclaim a socket from another endpoint.
+    pub fn reclaimable(&self) {
+        self.refresh();
+        self.budget.available.notify_one();
     }
 
     /// find the oldest idle socket and its index in the protocol's connection list.
     fn oldest_idle(&self) -> Option<(Instant, usize)> {
         match self.key.protocol {
-            Protocol::Http1 => self.idle.borrow().first().map(|idle| (idle.since, 0)),
+            Protocol::Http1 => self
+                .idle
+                .borrow()
+                .first_key_value()
+                .map(|(&(since, _), _)| (since, 0)),
             Protocol::Http2 => self
                 .http2
                 .borrow()
@@ -111,10 +150,47 @@ impl Endpoint {
     fn evict_idle(&self, index: usize) {
         match self.key.protocol {
             Protocol::Http1 => {
-                self.idle.borrow_mut().remove(index);
+                self.idle.borrow_mut().pop_first();
             }
             Protocol::Http2 => {
                 self.http2.borrow_mut().swap_remove(index);
+            }
+        }
+        self.refresh();
+    }
+}
+
+impl Budget {
+    /// expiry and admission share the same oldest-first victim.
+    fn oldest(&self) -> Option<(Instant, Rc<Endpoint>)> {
+        let index = self.oldest.borrow();
+        let (&(time, _), endpoint) = index.first_key_value()?;
+        Some((time, endpoint.upgrade()?))
+    }
+
+    /// release one idle socket without scanning unrelated routes.
+    fn evict(&self) {
+        if let Some((_, endpoint)) = self.oldest()
+            && let Some((_, index)) = endpoint.oldest_idle()
+        {
+            endpoint.evict_idle(index);
+        }
+    }
+
+    /// sleep until the first expiry, with no timer when the pool is empty.
+    async fn expire(&self, timeout: Duration) {
+        loop {
+            let Some((since, _)) = self.oldest() else {
+                self.earlier.notified().await;
+                continue;
+            };
+            if since.elapsed() >= timeout {
+                self.evict();
+                continue;
+            }
+            tokio::select! {
+                _ = runtime::time::sleep_until(since + timeout) => {},
+                _ = self.earlier.notified() => {},
             }
         }
     }
@@ -159,15 +235,10 @@ impl ConnectionPool {
             closed: Cell::new(false),
             reaper: RefCell::new(None),
         });
-        let weak = Rc::downgrade(&pool);
+        let budget = pool.budget.clone();
+        let timeout = pool.idle_timeout;
         *pool.reaper.borrow_mut() = Some(runtime::spawn(async move {
-            loop {
-                runtime::time::sleep(Duration::from_secs(1)).await;
-                let Some(pool) = weak.upgrade() else { break };
-                for endpoint in pool.endpoints.borrow().values() {
-                    endpoint.prune(pool.idle_timeout);
-                }
-            }
+            budget.expire(timeout).await;
         }));
         pool
     }
@@ -190,17 +261,20 @@ impl ConnectionPool {
         });
         for key in allowed {
             endpoints.entry(key.clone()).or_insert_with(|| {
-                Rc::new(Endpoint {
+                Rc::new_cyclic(|weak| Endpoint {
+                    weak: weak.clone(),
+                    indexed: Cell::new(None),
+                    serial: Cell::new(0),
+                    changed: Notify::new(),
                     key: key.clone(),
                     retired: ManualResetEvent::new(),
-                    idle: RefCell::new(Vec::new()),
+                    idle: RefCell::default(),
                     http2: RefCell::new(Vec::new()),
                     connecting: Cell::new(false),
                     budget: self.budget.clone(),
                 })
             });
         }
-        self.budget.changed.notify_waiters();
     }
 
     /// look up the current generation for a selected address.
@@ -215,40 +289,35 @@ impl ConnectionPool {
         for endpoint in self.endpoints.borrow().values() {
             endpoint.retire();
         }
-        self.budget.changed.notify_waiters();
     }
 
-    /// make room for a dial by removing the oldest idle socket.
-    fn evict_idle(&self) {
-        // reclaim the oldest idle socket when a different backend needs space.
-        let endpoints = self.endpoints.borrow();
-        let oldest = endpoints
-            .values()
-            .filter_map(|endpoint| {
-                let (since, index) = endpoint.oldest_idle()?;
-                Some((since, endpoint, index))
-            })
-            .min_by_key(|(since, _, _)| *since);
-        if let Some((_, endpoint, index)) = oldest {
-            endpoint.evict_idle(index);
+    /// watch the global budget only after a dial actually fails to reserve.
+    pub async fn wait_slot(&self, local: Notified<'_>) {
+        tokio::select! {
+            biased;
+            _ = local => {},
+            _ = self.budget.available.notified() => {},
         }
     }
 
     /// subscribe to capacity changes while the endpoint is still usable.
-    pub fn watch_capacity(&self, endpoint: &Endpoint) -> anyhow::Result<Notified<'_>> {
+    pub fn watch_capacity<'a>(
+        &self,
+        endpoint: &'a Endpoint,
+    ) -> anyhow::Result<Notified<'a>> {
         // retirement may have already woken the waiters for this endpoint.
         anyhow::ensure!(
             !self.closed.get() && !endpoint.retired.is_set(),
             "backend was removed or pool closed"
         );
         // notify_waiters covers changes after creation, even before the first poll.
-        Ok(self.budget.changed.notified())
+        Ok(endpoint.changed.notified())
     }
 
     /// reserve a free slot after evicting an idle socket if necessary.
     pub fn try_reserve(&self) -> Option<Slot> {
         if self.budget.live.get() == self.limit {
-            self.evict_idle();
+            self.budget.evict();
         }
         let live = self.budget.live.get();
         if live >= self.limit {

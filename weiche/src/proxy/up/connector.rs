@@ -27,10 +27,14 @@ impl ConnectionPool {
     /// keep the first request out of the codec until the peer advertises capacity.
     pub async fn connect_http2(&self, endpoint: &Endpoint) -> anyhow::Result<Connected> {
         let io = open(&endpoint.key, &self.tcp).await?;
-        let budget = endpoint.budget.clone();
+        let owner = endpoint.weak.clone();
         let address = endpoint.key.address;
         let (sender, driver) = h2::connect(io, self.max_buffer, move || {
-            budget.changed.notify_waiters();
+            if let Some(endpoint) = owner.upgrade() {
+                endpoint.http2.borrow_mut().retain(|c| !c.closed());
+                endpoint.refresh();
+                endpoint.changed.notify_waiters();
+            }
         })
         .await?;
         let driver = driver.unwrap_or_else(move |error| {
