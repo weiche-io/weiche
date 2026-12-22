@@ -3,7 +3,8 @@ use super::{
     super::ir::{
         GatewaySnapshot, Listener, SocketRoutes, StreamListener, TlsSocket, Transport,
     },
-    Compiled, Inputs, compile,
+    Inputs,
+    compile::{Binding, ListenerReport, compile},
 };
 use kube::ResourceExt;
 use std::{
@@ -46,7 +47,7 @@ pub struct Plan {
     /// provisioning failure to report on the gateway.
     pub issue: Option<String>,
     /// attachment and reference results for each listener.
-    pub listeners: Vec<Compiled>,
+    pub listeners: Vec<ListenerReport>,
 }
 
 impl Plan {
@@ -87,17 +88,20 @@ impl Plan {
         self.listeners.clear();
         for listener in &gateway.spec.listeners {
             let address = SocketAddr::new(bind, listener.port);
-            let mut result = compile(inputs, gateway, listener);
-            if result.accepted {
-                if matches!(listener.protocol.as_str(), "TCP" | "UDP") {
+            let (report, binding) = compile(inputs, gateway, listener);
+            self.listeners.push(report);
+            match binding {
+                None => continue,
+                Some(Binding::Stream(transport, route)) => {
                     snapshot.streams.insert(
-                        (result.transport, address),
+                        (transport, address),
                         StreamListener {
                             gateway_uid: uid.clone(),
-                            route: Arc::new(result.stream.take().unwrap_or_default()),
+                            route: Arc::new(route.unwrap_or_default()),
                         },
                     );
-                } else if listener.protocol == "TLS" {
+                }
+                Some(Binding::Passthrough(routes)) => {
                     let socket = snapshot.tls.entry(address).or_insert_with(|| {
                         Arc::new(TlsSocket {
                             gateway_uid: uid.clone(),
@@ -110,9 +114,10 @@ impl Plan {
                             .as_deref()
                             .unwrap_or_default()
                             .to_ascii_lowercase(),
-                        std::mem::take(&mut result.sni_routes),
+                        routes,
                     );
-                } else {
+                }
+                Some(Binding::Http { tls, routes }) => {
                     let socket =
                         snapshot.sockets.entry(address).or_insert_with(|| SocketRoutes {
                             listener: Listener {
@@ -124,14 +129,13 @@ impl Plan {
                             routes: vec![],
                             hostnames: Vec::new(),
                         });
-                    socket.listener.tls.extend(result.tls.iter().cloned());
+                    socket.listener.tls.extend(tls);
                     if let Some(hostname) = &listener.hostname {
                         socket.hostnames.push(hostname.to_ascii_lowercase());
                     }
-                    socket.routes.append(&mut result.routes);
+                    socket.routes.extend(routes);
                 }
             }
-            self.listeners.push(result);
         }
         // only an explicit opt-in lets trusted TCP peers supply connection identity.
         snapshot.proxy_protocol = gateway

@@ -382,7 +382,7 @@ async fn update_policies(
         let gateway =
             (plan.gateway.namespace().unwrap_or_default(), plan.gateway.name_any());
         for listener in &plan.listeners {
-            for (policy, report) in &listener.policies.reports {
+            for (policy, report) in &listener.policies {
                 reports
                     .entry(policy)
                     .or_default()

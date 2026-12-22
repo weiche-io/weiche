@@ -120,11 +120,14 @@ pub fn listener_tls(
         .map_err(|_| invalid("invalid certificate chain or mismatched private key"))
 }
 
+/// acceptance decisions for policies referenced by this listener.
+pub type PolicyReports = HashMap<ObjectRef<BackendTlsPolicy>, Result<(), TlsError>>;
+
 /// policy decisions for Service ports reached during this compilation.
 #[derive(Default)]
 pub struct Policies {
     /// acceptance decisions for policies referenced by this listener.
-    pub reports: HashMap<ObjectRef<BackendTlsPolicy>, Result<(), TlsError>>,
+    pub reports: PolicyReports,
     /// prepared backend trust settings per policy and transport protocol.
     configs: HashMap<
         (ObjectRef<BackendTlsPolicy>, Protocol),

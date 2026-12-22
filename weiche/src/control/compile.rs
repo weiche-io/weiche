@@ -8,7 +8,7 @@ use super::super::ir::{
 use super::{
     Inputs, ResolveError,
     resolve::HttpRule,
-    tls::{Policies, TlsError, listener_tls, passthrough},
+    tls::{Policies, PolicyReports, TlsError, listener_tls, passthrough},
 };
 use kube::{Resource, ResourceExt, runtime::reflector::ObjectRef};
 use serde::Serialize;
@@ -35,27 +35,27 @@ pub struct RouteReport {
     pub message: String,
 }
 
-/// data plane snapshot and corresponding control plane status.
+/// socket configuration consumed when assembling the Gateway snapshot.
+pub enum Binding {
+    /// HTTP and gRPC rules with optional TLS termination.
+    Http { tls: Option<Arc<ServerTls>>, routes: Vec<Route> },
+    /// TLS passthrough routes keyed by original hostname.
+    Passthrough(SniRoutes),
+    /// oldest eligible route on a TCP or UDP socket.
+    Stream(Transport, Option<StreamRoute>),
+}
+
+/// listener and attachment decisions retained for status publication.
 #[derive(Default)]
-pub struct Compiled {
+pub struct ListenerReport {
     /// backend TLS policy results referenced by this listener.
-    pub policies: Policies,
+    pub policies: PolicyReports,
     /// listener reference validation failure.
     pub refs_error: Option<TlsError>,
-    /// terminating TLS configuration when configured.
-    pub tls: Option<Arc<ServerTls>>,
     /// protocol or hostname collision on the listener port.
     pub conflict: Option<&'static str>,
     /// route kinds permitted by the protocol and listener policy.
     pub supported_kinds: Vec<&'static str>,
-    /// selected raw transport route.
-    pub stream: Option<StreamRoute>,
-    /// earliest attached stream route per intersecting route hostname.
-    pub sni_routes: SniRoutes,
-    /// underlying socket protocol.
-    pub transport: Transport,
-    /// resolved HTTP routes in attachment precedence order.
-    pub routes: Vec<Route>,
     /// conditions collected for the matching route parents.
     pub reports: Vec<RouteReport>,
     /// whether the controller accepted this attachment or listener.
@@ -66,8 +66,12 @@ pub struct Compiled {
     pub message: String,
 }
 
-/// bind resolved routes to the selected listener and assemble the next snapshot.
-pub fn compile(inputs: &Inputs<'_>, gateway: &Gateway, l: &GatewayListeners) -> Compiled {
+/// evaluate all route parents, even when this listener cannot be bound.
+pub fn compile(
+    inputs: &Inputs<'_>,
+    gateway: &Gateway,
+    l: &GatewayListeners,
+) -> (ListenerReport, Option<Binding>) {
     let namespace = gateway.namespace().unwrap_or_default();
     let kinds = l
         .allowed_routes
@@ -75,15 +79,20 @@ pub fn compile(inputs: &Inputs<'_>, gateway: &Gateway, l: &GatewayListeners) -> 
         .and_then(|r| r.kinds.as_deref())
         .unwrap_or_default();
     let transport = Transport::for_protocol(&l.protocol);
-    let raw = matches!(l.protocol.as_str(), "TCP" | "UDP");
-    let protocol_kinds: &[&str] = match l.protocol.as_str() {
-        "HTTP" | "HTTPS" => &["HTTPRoute", "GRPCRoute"],
-        "TCP" => &["TCPRoute"],
-        "TLS" if passthrough(l) => &["TLSRoute"],
-        "UDP" => &["UDPRoute"],
-        _ => &[],
+    let (protocol_kinds, mut binding): (&[&str], _) = match l.protocol.as_str() {
+        "HTTP" | "HTTPS" => (
+            &["HTTPRoute", "GRPCRoute"],
+            Some(Binding::Http { tls: None, routes: Vec::new() }),
+        ),
+        "TLS" if passthrough(l) => {
+            (&["TLSRoute"], Some(Binding::Passthrough(SniRoutes::new())))
+        }
+        "TCP" => (&["TCPRoute"], Some(Binding::Stream(transport, None))),
+        "UDP" => (&["UDPRoute"], Some(Binding::Stream(transport, None))),
+        _ => (&[], None),
     };
-    let mut result = Compiled { transport, reason: "Invalid", ..Default::default() };
+    let raw = matches!(binding, Some(Binding::Stream(..)));
+    let mut result = ListenerReport { reason: "Invalid", ..Default::default() };
     let mut invalid_kinds = false;
     if kinds.is_empty() {
         result.supported_kinds.extend_from_slice(protocol_kinds);
@@ -135,7 +144,9 @@ pub fn compile(inputs: &Inputs<'_>, gateway: &Gateway, l: &GatewayListeners) -> 
                 result.reason = "Accepted";
                 let prefix = if raw { "" } else { "selected " };
                 result.message = format!("{prefix}{} listener is valid", l.protocol);
-                result.tls = tls;
+                if let Some(Binding::Http { tls: cert, .. }) = &mut binding {
+                    *cert = tls;
+                }
             }
             Err(error) => {
                 result.message = error.message.clone();
@@ -154,22 +165,25 @@ pub fn compile(inputs: &Inputs<'_>, gateway: &Gateway, l: &GatewayListeners) -> 
         });
     }
     let host = l.hostname.as_deref().unwrap_or_default().to_ascii_lowercase();
-    let binding = Binding { inputs, listener: l, namespace: &namespace };
+    let mut policies = Policies::default();
+    let attachment = Attachment {
+        inputs,
+        listener: l,
+        namespace: &namespace,
+        supported_kinds: &result.supported_kinds,
+    };
     let key = ObjectRef::from_obj(gateway);
     /// evaluate only parents that name this gateway, in route precedence order.
     macro_rules! collect {
-        ($store:ident, |$r:ident, $out:ident, $report:ident| $bind:expr, $unattached:expr) => {
+        ($store:ident, $payload:pat, |$r:ident, $report:ident| $bind:expr, $unattached:expr) => {
             for &($r, p) in inputs.$store.get(&key).into_iter().flatten() {
                 let matches = p.section_name.as_deref().is_none_or(|n| n == l.name)
                     && p.port.is_none_or(|port| port == l.port);
-                let report = binding.attach(
-                    $r,
-                    p,
-                    matches,
-                    &mut result,
-                    |$out, $report| $bind,
-                    || $unattached,
-                );
+                let bind = match &mut binding {
+                    Some($payload) => Some(|$report: &mut RouteReport| $bind),
+                    _ => None,
+                };
+                let report = attachment.attach($r, p, matches, bind, || $unattached);
                 result.reports.push(report);
             }
         };
@@ -179,15 +193,16 @@ pub fn compile(inputs: &Inputs<'_>, gateway: &Gateway, l: &GatewayListeners) -> 
         ($store:ident, $resolve:ident) => {
             collect!(
                 $store,
-                |r, out, report| {
+                Binding::Http { routes, .. },
+                |r, report| {
                     let ns = r.metadata.namespace.as_deref().unwrap_or_default();
                     bind_rules(
                         &host,
-                        out,
+                        routes,
                         report,
                         r.spec.hostnames.as_deref(),
                         r.spec.rules.as_deref().unwrap_or_default(),
-                        |rule, policies| inputs.$resolve(ns, rule, policies),
+                        |rule| inputs.$resolve(ns, rule, &mut policies),
                     )
                 },
                 None
@@ -198,36 +213,63 @@ pub fn compile(inputs: &Inputs<'_>, gateway: &Gateway, l: &GatewayListeners) -> 
     http!(grpc_routes, resolve_grpc);
     collect!(
         tcp_routes,
-        |r, out, report| out.bind_stream(None, report, || inputs.resolve_tcp(r)),
+        Binding::Stream(_, route),
+        |r, report| {
+            route.get_or_insert(report.stream(inputs.resolve_tcp(r)?));
+            Ok(())
+        },
         None
     );
     collect!(
         tls_routes,
-        |r, out, report| {
+        Binding::Passthrough(routes),
+        |r, report| {
             let hosts = intersecting_hosts(&host, &r.spec.hostnames, report);
-            out.bind_stream(Some(hosts), report, || inputs.resolve_tls(r))
+            if !hosts.is_empty() {
+                let backend = Arc::new(report.stream(inputs.resolve_tls(r)?));
+                for (_, original) in hosts {
+                    routes.entry(original).or_insert_with(|| backend.clone());
+                }
+            }
+            Ok(())
         },
         inputs.tls_ref_error(r)
     );
     collect!(
         udp_routes,
-        |r, out, report| out.bind_stream(None, report, || inputs.resolve_udp(r)),
+        Binding::Stream(_, route),
+        |r, report| {
+            route.get_or_insert(report.stream(inputs.resolve_udp(r)?));
+            Ok(())
+        },
         None
     );
-    result
+    result.policies = policies.reports;
+    if !result.accepted {
+        binding = None;
+    }
+    (result, binding)
 }
 
 /// listener context shared by parent matching and route attachment.
-struct Binding<'a> {
+struct Attachment<'a> {
     /// caches used for namespace grants and backend lookups.
     inputs: &'a Inputs<'a>,
     /// namespace of the selected gateway.
     namespace: &'a str,
     /// listener receiving routes from permitted namespaces.
     listener: &'a GatewayListeners,
+    /// route kinds permitted on this listener.
+    supported_kinds: &'a [&'static str],
 }
 
 impl RouteReport {
+    /// report backend errors even when an older route wins precedence.
+    fn stream(&mut self, route: StreamRoute) -> StreamRoute {
+        self.references(route.backends.iter().find_map(|(_, b)| b.as_ref().err()));
+        route
+    }
+
     /// mark an attachment as unaccepted.
     fn reject(&mut self, reason: &'static str, message: &str) {
         self.accepted = false;
@@ -275,11 +317,11 @@ fn intersecting_hosts(
 /// attach HTTP and gRPC rules using their original hostnames within the selected listener.
 fn bind_rules<R>(
     listener_host: &str,
-    result: &mut Compiled,
+    routes: &mut Vec<Route>,
     report: &mut RouteReport,
     hostnames: Option<&[String]>,
     rules: &[R],
-    mut resolve: impl FnMut(&R, &mut Policies) -> Result<HttpRule, ResolveError>,
+    mut resolve: impl FnMut(&R) -> Result<HttpRule, ResolveError>,
 ) -> Result<(), ResolveError> {
     let hosts = intersecting_hosts(listener_host, hostnames.unwrap_or_default(), report);
     if hosts.is_empty() {
@@ -288,7 +330,7 @@ fn bind_rules<R>(
     let mut dropped = Vec::new();
     let mut rejection = None;
     for (index, rule) in rules.iter().enumerate() {
-        let rule = match resolve(rule, &mut result.policies) {
+        let rule = match resolve(rule) {
             Ok(rule) => rule,
             Err(error) => {
                 dropped.push(format!("rules[{index}] ({})", error.reason()));
@@ -301,7 +343,7 @@ fn bind_rules<R>(
         );
         for http in rule.matches {
             for (hostname, host) in &hosts {
-                result.routes.push(Route {
+                routes.push(Route {
                     hostname: hostname.clone(),
                     host: (!listener_host.is_empty()).then(|| RouteHost {
                         listener: listener_host.into(),
@@ -322,40 +364,14 @@ fn bind_rules<R>(
     Ok(())
 }
 
-impl Compiled {
-    /// retain the oldest stream route per socket or intersecting TLS hostname.
-    fn bind_stream(
-        &mut self,
-        hosts: Option<Vec<(String, String)>>,
-        report: &mut RouteReport,
-        resolve: impl FnOnce() -> Result<StreamRoute, ResolveError>,
-    ) -> Result<(), ResolveError> {
-        if hosts.as_ref().is_some_and(Vec::is_empty) {
-            return Ok(());
-        }
-        let backend = resolve()?;
-        report.references(backend.backends.iter().find_map(|(_, b)| b.as_ref().err()));
-        if let Some(hosts) = hosts {
-            let backend = Arc::new(backend);
-            for (_, original) in hosts {
-                self.sni_routes.entry(original).or_insert_with(|| backend.clone());
-            }
-        } else {
-            self.stream.get_or_insert(backend);
-        }
-        Ok(())
-    }
-}
-
-impl Binding<'_> {
+impl Attachment<'_> {
     /// evaluate a gateway parent against this listener and bind an eligible route.
     fn attach<R: Resource<DynamicType = ()>>(
         &self,
         route: &R,
         parent: &impl Serialize,
         matches: bool,
-        result: &mut Compiled,
-        bind: impl FnOnce(&mut Compiled, &mut RouteReport) -> Result<(), ResolveError>,
+        bind: Option<impl FnOnce(&mut RouteReport) -> Result<(), ResolveError>>,
         unattached: impl FnOnce() -> Option<RefError>,
     ) -> RouteReport {
         let source = route.meta().namespace.as_deref().unwrap_or_default();
@@ -370,15 +386,18 @@ impl Binding<'_> {
         };
         if !matches {
             report.reject("NoMatchingParent", "listener does not match parentRef");
-        } else if !result.supported_kinds.contains(&R::kind(&()).as_ref())
-            || !allows_route(self.inputs, self.listener, self.namespace, source)
+        } else if let Some(bind) = bind
+            && self.supported_kinds.contains(&R::kind(&()).as_ref())
+            && allows_route(self.inputs, self.listener, self.namespace, source)
         {
+            if let Err(error) = bind(&mut report) {
+                report.reject(error.reason(), "unsupported route rule");
+            }
+        } else {
             report.reject(
                 "NotAllowedByListeners",
                 "listener does not allow this route namespace or kind",
             );
-        } else if let Err(error) = bind(result, &mut report) {
-            report.reject(error.reason(), "unsupported route rule");
         }
         if !report.accepted {
             report.references(unattached().as_ref());

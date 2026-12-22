@@ -14,7 +14,6 @@ mod status;
 mod tls;
 
 use super::log;
-pub use compile::{Compiled, compile};
 pub use config::ProxySettings;
 use inputs::Inputs;
 pub use reconcile::run;
