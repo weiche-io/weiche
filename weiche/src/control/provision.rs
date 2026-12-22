@@ -6,7 +6,7 @@ use super::{
         proxy::config::GatewaySnapshot,
         traffic::Config,
     },
-    GatewayStores, Resources,
+    EndpointSlice, GatewayStores, Resources,
     config::{ServiceType, Settings},
     hub::Hub,
     manifest::{Target, identity_name, requested_addresses},
@@ -29,6 +29,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -181,25 +182,6 @@ pub async fn reconcile(
         }
         return Err(error);
     }
-    if serving && plan.accepted() {
-        plan.programming = Programming::Published { publication, ready: false };
-    }
-    observe(stores, options.service.addresses.typ, plan)
-}
-
-/// sample live serving state without changing the published revision.
-pub fn observe(
-    stores: &GatewayStores,
-    typ: ServiceType,
-    plan: &mut Plan,
-) -> anyhow::Result<()> {
-    plan.addresses.clear();
-    if let Programming::Published { ready, .. } = &mut plan.programming {
-        *ready = false;
-    }
-    let g = &plan.gateway;
-    let ns = g.namespace().context("missing gateway namespace")?;
-    let uid = g.uid().context("missing gateway uid")?;
     let Some(service) = stores
         .services
         .get(&ObjectRef::new(&g.name_any()).within(&ns))
@@ -207,7 +189,7 @@ pub fn observe(
     else {
         return Ok(());
     };
-    plan.addresses = if typ == ServiceType::LoadBalancer {
+    plan.addresses = if options.service.addresses.typ == ServiceType::LoadBalancer {
         service
             .status
             .as_ref()
@@ -230,21 +212,29 @@ pub fn observe(
             .map(|ip| ("IPAddress".into(), ip.clone()))
             .collect()
     };
-    let Programming::Published { publication, ready } = &mut plan.programming else {
+    if !serving || plan.addresses.is_empty() {
         return Ok(());
-    };
+    }
+    // service and slice changes wake the full pass before any pending acknowledgements.
     let service_uid = service.uid().context("missing service uid")?;
-    let mut seen = false;
-    let mut all_current = true;
-    for slice in stores.endpoint_slices.state_filter(|slice| {
+    let slices = stores.endpoint_slices.state_filter(|slice| {
         slice.metadata.namespace.as_deref() == Some(&ns)
             && slice.metadata.deletion_timestamp.is_none()
             && slice.owner_references().iter().any(|r| r.uid == service_uid)
-    }) {
+    });
+    if let Some(pods) = serving_pods(&slices) {
+        let ready = publication.current(&pods);
+        plan.programming = Programming::Published { publication, pods, ready };
+    }
+    Ok(())
+}
+
+/// every routable endpoint needs a pod identity before its revision can be confirmed.
+fn serving_pods(slices: &[Arc<EndpointSlice>]) -> Option<Vec<String>> {
+    let mut pods = Vec::new();
+    for slice in slices {
         for ep in slice.endpoints.iter().flatten() {
-            let pod = ep.target_ref.as_ref().and_then(|r| r.uid.as_ref());
             // a service can still route to an endpoint with unspecified readiness.
-            // every eligible endpoint must identify a pod running these listeners.
             if ep
                 .conditions
                 .as_ref()
@@ -252,12 +242,10 @@ pub fn observe(
             {
                 continue;
             }
-            seen = true;
-            all_current &= pod.is_some_and(|uid| publication.current(uid));
+            pods.push(ep.target_ref.as_ref()?.uid.clone()?);
         }
     }
-    *ready = !plan.addresses.is_empty() && seen && all_current;
-    Ok(())
+    (!pods.is_empty()).then_some(pods)
 }
 
 /// delete the observed resource only while its gateway ownership still matches.

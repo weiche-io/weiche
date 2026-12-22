@@ -251,26 +251,21 @@ async fn reconcile(
                     break 'observe;
                 }
                 let Some(plan) = serving.get_mut(&uid) else { continue };
-                let was_ready = plan.programmed();
-                let addresses = std::mem::take(&mut plan.addresses);
-                if let Err(error) = provision::observe(
-                    stores,
-                    settings.installation.service.addresses.typ,
-                    plan,
-                ) {
-                    log!(
-                        warn,
-                        "could not observe gateway",
-                        gateway = uid.as_str(),
-                        error = error.to_string()
-                    );
-                    ok = false;
-                }
-                if plan.programmed() == was_ready && plan.addresses == addresses {
+                let Programming::Published { publication, pods, ready } =
+                    &mut plan.programming
+                else {
+                    continue;
+                };
+                let current = publication.current(pods);
+                if *ready == current {
                     continue;
                 }
-                programmed =
-                    programmed - usize::from(was_ready) + usize::from(plan.programmed());
+                *ready = current;
+                if current {
+                    programmed += 1;
+                } else {
+                    programmed -= 1;
+                }
                 if let Err(error) = update_gateway(client, plan).await {
                     log!(
                         warn,

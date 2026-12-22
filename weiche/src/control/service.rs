@@ -46,10 +46,10 @@ pub enum Rejection {
 
 /// current worker readiness or the provisioning failure that prevented it.
 pub enum Programming {
-    /// no usable listener is published.
+    /// waiting for a listener, service address or identifiable ready endpoints.
     Pending,
-    /// the revision expected from every ready endpoint.
-    Published { publication: Publication, ready: bool },
+    /// the published revision and the pods currently serving this Gateway.
+    Published { publication: Publication, pods: Vec<String>, ready: bool },
     /// invalid or unavailable requested address, with the public explanation.
     AddressNotUsable(String),
     /// workload reconciliation failed and will be retried.

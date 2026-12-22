@@ -37,11 +37,13 @@ pub struct Publication {
 
 impl Publication {
     /// a disconnected pod cannot vouch for the configuration of its replacement.
-    pub fn current(&self, uid: &str) -> bool {
-        self.reports
-            .borrow()
-            .get(uid)
-            .is_some_and(|v| v.borrow().as_slice() == self.version.as_bytes())
+    pub fn current(&self, pods: &[String]) -> bool {
+        let reports = self.reports.borrow();
+        pods.iter().all(|uid| {
+            reports
+                .get(uid)
+                .is_some_and(|v| v.borrow().as_slice() == self.version.as_bytes())
+        })
     }
 }
 
