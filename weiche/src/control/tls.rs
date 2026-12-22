@@ -120,84 +120,133 @@ pub fn listener_tls(
         .map_err(|_| invalid("invalid certificate chain or mismatched private key"))
 }
 
-/// acceptance decisions for policies referenced by this listener.
+/// one result per BackendTLSPolicy for the Gateway's ancestor status.
 pub type PolicyReports = HashMap<ObjectRef<BackendTlsPolicy>, Result<(), TlsError>>;
 
-/// policy decisions for Service ports reached during this compilation.
+/// a missing section also invalidates ResolvedRefs, even on an unsupported multi-target
+/// policy. a selected policy's result takes precedence over conflicts on other ports.
+/// break ties by diagnostic so reordering targetRefs cannot change the message.
+fn record(
+    reports: &mut PolicyReports,
+    key: ObjectRef<BackendTlsPolicy>,
+    result: Result<(), TlsError>,
+) {
+    fn priority(result: &Result<(), TlsError>) -> (u8, &str, &str) {
+        match result {
+            Err(e) if e.reason == "TargetNotFound" => (0, e.reason, &e.message),
+            Err(e) if e.reason == "Conflicted" => (3, e.reason, &e.message),
+            Err(e) => (1, e.reason, &e.message),
+            Ok(()) => (2, "", ""),
+        }
+    }
+    if reports.get(&key).is_none_or(|old| priority(&result) < priority(old)) {
+        reports.insert(key, result);
+    }
+}
+
+/// decisions and prepared trust settings shared by all listeners on one Gateway.
 #[derive(Default)]
-pub struct Policies {
-    /// acceptance decisions for policies referenced by this listener.
+pub struct Policies<'a> {
+    /// results retained after the Gateway snapshot has been built.
     pub reports: PolicyReports,
-    /// prepared backend trust settings per policy and transport protocol.
+    /// a Service port selects the same policy for HTTP and gRPC.
+    selected:
+        HashMap<(ObjectRef<Service>, Option<&'a str>), Option<&'a BackendTlsPolicy>>,
+    /// the selected policy needs separate ALPN settings per upstream protocol.
     configs: HashMap<
         (ObjectRef<BackendTlsPolicy>, Protocol),
         Result<Arc<BackendTls>, TlsError>,
     >,
 }
 
-impl Policies {
-    /// prefer an explicit port binding, then the oldest policy and lexical name.
+impl<'a> Policies<'a> {
+    /// resolve each Service port once and fail closed on an invalid winning policy.
     pub fn backend(
         &mut self,
-        inputs: &Inputs<'_>,
+        inputs: &Inputs<'a>,
         namespace: &str,
         service: &Service,
-        port: Option<&str>,
+        port: Option<&'a str>,
         protocol: Protocol,
     ) -> Result<Option<Arc<BackendTls>>, RefError> {
-        let name = service.name_any();
-        let ports = service
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.ports.as_deref())
-            .unwrap_or_default();
-        let mut candidates = Vec::new();
         let key = ObjectRef::from_obj(service);
-        for &policy in inputs.tls_policies.get(&key).into_iter().flatten() {
-            let targets = policy.spec.target_refs.iter().filter(|target| {
-                target.group.is_empty() && target.kind == "Service" && target.name == name
-            });
-            for target in targets {
-                if let Some(section) = target.section_name.as_deref()
-                    && Some(section) != port
-                {
-                    if !ports.iter().any(|p| p.name.as_deref() == Some(section)) {
-                        let message = format!(
-                            "Service {namespace}/{name} has no port named {section}"
-                        );
-                        self.reports.insert(
-                            ObjectRef::from_obj(policy),
-                            Err(TlsError::new("TargetNotFound", message)),
-                        );
-                    }
-                    continue;
-                }
-                candidates.push((target.section_name.is_none(), policy));
-                break;
-            }
-        }
-        candidates.sort_by_key(|(general, p)| {
-            (*general, p.metadata.creation_timestamp.clone(), p.name_any())
+        let Some(candidates) = inputs.tls_policies.get(&key) else { return Ok(None) };
+        let selected = self.selected.entry((key, port)).or_insert_with(|| {
+            select(candidates, namespace, service, port, &mut self.reports)
         });
-        let Some(((_, policy), others)) = candidates.split_first() else {
-            return Ok(None);
-        };
-        for (_, other) in others {
-            self.reports.entry(ObjectRef::from_obj(*other)).or_insert_with(|| {
-                Err(TlsError::new(
-                    "Conflicted",
-                    "another policy takes precedence on this Service port",
-                ))
-            });
-        }
-        let key = ObjectRef::from_obj(*policy);
+        let Some(policy) = *selected else { return Ok(None) };
+        let key = ObjectRef::from_obj(policy);
         let tls = self.configs.entry((key.clone(), protocol)).or_insert_with(|| {
-            policy_tls(inputs, namespace, policy, protocol).map(Arc::new)
+            let tls = policy_tls(inputs, namespace, policy, protocol).map(Arc::new);
+            record(
+                &mut self.reports,
+                key,
+                tls.as_ref().map(|_| ()).map_err(Clone::clone),
+            );
+            tls
         });
-        self.reports
-            .insert(key, tls.as_ref().map(|_| ()).map_err(Clone::clone));
         tls.clone().map(Some).map_err(|_| RefError::InvalidTlsPolicy)
     }
+}
+
+/// prefer a named port, then the oldest policy and lexical name in this namespace.
+fn select<'a>(
+    policies: &[&'a BackendTlsPolicy],
+    namespace: &str,
+    service: &Service,
+    port: Option<&str>,
+    reports: &mut PolicyReports,
+) -> Option<&'a BackendTlsPolicy> {
+    let name = service.name_any();
+    let ports = service
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.ports.as_deref())
+        .unwrap_or_default();
+    let mut candidates = Vec::new();
+    for &policy in policies {
+        let mut exact = false;
+        let mut general = false;
+        // inspect every section even when an earlier target already matched.
+        for target in policy.spec.target_refs.iter().filter(|target| {
+            target.group.is_empty() && target.kind == "Service" && target.name == name
+        }) {
+            match target.section_name.as_deref() {
+                None => general = true,
+                Some(section) if Some(section) == port => exact = true,
+                Some(section)
+                    if !ports.iter().any(|p| p.name.as_deref() == Some(section)) =>
+                {
+                    let message =
+                        format!("Service {namespace}/{name} has no port named {section}");
+                    record(
+                        reports,
+                        ObjectRef::from_obj(policy),
+                        Err(TlsError::new("TargetNotFound", message)),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        if exact || general {
+            candidates.push((!exact, policy));
+        }
+    }
+    candidates.sort_unstable_by_key(|(general, p)| {
+        (*general, &p.metadata.creation_timestamp, &p.metadata.name)
+    });
+    let ((_, policy), others) = candidates.split_first()?;
+    for (_, other) in others {
+        record(
+            reports,
+            ObjectRef::from_obj(*other),
+            Err(TlsError::new(
+                "Conflicted",
+                "another policy takes precedence on this Service port",
+            )),
+        );
+    }
+    Some(policy)
 }
 
 /// check the RFC 3986 components of a URI identity without normalizing its bytes.

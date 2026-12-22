@@ -87,13 +87,13 @@ macro_rules! service_ref {
     };
 }
 
-impl Inputs<'_> {
+impl<'a> Inputs<'a> {
     /// resolve one rule independently so a bad filter cannot detach sibling rules.
     pub fn resolve_http(
         &self,
         namespace: &str,
         rule: &HttpRouteRules,
-        policies: &mut Policies,
+        policies: &mut Policies<'a>,
     ) -> Result<HttpRule, ResolveError> {
         let retry = rule.retry.as_ref().map(retry_policy).transpose()?;
         let matches = match rule.matches.as_deref() {
@@ -132,7 +132,7 @@ impl Inputs<'_> {
         &self,
         namespace: &str,
         rule: &GrpcRouteRules,
-        policies: &mut Policies,
+        policies: &mut Policies<'a>,
     ) -> Result<HttpRule, ResolveError> {
         let matches = match rule.matches.as_deref() {
             None | Some([]) => vec![grpc_match(None)?],
@@ -164,7 +164,7 @@ impl Inputs<'_> {
         &self,
         namespace: &str,
         source: &str,
-        policies: &mut Policies,
+        policies: &mut Policies<'a>,
         validated: Vec<(ServiceRef<'_>, Filters)>,
     ) -> Vec<Backend<Arc<ClusterSpec>>> {
         validated
@@ -354,9 +354,9 @@ impl RefError {
 }
 
 /// resolve a Service backend into a validated cluster or a Gateway API status reason.
-fn resolve_backend(
-    inputs: &Inputs<'_>,
-    policies: &mut Policies,
+fn resolve_backend<'a>(
+    inputs: &Inputs<'a>,
+    policies: &mut Policies<'a>,
     namespace: &str,
     source: &str,
     reference: ServiceRef<'_>,

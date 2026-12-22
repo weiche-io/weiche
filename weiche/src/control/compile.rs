@@ -8,7 +8,7 @@ use super::super::ir::{
 use super::{
     Inputs, ResolveError,
     resolve::HttpRule,
-    tls::{Policies, PolicyReports, TlsError, listener_tls, passthrough},
+    tls::{Policies, TlsError, listener_tls, passthrough},
 };
 use kube::{Resource, ResourceExt, runtime::reflector::ObjectRef};
 use serde::Serialize;
@@ -48,8 +48,6 @@ pub enum Binding {
 /// listener and attachment decisions retained for status publication.
 #[derive(Default)]
 pub struct ListenerReport {
-    /// backend TLS policy results referenced by this listener.
-    pub policies: PolicyReports,
     /// listener reference validation failure.
     pub refs_error: Option<TlsError>,
     /// protocol or hostname collision on the listener port.
@@ -67,10 +65,11 @@ pub struct ListenerReport {
 }
 
 /// evaluate all route parents, even when this listener cannot be bound.
-pub fn compile(
-    inputs: &Inputs<'_>,
+pub fn compile<'a>(
+    inputs: &Inputs<'a>,
     gateway: &Gateway,
     l: &GatewayListeners,
+    policies: &mut Policies<'a>,
 ) -> (ListenerReport, Option<Binding>) {
     let namespace = gateway.namespace().unwrap_or_default();
     let kinds = l
@@ -165,7 +164,6 @@ pub fn compile(
         });
     }
     let host = l.hostname.as_deref().unwrap_or_default().to_ascii_lowercase();
-    let mut policies = Policies::default();
     let attachment = Attachment {
         inputs,
         listener: l,
@@ -202,7 +200,7 @@ pub fn compile(
                         report,
                         r.spec.hostnames.as_deref(),
                         r.spec.rules.as_deref().unwrap_or_default(),
-                        |rule| inputs.$resolve(ns, rule, &mut policies),
+                        |rule| inputs.$resolve(ns, rule, policies),
                     )
                 },
                 None
@@ -244,7 +242,6 @@ pub fn compile(
         },
         None
     );
-    result.policies = policies.reports;
     if !result.accepted {
         binding = None;
     }

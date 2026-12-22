@@ -5,6 +5,7 @@ use super::{
     },
     Inputs,
     compile::{Binding, ListenerReport, compile},
+    tls::{Policies, PolicyReports},
 };
 use kube::ResourceExt;
 use std::{
@@ -63,6 +64,8 @@ pub struct Plan {
     pub programming: Programming,
     /// attachment and reference results for each listener.
     pub listeners: Vec<ListenerReport>,
+    /// one backend TLS policy decision per Gateway ancestor.
+    pub policies: PolicyReports,
 }
 
 impl Plan {
@@ -94,6 +97,7 @@ impl Plan {
             rejection,
             programming: Programming::Pending,
             listeners: vec![],
+            policies: PolicyReports::new(),
         }
     }
 
@@ -102,10 +106,11 @@ impl Plan {
         let gateway = &self.gateway;
         let uid = gateway.uid().unwrap_or_default();
         let mut snapshot = GatewaySnapshot::default();
+        let mut policies = Policies::default();
         self.listeners.clear();
         for listener in &gateway.spec.listeners {
             let address = SocketAddr::new(bind, listener.port);
-            let (report, binding) = compile(inputs, gateway, listener);
+            let (report, binding) = compile(inputs, gateway, listener, &mut policies);
             self.listeners.push(report);
             match binding {
                 None => continue,
@@ -154,6 +159,7 @@ impl Plan {
                 }
             }
         }
+        self.policies = policies.reports;
         // only an explicit opt-in lets trusted TCP peers supply connection identity.
         snapshot.proxy_protocol = gateway
             .annotations()

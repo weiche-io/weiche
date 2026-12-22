@@ -384,14 +384,8 @@ async fn update_policies(
     for plan in plans {
         let gateway =
             (plan.gateway.namespace().unwrap_or_default(), plan.gateway.name_any());
-        for listener in &plan.listeners {
-            for (policy, report) in &listener.policies {
-                reports
-                    .entry(policy)
-                    .or_default()
-                    .entry(gateway.clone())
-                    .or_insert(report);
-            }
+        for (policy, report) in &plan.policies {
+            reports.entry(policy).or_default().insert(gateway.clone(), report);
         }
     }
     for policy in &resources.tls_policies {
