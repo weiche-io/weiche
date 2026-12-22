@@ -19,9 +19,8 @@ use std::{
     time::Duration,
 };
 use stellio::{
-    Runtime,
+    Runtime, TaskGroup,
     net::TcpListener,
-    spawn,
     time::{sleep, timeout},
 };
 use tokio::sync::oneshot;
@@ -133,6 +132,7 @@ pub fn start(
 /// accept scrapes on Stellio and reuse the proxy's plain HTTP transport.
 async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
     let render = Rc::new(render);
+    let scrapes = TaskGroup::new();
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => Io::plain(stream),
@@ -143,10 +143,9 @@ async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
             }
         };
         let render = render.clone();
-        spawn(async move {
+        scrapes.spawn(async move {
             let _ = serve_connection(stream, render).await;
-        })
-        .detach();
+        });
     }
 }
 

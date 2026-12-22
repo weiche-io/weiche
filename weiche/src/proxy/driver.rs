@@ -15,11 +15,16 @@ use std::{
     task::{Context, Poll, ready},
     time::Instant,
 };
-use stellio::{net::PollSocket, spawn, time::sleep_until};
+use stellio::{TaskSpawner, net::PollSocket, time::sleep_until};
 
 /// protocol executors are created and driven exclusively on the owning worker.
-#[derive(Clone, Copy, Debug)]
-pub struct Driver;
+pub struct Driver(pub SendWrapper<TaskSpawner>);
+
+impl fmt::Debug for Driver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Driver")
+    }
+}
 
 /// the protocol traits require Send. enforce worker affinity on access and drop.
 pub struct Alarm(SendWrapper<LocalBoxFuture<'static, ()>>);
@@ -61,7 +66,8 @@ impl quinn::Runtime for Driver {
     }
 
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        spawn(future).detach();
+        // endpoint retirement closes admission even if Quinn retains the adapter.
+        self.0.spawn(future);
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
