@@ -75,7 +75,6 @@ async fn matches(
         let _restore = DropGuard::new(stream, |stream| {
             let _ = set_low_water(stream, 1);
         });
-        stream.readable().await?;
         let count = stream.peek(bytes).await?;
         // a readable socket without additional bytes has reached EOF.
         if count <= used {
@@ -86,7 +85,7 @@ async fn matches(
     Ok(bytes[..used].starts_with(signature))
 }
 
-/// set the Linux TCP receive watermark used by readiness polling.
+/// set the Linux TCP receive watermark used by the next peek completion.
 fn set_low_water(stream: &impl AsRawFd, size: libc::c_int) -> io::Result<()> {
     // safety: stream owns the live fd and the argument is a full socket option int.
     let result = unsafe {

@@ -1,14 +1,16 @@
-//! buffer rustls records across worker-local readiness polls.
+//! hold rustls record buffers until the worker receives their completions.
 use super::super::super::traffic::{Event, Flow};
+use super::Receiver;
+use bytes::{Buf, BytesMut};
 use futures::task::{ArcWake, AtomicWaker, waker_ref};
 use std::{
     io::{self, Cursor},
+    mem,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
 };
-use stellio::net::TcpStream;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use stellio::net::{SendBytes, TcpStream};
 
 /// either half can drive the same send while the other is waiting on it.
 #[derive(Default)]
@@ -31,14 +33,16 @@ impl ArcWake for SendWake {
 pub struct Transport {
     /// downstream ciphertext only, including the handshake.
     pub trace: Flow,
-    /// socket with separate readiness state for each direction.
+    /// socket shared by independent receive and send requests.
     pub socket: TcpStream,
     /// received records and the next unread byte.
-    pub input: Cursor<Vec<u8>>,
+    pub input: Cursor<BytesMut>,
+    /// pending receive shared by the handshake and application.
+    rx: Receiver,
     /// ciphertext retained until the full batch is written.
     output: Vec<u8>,
-    /// prefix already sent from the current batch.
-    sent: usize,
+    /// the kernel owns the ciphertext until this operation completes.
+    send: Option<SendBytes>,
     /// first terminal write error.
     send_error: Option<Arc<io::Error>>,
     /// wake both halves when a shared send can progress.
@@ -51,9 +55,10 @@ impl Transport {
         Self {
             trace: Flow::default(),
             socket,
-            input: Cursor::new(Vec::with_capacity(64 * 1024)),
+            input: Cursor::default(),
+            rx: Receiver::default(),
             output: Vec::new(),
-            sent: 0,
+            send: None,
             send_error: None,
             wake: Arc::default(),
         }
@@ -66,11 +71,7 @@ impl Transport {
         }
         let buf = self.input.get_mut();
         buf.clear();
-        let mut read = ReadBuf::uninit(buf.spare_capacity_mut());
-        ready!(Pin::new(&mut self.socket).poll_read(cx, &mut read))?;
-        let n = read.filled().len();
-        // safety: ReadBuf initialized the first n bytes of the empty buffer.
-        unsafe { buf.set_len(n) };
+        let n = ready!(self.rx.receive(cx, &self.socket, buf, 64 * 1024))?;
         self.trace.read(n);
         self.input.set_position(0);
         Poll::Ready(Ok(()))
@@ -100,33 +101,36 @@ impl Transport {
     ) -> Poll<io::Result<()>> {
         self.check_send()?;
         loop {
-            if self.sent == self.output.len() {
-                self.sent = 0;
+            if self.send.is_none() {
                 self.output.clear();
                 fill(&mut self.output)?;
                 if self.output.is_empty() {
                     return Poll::Ready(Ok(()));
                 }
+                self.send = Some(self.socket.send(mem::take(&mut self.output).into()));
             }
             let slot = if from_read { &self.wake.reader } else { &self.wake.writer };
             slot.register(cx.waker());
             let waker = waker_ref(&self.wake);
-            let result =
-                ready!(Pin::new(&mut self.socket).poll_write(
-                    &mut Context::from_waker(&waker),
-                    &self.output[self.sent..]
-                ));
+            let pending = self.send.as_mut().unwrap();
+            let result = ready!(Pin::new(pending).poll(&mut Context::from_waker(&waker)));
             slot.take();
+            self.send = None;
             match result {
-                // a zero write with records pending would spin without progress.
-                Ok(0) => {
+                // a zero send with records pending cannot make progress.
+                Ok((_, 0)) => {
                     return Poll::Ready(Err(
                         self.fail_send(io::ErrorKind::WriteZero.into())
                     ));
                 }
-                Ok(n) => {
+                Ok((mut bytes, n)) => {
                     self.trace.record(Event::Down, n);
-                    self.sent += n;
+                    if n == bytes.len() {
+                        self.output = bytes.into();
+                    } else {
+                        bytes.advance(n);
+                        self.send = Some(self.socket.send(bytes));
+                    }
                 }
                 Err(error) => return Poll::Ready(Err(self.fail_send(error))),
             }

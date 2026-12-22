@@ -73,7 +73,7 @@ pub fn start(
                     affinity::pin(cpu)?;
                 }
                 // an unavailable io_uring driver disables the optional exporter.
-                // metrics uses readiness only. reserve the minimum relay budget so
+                // metrics needs no relays. reserve the minimum relay budget so
                 // its idle ring cannot consume the gateway's locked descriptor pages.
                 let io = match Runtime::with_capacity(1) {
                     Ok(io) => io,
