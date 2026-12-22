@@ -21,11 +21,7 @@ use http::Request;
 use http_kit_h1::Limits;
 use serde::{Deserialize, Serialize};
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
-use stellio::{
-    self as runtime,
-    net::TcpStream,
-    time::{timeout, timeout_at},
-};
+use stellio::{self as runtime, net::TcpStream, time::timeout};
 use tokio::sync::watch;
 
 /// identity shared by the socket, its live connections and the active router.
@@ -224,7 +220,7 @@ impl Server {
             let mut active = std::pin::pin!(async {
                 let metric = self.service.measure(info.version);
                 let mut access = Access::start(peer, &request);
-                let exchange = {
+                let mut exchange = {
                     let mut route = std::pin::pin!(self.service.call(
                         listener,
                         owner.tls_listener.as_deref(),
@@ -244,18 +240,14 @@ impl Server {
                         }
                     }
                 };
-                let status = exchange.response.status();
-                if let Some(access) = access {
-                    access.responded(status);
-                }
+                let tunnel = exchange.tunnel.take();
                 let close = owner.guard.is_shutdown_requested();
-                let write = socket.respond(&info, exchange.response, close);
-                let keep_alive = match exchange.deadline {
-                    Some(end) => timeout_at(end, write).await?,
-                    None => write.await,
-                }?;
-                metric.finish(status);
-                if let Some(tunnel) = exchange.tunnel {
+                let keep_alive = exchange
+                    .deliver(access, metric, async |response| {
+                        socket.respond(&info, response, close).await
+                    })
+                    .await?;
+                if let Some(tunnel) = tunnel {
                     tunnel.relay(&mut socket).await?;
                 }
                 Ok::<_, anyhow::Error>(keep_alive)
@@ -337,17 +329,9 @@ impl Server {
                 }
             }
         };
-        let status = exchange.response.status();
-        if let Some(access) = access {
-            access.responded(status);
-        }
-        let write = stream.respond(exchange.response);
-        match exchange.deadline {
-            Some(end) => timeout_at(end, write).await?,
-            None => write.await,
-        }?;
-        metric.finish(status);
-        Ok(())
+        exchange
+            .deliver(access, metric, |response| stream.respond(response))
+            .await
     }
 }
 

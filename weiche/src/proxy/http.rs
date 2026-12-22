@@ -22,7 +22,9 @@ use super::{
 };
 use access::Access;
 pub use body::{RequestBody, ResponseBody};
-use http::{HeaderValue, Method, Request, StatusCode, Version, header, uri::Authority};
+use http::{
+    HeaderValue, Method, Request, Response, StatusCode, Version, header, uri::Authority,
+};
 use router::Selection;
 use server::Binding;
 use std::{
@@ -38,6 +40,28 @@ use wire::{
     ProxyError, is_grpc, join_cookies, normalize_authority, prepare_request,
     strip_hop_headers,
 };
+
+impl Exchange {
+    /// log the selected status immediately but count success only after the codec flushes.
+    pub async fn deliver<T>(
+        self,
+        access: Option<Access>,
+        metric: RequestGuard,
+        send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let status = self.response.status();
+        if let Some(access) = access {
+            access.responded(status);
+        }
+        let write = send(self.response);
+        let result = match self.deadline {
+            Some(end) => stellio::time::timeout_at(end, write).await?,
+            None => write.await,
+        }?;
+        metric.finish(status);
+        Ok(result)
+    }
+}
 
 /// each worker owns its rotation cursors, indexed by the shared Gateway's backend IDs.
 struct WorkerView {

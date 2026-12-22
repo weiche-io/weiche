@@ -154,17 +154,11 @@ async fn request(
                 return Ok(());
             }
         };
-        let status = reply.response.status();
-        if let Some(access) = access {
-            access.responded(status);
-        }
-        let write = respond(&mut send, reply.response, trace);
-        match reply.deadline {
-            Some(end) => timeout_at(end, write).await?,
-            None => write.await,
-        }?;
-        metric.finish(status);
-        Ok(())
+        reply
+            .deliver(access, metric, async |response| {
+                respond(&mut send, response, trace).await
+            })
+            .await
     };
     let result = tokio::select! {
         biased;
@@ -186,8 +180,7 @@ async fn respond<S: h3::quic::SendStream<Bytes>>(
     response: Response<ResponseBody>,
     trace: &Flow,
 ) -> anyhow::Result<()> {
-    let (mut parts, mut body) = response.into_parts();
-    strip_hop_headers(&mut parts.headers);
+    let (parts, mut body) = response.into_parts();
     send.send_response(Response::from_parts(parts, ())).await?;
     trace.record(Event::Response, 0);
     while let Some(frame) = body.frame().await {
