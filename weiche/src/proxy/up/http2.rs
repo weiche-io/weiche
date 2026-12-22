@@ -55,6 +55,7 @@ impl ConnectionPool {
                     transport,
                     _slot: slot,
                     endpoint: endpoint.weak.clone(),
+                    upload_drain: self.upload_drain,
                     active: Cell::new(0),
                     idle_since: Cell::new(Instant::now()),
                 });
@@ -104,6 +105,8 @@ pub struct Http2Connection {
     _slot: Slot,
     /// notify only the generation that owns this transport.
     endpoint: Weak<Endpoint>,
+    /// grace period for a writer that outlives downstream delivery.
+    upload_drain: Duration,
     /// streams with either upload or response still active.
     active: Cell<usize>,
     /// last time the final stream completed.
@@ -162,6 +165,29 @@ impl Drop for Http2Lease {
     }
 }
 
+/// an early response owns the writer until both halves have finished.
+/// cancelling delivery or discarding a retry drops the task and resets the stream.
+pub struct Upload {
+    /// dropping the handle cancels the writer, including a pending flow-control wait.
+    task: runtime::Task<anyhow::Result<()>>,
+    /// do not retain an unbounded writer after the response has been sent.
+    grace: Duration,
+}
+
+impl Upload {
+    /// a late upload failure cannot change a status already sent downstream.
+    pub async fn finish(self, deadline: Option<Instant>) {
+        let end = Instant::now() + self.grace;
+        let end = deadline.map_or(end, |limit| end.min(limit));
+        let mut task = self.task;
+        if timeout_at(end, &mut task).await.is_err() {
+            // release the writer's lease before returning to connection reuse.
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
 impl Http2Lease {
     /// open the stream on this worker without handing it to a dispatch queue.
     pub async fn send(
@@ -171,6 +197,7 @@ impl Http2Lease {
     ) -> anyhow::Result<Exchange> {
         let (stream, body) = self.connection.transport.sender.open(pending)?;
         let mut response = std::pin::pin!(stream.receive());
+        let mut writer = None;
         let response = if body.is_end_stream() {
             response.await?
         } else {
@@ -190,13 +217,14 @@ impl Http2Lease {
                     // only an early response needs an independent writer. move
                     // the pinned future intact, including its flow-control wait.
                     let lease = self.clone();
-                    runtime::spawn(async move {
+                    let task = runtime::spawn(async move {
                         let _lease = lease;
                         match end {
                             Some(end) => timeout_at(end, upload).await?,
                             None => upload.await,
                         }
-                    }).detach();
+                    });
+                    writer = Some(Upload { task, grace: self.connection.upload_drain });
                     response
                 }
             }
@@ -206,6 +234,7 @@ impl Http2Lease {
         Ok(Exchange {
             response: Response::from_parts(head, body),
             tunnel: None,
+            upload: writer,
             deadline: end,
         })
     }

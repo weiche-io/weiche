@@ -208,6 +208,8 @@ pub struct ConnectionPool {
     pub max_streams: usize,
     /// maximum idle age before a connection expires.
     pub idle_timeout: Duration,
+    /// maximum time for the last upload bytes after an early response.
+    pub upload_drain: Duration,
     /// maximum HTTP connection buffer size for fresh handshakes.
     pub max_buffer: usize,
     /// HTTP/1 response head and trailer limits.
@@ -229,6 +231,7 @@ impl ConnectionPool {
             tcp: config.tcp,
             max_streams: config.http2_max_concurrent_streams as usize,
             idle_timeout: config.upstream_idle_timeout,
+            upload_drain: config.connection_drain_timeout,
             max_buffer: config.http_max_buffer,
             http1: h1::limits(config),
             budget: Rc::new(Budget::default()),

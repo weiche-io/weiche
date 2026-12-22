@@ -61,6 +61,11 @@ impl Exchange {
             None => write.await,
         }?;
         metric.finish(status);
+        // keep the writer owned across delivery, including an empty response.
+        // on any earlier error dropping the exchange cancels the upload.
+        if let Some(upload) = self.upload {
+            upload.finish(self.deadline).await;
+        }
         Ok(result)
     }
 }

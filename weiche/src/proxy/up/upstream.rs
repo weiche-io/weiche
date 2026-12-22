@@ -4,7 +4,7 @@ use super::{
     super::admission::Protocol,
     deadline::TimedBody,
     http1::Lease,
-    http2::Http2Lease,
+    http2::{Http2Lease, Upload},
     pool::{ConnectionPool, Endpoint, PooledBody},
     upgrade::{Tunnel, Upgrade},
 };
@@ -19,6 +19,8 @@ pub struct Exchange {
     pub response: Response<ResponseBody>,
     /// dedicated connection after a validated switching response.
     pub tunnel: Option<Tunnel>,
+    /// an early HTTP/2 response can still have a live request writer.
+    pub upload: Option<Upload>,
     /// absolute cutoff for streaming and flushing the response.
     pub deadline: Option<Instant>,
 }
@@ -29,7 +31,12 @@ impl Exchange {
         let body = Full::new(content.into());
         let mut response = Response::new(ResponseBody::Full(body));
         *response.status_mut() = status;
-        Self { response, tunnel: None, deadline: None }
+        Self {
+            response,
+            tunnel: None,
+            upload: None,
+            deadline: None,
+        }
     }
 }
 
@@ -117,6 +124,7 @@ impl Lease {
         Ok(Exchange {
             response: response.map(|body| ResponseBody::Http1(TimedBody::new(body, end))),
             tunnel,
+            upload: None,
             deadline: end,
         })
     }
