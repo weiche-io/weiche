@@ -3,7 +3,7 @@ use super::{
     super::ir::{
         GatewaySnapshot, Listener, SocketRoutes, StreamListener, TlsSocket, Transport,
     },
-    Compiled, GatewayStores, compile,
+    Compiled, Inputs, compile,
 };
 use kube::ResourceExt;
 use std::{
@@ -80,14 +80,14 @@ impl Plan {
     }
 
     /// group eligible routes by socket and listener hostname.
-    pub fn compile(&mut self, stores: &GatewayStores, bind: IpAddr) -> GatewaySnapshot {
+    pub fn compile(&mut self, inputs: &Inputs<'_>, bind: IpAddr) -> GatewaySnapshot {
         let gateway = &self.gateway;
         let uid = gateway.uid().unwrap_or_default();
         let mut snapshot = GatewaySnapshot::default();
         self.listeners.clear();
         for listener in &gateway.spec.listeners {
             let address = SocketAddr::new(bind, listener.port);
-            let mut result = compile(stores, gateway, listener);
+            let mut result = compile(inputs, gateway, listener);
             if result.accepted {
                 if matches!(listener.protocol.as_str(), "TCP" | "UDP") {
                     snapshot.streams.insert(

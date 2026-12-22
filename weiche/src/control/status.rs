@@ -1,7 +1,7 @@
 //! report gateway and route conditions for the applied worker revision.
 use super::{
-    super::ir::RefError, CONTROLLER_NAME, GatewayStores, compile::RouteReport,
-    service::Plan, tls::TlsError,
+    super::ir::RefError, CONTROLLER_NAME, Resources, compile::RouteReport, service::Plan,
+    tls::TlsError,
 };
 use k8s_openapi::NamespaceResourceScope;
 use kube::{
@@ -170,17 +170,17 @@ const FEATURES: &[&str] = &[
 /// patch only changed conditions, preserving their transition times.
 pub async fn update_status(
     client: &Client,
-    stores: &GatewayStores,
+    resources: &Resources,
     plans: &[Plan],
 ) -> anyhow::Result<()> {
-    for class in stores.gateway_classes.state() {
+    for class in &resources.gateway_classes {
         // gateway API requires status only for classes naming this controller.
         if class.spec.controller_name != CONTROLLER_NAME {
             continue;
         }
         patch_status(
             Api::all(client.clone()),
-            &*class,
+            class.as_ref(),
             class.status.as_ref(),
             |status| {
                 let accepted = class.spec.parameters_ref.is_none();
@@ -207,7 +207,7 @@ pub async fn update_status(
         })
         .await?;
     }
-    update_policies(client, stores, plans).await?;
+    update_policies(client, resources, plans).await?;
 
     let mut reports_by_uid = HashMap::<_, Vec<_>>::new();
     for report in plans.iter().flat_map(|p| &p.listeners).flat_map(|l| &l.reports) {
@@ -217,7 +217,7 @@ pub async fn update_status(
     /// publish parent conditions for each supported route kind.
     macro_rules! routes {
         ($($store:ident),+) => { $(
-            for route in stores.$store.state() {
+            for route in &resources.$store {
                 let r = route.as_ref();
                 let reports = reports_by_uid.get(&r.metadata.uid.as_deref())
                     .map_or(&[][..], Vec::as_slice);
@@ -374,7 +374,7 @@ fn gateway_status(plan: &Plan, status: &mut Value) {
 /// publish all gateway ancestors for a policy against a single observed resource version.
 async fn update_policies(
     client: &Client,
-    stores: &GatewayStores,
+    resources: &Resources,
     plans: &[Plan],
 ) -> anyhow::Result<()> {
     let mut reports = HashMap::<_, BTreeMap<_, _>>::new();
@@ -391,7 +391,7 @@ async fn update_policies(
             }
         }
     }
-    for policy in stores.tls_policies.state() {
+    for policy in &resources.tls_policies {
         let key = ObjectRef::from_obj(policy.as_ref());
         let reports = reports.remove(&key).unwrap_or_default();
         let p = policy.as_ref();

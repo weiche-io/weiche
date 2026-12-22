@@ -6,7 +6,7 @@ use super::{
         log,
         traffic::Config,
     },
-    GatewayStores,
+    GatewayStores, Resources,
     config::{ServiceType, Settings},
     hub::Hub,
     manifest::{Target, identity_name, requested_addresses},
@@ -121,16 +121,17 @@ pub async fn reconcile(
     settings: &Settings,
     applied: &mut Applied,
     plan: &mut Plan,
+    mut gateway: GatewaySnapshot,
     hub: &Hub<'_>,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
     plan.programmed = false;
     plan.addresses.clear();
-    let mut gateway = plan.compile(stores, settings.bind_address);
     let g = &plan.gateway;
     let ns = g.namespace().context("missing gateway namespace")?;
     let uid = g.uid().context("missing gateway uid")?;
     let name = g.name_any();
+    // observe live serving state separately from the fixed compiler inputs.
     let existing_service = stores
         .services
         .get(&ObjectRef::new(&name).within(&ns))
@@ -219,13 +220,11 @@ pub async fn reconcile(
     let service_uid = service.uid().context("missing service uid")?;
     let mut ready = false;
     let mut all_current = true;
-    for slice in stores.endpoint_slices.state() {
-        if slice.namespace().as_deref() != Some(&ns)
-            || slice.metadata.deletion_timestamp.is_some()
-            || !slice.owner_references().iter().any(|r| r.uid == service_uid)
-        {
-            continue;
-        }
+    for slice in stores.endpoint_slices.state_filter(|slice| {
+        slice.metadata.namespace.as_deref() == Some(&ns)
+            && slice.metadata.deletion_timestamp.is_none()
+            && slice.owner_references().iter().any(|r| r.uid == service_uid)
+    }) {
         for ep in slice.endpoints.iter().flatten() {
             let pod = ep.target_ref.as_ref().and_then(|r| r.uid.as_ref());
             // a service can still route to an endpoint with unspecified readiness.
@@ -277,13 +276,13 @@ async fn remove(
 /// remove this installation's resources for gateways that lost their class or eligibility.
 pub async fn retired(
     client: &Client,
-    stores: &GatewayStores,
+    resources: &Resources,
     settings: &Settings,
     plans: &[Plan],
     applied: &mut Applied,
 ) -> anyhow::Result<()> {
     let options = &settings.installation;
-    for identity in stores.identities.state() {
+    for identity in &resources.identities {
         let labels = identity.labels();
         let label = |key: &str| labels.get(key).map(String::as_str);
         if label("app.kubernetes.io/managed-by") != Some("weiche")
@@ -310,7 +309,7 @@ pub async fn retired(
             continue;
         }
         // kubernetes garbage-collects workloads for deleted gateways.
-        if !stores.gateways.state().iter().any(|g| {
+        if !resources.gateways.iter().any(|g| {
             g.uid().as_deref() == Some(&owner.uid)
                 && g.metadata.deletion_timestamp.is_none()
         }) {

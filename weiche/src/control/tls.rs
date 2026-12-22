@@ -1,11 +1,11 @@
-//! resolve listener certificates and Service TLS policies against the local stores.
+//! resolve listener certificates and Service TLS policies against the current compilation inputs.
 //! terminating HTTPS listeners use one kubernetes.io/tls Secret with tls.crt and tls.key.
 //! cross-namespace references require a ReferenceGrant from the Secret namespace.
 //! a BackendTLSPolicy selects a Service or named port, its SNI and peer identities, and either
 //! one ConfigMap containing ca.crt or the process's system trust store.
 use super::{
     super::ir::{BackendTls, Protocol, RefError, ServerTls, SubjectAltName},
-    GatewayStores,
+    Inputs,
 };
 use k8s_openapi::api::core::v1::Service;
 use kube::{ResourceExt, runtime::reflector::ObjectRef};
@@ -50,7 +50,7 @@ pub fn passthrough(listener: &GatewayListeners) -> bool {
 
 /// validate listener settings and resolve the single core certificate reference.
 pub fn listener_tls(
-    stores: &GatewayStores,
+    inputs: &Inputs<'_>,
     namespace: &str,
     listener: &GatewayListeners,
 ) -> Result<Option<Arc<ServerTls>>, TlsError> {
@@ -95,13 +95,13 @@ pub fn listener_tls(
     if !group.is_empty() || kind != "Secret" {
         return Err(invalid("certificate reference must name a core Secret"));
     }
-    if !stores.permits(namespace, "Gateway", target, kind, &reference.name) {
+    if !inputs.permits(namespace, "Gateway", target, kind, &reference.name) {
         return fail(
             "RefNotPermitted",
             "certificate reference requires a ReferenceGrant in the Secret namespace",
         );
     }
-    let secret = stores
+    let secret = inputs
         .secrets
         .get(&ObjectRef::new(&reference.name).within(target))
         .filter(|s| {
@@ -136,7 +136,7 @@ impl Policies {
     /// prefer an explicit port binding, then the oldest policy and lexical name.
     pub fn backend(
         &mut self,
-        stores: &GatewayStores,
+        inputs: &Inputs<'_>,
         namespace: &str,
         service: &Service,
         port: Option<&str>,
@@ -149,12 +149,8 @@ impl Policies {
             .and_then(|spec| spec.ports.as_deref())
             .unwrap_or_default();
         let mut candidates = Vec::new();
-        for policy in stores.tls_policies.state() {
-            if policy.metadata.namespace.as_deref() != Some(namespace)
-                || policy.metadata.deletion_timestamp.is_some()
-            {
-                continue;
-            }
+        let key = ObjectRef::from_obj(service);
+        for &policy in inputs.tls_policies.get(&key).into_iter().flatten() {
             let targets = policy.spec.target_refs.iter().filter(|target| {
                 target.group.is_empty() && target.kind == "Service" && target.name == name
             });
@@ -167,13 +163,13 @@ impl Policies {
                             "Service {namespace}/{name} has no port named {section}"
                         );
                         self.reports.insert(
-                            ObjectRef::from_obj(policy.as_ref()),
+                            ObjectRef::from_obj(policy),
                             Err(TlsError::new("TargetNotFound", message)),
                         );
                     }
                     continue;
                 }
-                candidates.push((target.section_name.is_none(), policy.clone()));
+                candidates.push((target.section_name.is_none(), policy));
                 break;
             }
         }
@@ -184,18 +180,16 @@ impl Policies {
             return Ok(None);
         };
         for (_, other) in others {
-            self.reports
-                .entry(ObjectRef::from_obj(other.as_ref()))
-                .or_insert_with(|| {
-                    Err(TlsError::new(
-                        "Conflicted",
-                        "another policy takes precedence on this Service port",
-                    ))
-                });
+            self.reports.entry(ObjectRef::from_obj(*other)).or_insert_with(|| {
+                Err(TlsError::new(
+                    "Conflicted",
+                    "another policy takes precedence on this Service port",
+                ))
+            });
         }
-        let key = ObjectRef::from_obj(policy.as_ref());
+        let key = ObjectRef::from_obj(*policy);
         let tls = self.configs.entry((key.clone(), protocol)).or_insert_with(|| {
-            policy_tls(stores, namespace, policy, protocol).map(Arc::new)
+            policy_tls(inputs, namespace, policy, protocol).map(Arc::new)
         });
         self.reports
             .insert(key, tls.as_ref().map(|_| ()).map_err(Clone::clone));
@@ -277,7 +271,7 @@ fn subject_alt_name(san: &San) -> Result<SubjectAltName, TlsError> {
 
 /// construct a verifier only from the trust source selected by the policy.
 fn policy_tls(
-    stores: &GatewayStores,
+    inputs: &Inputs<'_>,
     namespace: &str,
     policy: &BackendTlsPolicy,
     protocol: Protocol,
@@ -317,7 +311,7 @@ fn policy_tls(
                     format!("ConfigMap {namespace}/{}: {why}", reference.name),
                 )
             };
-            let map = stores
+            let map = inputs
                 .config_maps
                 .get(&ObjectRef::new(&reference.name).within(namespace))
                 .filter(|map| map.metadata.deletion_timestamp.is_none())

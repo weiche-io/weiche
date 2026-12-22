@@ -5,7 +5,7 @@ use super::super::{
     metrics::{self, ControlMetrics},
 };
 use super::{
-    GatewayStores, GatewayWatch,
+    GatewayStores, GatewayWatch, Inputs,
     authority::Authority,
     config::Settings,
     hub::Hub,
@@ -152,10 +152,12 @@ async fn reconcile(
             }
             refresh = tokio::time::Instant::now() + Duration::from_secs(15);
         }
+        let resources = stores.snapshot();
+        let inputs = Inputs::new(&resources);
         let mut plans = Vec::new();
         let mut retry = false;
-        for gateway in stores.gateways.state() {
-            if !stores.manages(&gateway) {
+        for gateway in &resources.gateways {
+            if !inputs.manages(gateway) {
                 continue;
             }
             let permitted = gateway
@@ -163,17 +165,19 @@ async fn reconcile(
                 .namespace
                 .as_deref()
                 .is_some_and(|ns| allowed.contains(ns));
-            let mut plan = Plan::new(gateway, permitted);
+            let mut plan = Plan::new(gateway.clone(), permitted);
             if !plan.eligible() {
                 plans.push(plan);
                 continue;
             }
+            let snapshot = plan.compile(&inputs, settings.bind_address);
             if let Err(error) = provision::reconcile(
                 client,
                 stores,
                 settings,
                 &mut applied,
                 &mut plan,
+                snapshot,
                 hub,
             )
             .await
@@ -193,6 +197,7 @@ async fn reconcile(
             // give lease renewal and watch delivery time during a large cached resync.
             tokio::task::yield_now().await;
         }
+        drop(inputs);
         let active = plans
             .iter()
             .filter(|p| p.eligible())
@@ -202,16 +207,17 @@ async fn reconcile(
             hub.retain(&active)?;
             previous = Some(active);
         }
-        if let Err(error) = update_status(client, stores, &plans).await {
+        if let Err(error) = update_status(client, &resources, &plans).await {
             log!(warn, "could not update gateway status", error = error.to_string());
             retry = true;
         }
         if let Err(error) =
-            provision::retired(client, stores, settings, &plans, &mut applied).await
+            provision::retired(client, &resources, settings, &plans, &mut applied).await
         {
             log!(warn, "could not retire gateway resources", error = error.to_string());
             retry = true;
         }
+        drop(resources);
         let accepted = plans.iter().filter(|p| p.accepted()).count();
         let programmed = plans.iter().filter(|p| p.programmed && p.accepted()).count();
         metrics.reconciled(!retry, plans.len(), accepted, programmed);

@@ -6,7 +6,7 @@ use super::super::ir::{
     hostname_matches,
 };
 use super::{
-    GatewayStores, ResolveError,
+    Inputs, ResolveError,
     resolve::HttpRule,
     tls::{Policies, TlsError, listener_tls, passthrough},
 };
@@ -67,11 +67,7 @@ pub struct Compiled {
 }
 
 /// bind resolved routes to the selected listener and assemble the next snapshot.
-pub fn compile(
-    stores: &GatewayStores,
-    gateway: &Gateway,
-    l: &GatewayListeners,
-) -> Compiled {
+pub fn compile(inputs: &Inputs<'_>, gateway: &Gateway, l: &GatewayListeners) -> Compiled {
     let namespace = gateway.namespace().unwrap_or_default();
     let kinds = l
         .allowed_routes
@@ -133,7 +129,7 @@ pub fn compile(
     } else if gateway.spec.tls.is_some() {
         result.message = "unsupported gateway-wide TLS options".into();
     } else {
-        match listener_tls(stores, &namespace, l) {
+        match listener_tls(inputs, &namespace, l) {
             Ok(tls) => {
                 result.accepted = true;
                 result.reason = "Accepted";
@@ -158,41 +154,23 @@ pub fn compile(
         });
     }
     let host = l.hostname.as_deref().unwrap_or_default().to_ascii_lowercase();
-    let binding = Binding { stores, listener: l, namespace: &namespace };
-    let name = gateway.name_any();
-    /// select references to this Gateway before evaluating listener matches.
-    macro_rules! gateway_parents {
-        ($route:ident) => {{
-            let source = $route.metadata.namespace.as_deref().unwrap_or_default();
-            let name = name.as_str();
-            let namespace = namespace.as_str();
-            $route.spec.parent_refs.iter().flatten().filter(move |p| {
-                p.group.as_deref().is_none_or(|g| g == "gateway.networking.k8s.io")
-                    && p.kind.as_deref().is_none_or(|k| k == "Gateway")
-                    && p.name == name
-                    && p.namespace.as_deref().unwrap_or(source) == namespace
-            })
-        }};
-    }
-    /// bridge the common parent fields of the five generated route schemas.
+    let binding = Binding { inputs, listener: l, namespace: &namespace };
+    let key = ObjectRef::from_obj(gateway);
+    /// evaluate only parents that name this gateway, in route precedence order.
     macro_rules! collect {
         ($store:ident, |$r:ident, $out:ident, $report:ident| $bind:expr, $unattached:expr) => {
-            let mut routes = stores.$store.state();
-            routes.retain(|route| gateway_parents!(route).next().is_some());
-            for $r in oldest_first(routes) {
-                for p in gateway_parents!($r) {
-                    let matches = p.section_name.as_deref().is_none_or(|n| n == l.name)
-                        && p.port.is_none_or(|port| port == l.port);
-                    let report = binding.attach(
-                        $r.as_ref(),
-                        p,
-                        matches,
-                        &mut result,
-                        |$out, $report| $bind,
-                        || $unattached,
-                    );
-                    result.reports.push(report);
-                }
+            for &($r, p) in inputs.$store.get(&key).into_iter().flatten() {
+                let matches = p.section_name.as_deref().is_none_or(|n| n == l.name)
+                    && p.port.is_none_or(|port| port == l.port);
+                let report = binding.attach(
+                    $r,
+                    p,
+                    matches,
+                    &mut result,
+                    |$out, $report| $bind,
+                    || $unattached,
+                );
+                result.reports.push(report);
             }
         };
     }
@@ -209,7 +187,7 @@ pub fn compile(
                         report,
                         r.spec.hostnames.as_deref(),
                         r.spec.rules.as_deref().unwrap_or_default(),
-                        |rule, policies| stores.$resolve(ns, rule, policies),
+                        |rule, policies| inputs.$resolve(ns, rule, policies),
                     )
                 },
                 None
@@ -220,20 +198,20 @@ pub fn compile(
     http!(grpc_routes, resolve_grpc);
     collect!(
         tcp_routes,
-        |r, out, report| out.bind_stream(None, report, || stores.resolve_tcp(&r)),
+        |r, out, report| out.bind_stream(None, report, || inputs.resolve_tcp(r)),
         None
     );
     collect!(
         tls_routes,
         |r, out, report| {
             let hosts = intersecting_hosts(&host, &r.spec.hostnames, report);
-            out.bind_stream(Some(hosts), report, || stores.resolve_tls(&r))
+            out.bind_stream(Some(hosts), report, || inputs.resolve_tls(r))
         },
-        stores.tls_ref_error(&r)
+        inputs.tls_ref_error(r)
     );
     collect!(
         udp_routes,
-        |r, out, report| out.bind_stream(None, report, || stores.resolve_udp(&r)),
+        |r, out, report| out.bind_stream(None, report, || inputs.resolve_udp(r)),
         None
     );
     result
@@ -242,7 +220,7 @@ pub fn compile(
 /// listener context shared by parent matching and route attachment.
 struct Binding<'a> {
     /// caches used for namespace grants and backend lookups.
-    stores: &'a GatewayStores,
+    inputs: &'a Inputs<'a>,
     /// namespace of the selected gateway.
     namespace: &'a str,
     /// listener receiving routes from permitted namespaces.
@@ -393,7 +371,7 @@ impl Binding<'_> {
         if !matches {
             report.reject("NoMatchingParent", "listener does not match parentRef");
         } else if !result.supported_kinds.contains(&R::kind(&()).as_ref())
-            || !allows_route(self.stores, self.listener, self.namespace, source)
+            || !allows_route(self.inputs, self.listener, self.namespace, source)
         {
             report.reject(
                 "NotAllowedByListeners",
@@ -409,17 +387,9 @@ impl Binding<'_> {
     }
 }
 
-/// resolve timestamp ties by namespace and name before attaching routes.
-fn oldest_first<R: Resource>(mut routes: Vec<Arc<R>>) -> Vec<Arc<R>> {
-    routes.sort_by_key(|r| {
-        (r.meta().creation_timestamp.clone(), r.namespace(), r.name_any())
-    });
-    routes
-}
-
 /// check listener namespace policy against the route namespace.
 fn allows_route(
-    stores: &GatewayStores,
+    inputs: &Inputs<'_>,
     l: &GatewayListeners,
     namespace: &str,
     source: &str,
@@ -431,7 +401,7 @@ fn allows_route(
             let Some(selector) = policy.and_then(|n| n.selector.as_ref()) else {
                 return false;
             };
-            let Some(ns) = stores.namespaces.get(&ObjectRef::new(source)) else {
+            let Some(ns) = inputs.namespaces.get(&ObjectRef::new(source)) else {
                 return false;
             };
             let labels = ns.labels();

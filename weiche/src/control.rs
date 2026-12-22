@@ -4,6 +4,7 @@ mod compile;
 mod config;
 mod filters;
 mod hub;
+mod inputs;
 mod manifest;
 mod provision;
 mod reconcile;
@@ -15,6 +16,7 @@ mod tls;
 use super::log;
 pub use compile::{Compiled, compile};
 pub use config::ProxySettings;
+use inputs::Inputs;
 pub use reconcile::run;
 pub use resolve::ResolveError;
 
@@ -36,7 +38,7 @@ use kube::{
     },
 };
 use serde::de::DeserializeOwned;
-use std::{fmt::Debug, future::ready};
+use std::{fmt::Debug, future::ready, sync::Arc};
 use tokio::sync::watch;
 use weiche_gtwapi::v1::{
     backendtlspolicies::BackendTlsPolicy, gatewayclasses::GatewayClass,
@@ -57,7 +59,17 @@ macro_rules! stores {
             $(#[doc = $doc] pub $field: Store<$kind>,)+
         }
 
+        /// same object versions for every compiler lookup and optimistic status patch.
+        pub struct Resources {
+            $(#[doc = $doc] pub $field: Vec<Arc<$kind>>,)+
+        }
+
         impl GatewayStores {
+            /// capture without yielding to the reflector task or retaining store locks.
+            pub fn snapshot(&self) -> Resources {
+                Resources { $($field: self.$field.state(),)+ }
+            }
+
             /// wait for every reflector to publish its initial list.
             pub async fn wait_until_ready(&self) -> anyhow::Result<()> {
                 tokio::try_join!($(self.$field.wait_until_ready()),+)?;
@@ -112,7 +124,7 @@ stores! {
     endpoint_slices: EndpointSlice,
 }
 
-/// maintains resource caches shared by controller and proxy reconciliation.
+/// maintains the live resource caches used at the beginning of each pass.
 /// uses reflectors directly because these watches have no per-object reconcile.
 pub struct GatewayWatch {
     /// resource stores shared with the compiler.
@@ -189,7 +201,7 @@ where
     reader
 }
 
-impl GatewayStores {
+impl Inputs<'_> {
     /// check whether the gateway references a live class that weiche can serve.
     pub fn manages(&self, gateway: &Gateway) -> bool {
         gateway.metadata.deletion_timestamp.is_none()
@@ -213,19 +225,16 @@ impl GatewayStores {
         name: &str,
     ) -> bool {
         from == target
-            || self.grants.state().iter().any(|grant| {
-                grant.metadata.namespace.as_deref() == Some(target)
-                    && grant.metadata.deletion_timestamp.is_none()
-                    && grant.spec.from.iter().any(|r| {
-                        r.group == "gateway.networking.k8s.io"
-                            && r.kind == source_kind
-                            && r.namespace == from
-                    })
-                    && grant.spec.to.iter().any(|r| {
-                        r.group.is_empty()
-                            && r.kind == kind
-                            && r.name.as_deref().is_none_or(|n| n == name)
-                    })
+            || self.grants.get(target).into_iter().flatten().any(|grant| {
+                grant.spec.from.iter().any(|r| {
+                    r.group == "gateway.networking.k8s.io"
+                        && r.kind == source_kind
+                        && r.namespace == from
+                }) && grant.spec.to.iter().any(|r| {
+                    r.group.is_empty()
+                        && r.kind == kind
+                        && r.name.as_deref().is_none_or(|n| n == name)
+                })
             })
     }
 }

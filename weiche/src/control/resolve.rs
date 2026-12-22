@@ -1,14 +1,14 @@
-//! translate watched route resources against the controller's local stores.
+//! translate watched route resources against the current compilation inputs.
 use super::{
     super::ir::{
         Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Protocol, RefError,
         Retry, RouteAction, StreamRoute, Timeouts, Transport, ValueMatch,
     },
-    GatewayStores, filters,
+    Inputs, filters,
     tls::Policies,
 };
 use k8s_openapi::api::core::v1::{Service, ServicePort};
-use kube::{ResourceExt, runtime::reflector::ObjectRef};
+use kube::runtime::reflector::ObjectRef;
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
@@ -87,7 +87,7 @@ macro_rules! service_ref {
     };
 }
 
-impl GatewayStores {
+impl Inputs<'_> {
     /// resolve one rule independently so a bad filter cannot detach sibling rules.
     pub fn resolve_http(
         &self,
@@ -355,13 +355,13 @@ impl RefError {
 
 /// resolve a Service backend into a validated cluster or a Gateway API status reason.
 fn resolve_backend(
-    stores: &GatewayStores,
+    inputs: &Inputs<'_>,
     policies: &mut Policies,
     namespace: &str,
     source: &str,
     reference: ServiceRef<'_>,
 ) -> Result<ClusterSpec, RefError> {
-    let (service, port) = reference.resolve(stores, namespace, source, Transport::Tcp)?;
+    let (service, port) = reference.resolve(inputs, namespace, source, Transport::Tcp)?;
     let target = reference.namespace;
     let grpc = source == "GRPCRoute";
     let app = port.app_protocol.as_deref();
@@ -372,7 +372,7 @@ fn resolve_backend(
         Protocol::Http1
     };
     // record the policy's ancestor even when the port protocol is unsupported.
-    let tls = policies.backend(stores, target, &service, port.name.as_deref(), protocol);
+    let tls = policies.backend(inputs, target, service, port.name.as_deref(), protocol);
     let requires_tls = match app {
         None | Some("kubernetes.io/http") => None,
         Some(name) if name.eq_ignore_ascii_case("http") => None,
@@ -386,29 +386,30 @@ fn resolve_backend(
     if requires_tls.is_some_and(|required| required != tls.is_some()) {
         return Err(RefError::UnsupportedProtocol);
     }
-    let endpoints = reference.endpoints(stores, &port, Transport::Tcp);
+    let endpoints = reference.endpoints(inputs, port, Transport::Tcp);
     Ok(ClusterSpec { endpoints, protocol, tls })
 }
 
 impl ServiceRef<'_> {
     /// check the grant and locate the requested Service port.
-    fn resolve(
+    fn resolve<'a>(
         &self,
-        stores: &GatewayStores,
+        inputs: &Inputs<'a>,
         namespace: &str,
         source: &str,
         transport: Transport,
-    ) -> Result<(Arc<Service>, ServicePort), RefError> {
+    ) -> Result<(&'a Service, &'a ServicePort), RefError> {
         if !self.service {
             return Err(RefError::InvalidKind);
         }
-        if !stores.permits(namespace, source, self.namespace, "Service", self.name) {
+        if !inputs.permits(namespace, source, self.namespace, "Service", self.name) {
             return Err(RefError::RefNotPermitted);
         }
         let num = self.port.ok_or(RefError::BackendNotFound)?;
-        let service = stores
+        let service = inputs
             .services
             .get(&ObjectRef::new(self.name).within(self.namespace))
+            .copied()
             .filter(|s| s.metadata.deletion_timestamp.is_none())
             .ok_or(RefError::BackendNotFound)?;
         let port = service
@@ -421,27 +422,19 @@ impl ServiceRef<'_> {
                         && p.protocol.as_deref().unwrap_or("TCP") == transport.protocol()
                 })
             })
-            .cloned()
             .ok_or(RefError::BackendNotFound)?;
         Ok((service, port))
     }
     /// collect only ready endpoints for the selected Service port and transport.
     fn endpoints(
         &self,
-        stores: &GatewayStores,
+        inputs: &Inputs<'_>,
         port: &ServicePort,
         transport: Transport,
     ) -> Vec<SocketAddr> {
         let mut endpoints = vec![];
-        for slice in stores.endpoint_slices.state() {
-            if slice.namespace().as_deref() != Some(self.namespace)
-                || slice.metadata.deletion_timestamp.is_some()
-                || slice.labels().get("kubernetes.io/service-name").map(String::as_str)
-                    != Some(self.name)
-                || !matches!(slice.address_type.as_str(), "IPv4" | "IPv6")
-            {
-                continue;
-            }
+        let key = ObjectRef::new(self.name).within(self.namespace);
+        for slice in inputs.endpoint_slices.get(&key).into_iter().flatten() {
             for slice_port in slice.ports.iter().flatten().filter(|candidate| {
                 candidate.name.as_deref().unwrap_or("")
                     == port.name.as_deref().unwrap_or("")
@@ -488,7 +481,7 @@ macro_rules! stream_resolver {
                     let reference = service_ref!(r, namespace);
                     let target = reference
                         .resolve(self, namespace, &kind, $transport)
-                        .map(|(_, port)| reference.endpoints(self, &port, $transport));
+                        .map(|(_, port)| reference.endpoints(self, port, $transport));
                     (reference.weight, target)
                 })
                 .collect();
@@ -497,7 +490,7 @@ macro_rules! stream_resolver {
     };
 }
 
-impl GatewayStores {
+impl Inputs<'_> {
     stream_resolver!(resolve_tcp, TcpRoute, Transport::Tcp);
     stream_resolver!(resolve_tls, TlsRoute, Transport::Tcp);
     stream_resolver!(resolve_udp, UdpRoute, Transport::Udp);
