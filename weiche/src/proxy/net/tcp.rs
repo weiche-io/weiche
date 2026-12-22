@@ -15,10 +15,11 @@ use super::super::{
 };
 pub use super::listen_tcp as listen;
 use bytes::{Bytes, BytesMut};
-use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
+use futures::FutureExt;
 use rustls::pki_types::DnsName;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use stellio::{
+    TaskGroup, TaskSpawner,
     net::{TcpListener, TcpStream},
     time,
 };
@@ -71,22 +72,19 @@ pub fn serve<T: 'static>(
     let protocol_enabled = worker.proxy_protocol.clone();
     let directory = worker.group.steering.clone();
     let id = worker.id;
+    let retiring = worker.retiring.clone();
     Ok(async move {
-        let mut connections = FuturesUnordered::new();
+        let connections = TaskGroup::new();
         let forward = Rc::new(forward);
-        let result = accept(
-            &admission,
-            socket,
-            &mut routes,
-            &mut connections,
-            |(client, peer), routes, permit, tasks| {
+        let result =
+            accept(&admission, socket, &mut routes, |(client, peer), routes, permit| {
                 let routes = routes.clone();
                 let config = config.clone();
                 let forward = forward.clone();
                 let enabled = protocol_enabled.get();
                 let directory = directory.clone();
                 let accepted = std::time::Instant::now();
-                tasks.push(stellio::spawn(async move {
+                connections.spawn(async move {
                     let Ok(_) =
                         client_addr(&client, peer, enabled, first_byte_timeout).await
                     else {
@@ -101,27 +99,32 @@ pub fn serve<T: 'static>(
                             error = error.to_string()
                         );
                     }
-                }));
-            },
-        )
-        .await;
-        // dropping the remaining task handles after the deadline cancels
-        // handshakes and relays, releasing their global admission permits.
-        let drain = async move {
-            let _ = time::timeout(config.connection_drain_timeout, async {
-                while connections.next().await.is_some() {}
+                });
             })
             .await;
-        };
-        // a failed socket must be replaced before its last relay finishes.
-        if result.is_err() {
-            stellio::spawn(drain).detach();
-        } else {
-            drain.await;
-        }
-        result
+        drain(result, connections, &retiring, config.connection_drain_timeout).await
     }
     .boxed_local())
+}
+
+/// return accept failures immediately for rebind. the worker still owns
+/// the remaining connections and cancels them if its own budget runs out.
+pub async fn drain(
+    result: io::Result<()>,
+    connections: TaskGroup,
+    retiring: &TaskSpawner,
+    grace: Duration,
+) -> io::Result<()> {
+    let end = std::time::Instant::now() + grace;
+    let wait = async move {
+        let _ = time::timeout_at(end, connections.join()).await;
+    };
+    if result.is_err() {
+        retiring.spawn(wait);
+    } else {
+        wait.await;
+    }
+    result
 }
 
 /// linux may surface a pending connection's network error from accept(2).
@@ -145,12 +148,11 @@ fn peer_error(error: &io::Error) -> bool {
 
 /// own the socket only while accepting. a retired listener must leave the
 /// reuseport group before the caller drains its established connections.
-pub async fn accept<T, S: Stream + Unpin>(
+pub async fn accept<T>(
     admission: &Arc<Admission>,
     listener: TcpListener,
     routes: &mut watch::Receiver<T>,
-    tasks: &mut S,
-    mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit, &mut S),
+    mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit),
 ) -> io::Result<()> {
     let mut accepting = std::pin::pin!(listener.accept());
     let mut accepted = 0;
@@ -161,15 +163,13 @@ pub async fn accept<T, S: Stream + Unpin>(
                 if changed.is_err() { return Ok(()) }
                 continue;
             }
-            // both task streams have an exact size, including the empty HTTP queue.
-            Some(_) = tasks.next(), if tasks.size_hint().1 != Some(0) => continue,
             result = &mut accepting => result,
         };
         accepting.set(listener.accept());
         match result {
             Ok(pair) => {
                 if let Some(permit) = admission.acquire() {
-                    admit(pair, routes, permit, tasks);
+                    admit(pair, routes, permit);
                 }
             }
             // count failed peers against the same fairness budget as new connections.

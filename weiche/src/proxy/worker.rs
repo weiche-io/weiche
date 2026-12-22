@@ -67,6 +67,8 @@ pub struct Worker {
     pub admission: Arc<Admission>,
     /// datagram reservations and status reports for the group.
     pub group: Arc<ListenerGroup>,
+    /// failed bindings can drain while a replacement starts immediately.
+    pub retiring: stellio::TaskSpawner,
     /// worker-local HTTP service shared by TCP and QUIC listeners.
     pub server: Server,
 }
@@ -352,7 +354,9 @@ pub async fn run(
     let snapshot = config.borrow_and_update().clone();
     let service = ProxyService::new(snapshot, &runtime, metrics);
     let server = Server::new(service, &runtime);
+    let retiring = stellio::TaskGroup::new();
     let worker = Rc::new(Worker {
+        retiring: retiring.spawner(),
         id,
         runtime,
         proxy_protocol: Rc::default(),
@@ -385,6 +389,7 @@ pub async fn run(
     }
     let end = std::time::Instant::now() + drain;
     let _ = stellio::time::timeout_at(end, listeners.drain(&worker)).await;
+    let _ = stellio::time::timeout_at(end, retiring.join()).await;
     worker.server.service.close();
     // remote admissions have their own source worker enforcing cancellation.
     let _ = stellio::time::timeout_at(end, incoming).await;

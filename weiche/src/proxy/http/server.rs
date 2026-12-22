@@ -5,13 +5,12 @@ use super::super::{
     config::RuntimeConfig,
     io::{AcceptedTls, Io, TlsIo},
     net::tcp,
-    stop_on_exit,
     tls::ServerTls,
     worker::{HttpListener, Task, Worker},
 };
 use super::router::{Hosts, Router};
 use super::{ProxyService, RequestBody, access::Access, h1, h2, wire::continue_response};
-use asyncband::shutdown::{self, ShutdownGuard};
+use asyncband::shutdown::{self, ShutdownWatch};
 use futures::{
     FutureExt, StreamExt, TryFutureExt,
     future::{Fuse, FusedFuture},
@@ -110,30 +109,34 @@ impl Worker {
         let http = HttpListener { binding: binding.clone(), certs };
         let worker = self.clone();
         let task = async move {
-            let (stop, connections) = shutdown::new();
-            // a failed accept must also stop detached connections and tunnels.
-            let _on_exit = stop_on_exit(stop.clone());
-            tcp::accept(
+            let (stop, guard) = shutdown::new();
+            let guard = guard.into_watch();
+            let connections = runtime::TaskGroup::new();
+            let result = tcp::accept(
                 &worker.admission,
                 socket,
                 &mut rx,
-                &mut stream::empty::<()>(),
-                |accepted, certs, permit, _| {
+                |accepted, certs, permit| {
                     let connection = worker.clone().serve(
                         binding.clone(),
                         certs.borrow().clone(),
                         accepted,
                         worker.proxy_protocol.get(),
                         permit,
-                        connections.clone(),
+                        guard.clone(),
                     );
-                    runtime::spawn(connection).detach();
+                    connections.spawn(connection);
                 },
             )
-            .await?;
-            drop(connections);
-            let _ = timeout(worker.runtime.worker_drain_timeout, stop).await;
-            Ok(())
+            .await;
+            stop.request_shutdown();
+            tcp::drain(
+                result,
+                connections,
+                &worker.retiring,
+                worker.runtime.worker_drain_timeout,
+            )
+            .await
         };
         Ok((http, task.boxed_local()))
     }
@@ -146,7 +149,7 @@ impl Worker {
         (stream, peer): (TcpStream, SocketAddr),
         proxy_protocol: bool,
         permit: Permit,
-        guard: ShutdownGuard,
+        guard: ShutdownWatch,
     ) {
         if guard.is_shutdown_requested() {
             return;
@@ -394,8 +397,8 @@ struct Owner {
     tls_listener: Option<String>,
     /// keep the downstream capacity reserved through tunnel EOF.
     _permit: Permit,
-    /// keep the listener draining through the entire exchange or tunnel.
-    guard: ShutdownGuard,
+    /// observe shutdown while the listener owns the connection task.
+    guard: ShutdownWatch,
     /// grace period for a tunnel that is still transferring bytes.
     drain: Duration,
     /// protocol detection and initial request share this deadline.

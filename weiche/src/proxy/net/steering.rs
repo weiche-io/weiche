@@ -6,7 +6,6 @@ use super::super::{
 };
 use asyncband::shutdown::ShutdownWatch;
 use bytes::Bytes;
-use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
     io,
     net::{self, SocketAddr},
@@ -147,7 +146,7 @@ impl Directory {
         let mut rx = lane.rx.lock().unwrap().take().expect("one receiver per worker");
         lane.handle.get_or_init(Handle::current);
         stellio::spawn(async move {
-            let mut running = FuturesUnordered::new();
+            let running = stellio::TaskGroup::new();
             let stop = stop.shutdown_requested();
             tokio::pin!(stop);
             let mut closing = false;
@@ -158,14 +157,13 @@ impl Directory {
                         closing = true;
                         rx.close();
                     }
-                    Some(_) = running.next(), if !running.is_empty() => {}
                     job = rx.recv() => match job {
-                        Some(job) => running.push(stellio::spawn(job.serve())),
+                        Some(job) => running.spawn(job.serve()),
                         None => break,
                     }
                 }
             }
-            while running.next().await.is_some() {}
+            running.join().await;
         })
     }
 
