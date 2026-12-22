@@ -2266,7 +2266,7 @@ dependencies = [
 [[package]]
 name = "stellio"
 version = "0.1.0"
-source = "git+https://github.com/weiche-io/stellio.git?rev=f338df19b06ff731efdc0964e130e692fda4ba1f#f338df19b06ff731efdc0964e130e692fda4ba1f"
+source = "git+https://github.com/weiche-io/stellio.git?rev=e2ec4440527ef84661ef4ae2a5ea96146bf9a024#e2ec4440527ef84661ef4ae2a5ea96146bf9a024"
 dependencies = [
  "asyncband",
  "bytes",
