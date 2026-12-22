@@ -53,6 +53,8 @@ impl Exchange {
         if let Some(access) = access {
             access.responded(status);
         }
+        // one timer owns the full write. a blocked transport must drop the
+        // response and its upstream lease even if it never polls a body frame.
         let write = send(self.response);
         let result = match self.deadline {
             Some(end) => stellio::time::timeout_at(end, write).await?,

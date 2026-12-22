@@ -2,14 +2,12 @@
 use http_body::{Body, Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
     io,
     pin::Pin,
-    rc::Rc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use stellio::{self as runtime, time::sleep_until};
+use stellio as runtime;
 
 /// independent request and per-attempt budgets, with zero disabling a budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,48 +75,28 @@ impl Deadlines {
     }
 }
 
-/// an HTTP body with optional cancellation independent of transport flow control.
-pub enum TimedBody<B, G = ()> {
-    /// original body and its lifetime guard without an active deadline.
-    Direct(
-        /// directly polled transport body.
-        B,
-        /// reservation released with the body.
-        G,
-    ),
-    /// allow the worker to release a stalled upload or pool lease at its deadline.
-    Limited {
-        /// transport body, taken by the timer even when the consumer stops polling.
-        body: Rc<RefCell<Option<(B, G)>>>,
-        /// absolute limit used when a frame and its timer become ready together.
-        end: Instant,
-        /// cancellable task that wakes the consumer on expiry.
-        alarm: runtime::Task<()>,
-    },
-    /// final data, trailers, EOF or an error have been delivered.
-    Done,
+/// the exchange timer covers the entire downstream write, including periods
+/// when flow control prevents polling the body. check the same deadline here
+/// before yielding a frame because timeout_at polls the write first.
+pub struct TimedBody<B, G = ()> {
+    /// release both the reader and its lease on completion or cancellation.
+    active: Option<(B, G)>,
+    /// absolute request or backend deadline, if configured.
+    end: Option<Instant>,
 }
 
-impl<B: Body + 'static> TimedBody<B> {
-    /// arm the worker timer only for live bodies with a finite budget.
+impl<B: Body> TimedBody<B> {
+    /// wrap an HTTP/1 body that owns its connection lease.
     pub fn new(body: B, deadline: Option<Instant>) -> Self {
         Self::guarded(body, (), deadline)
     }
 }
 
-impl<B: Body + 'static, G: 'static> TimedBody<B, G> {
-    /// keep the guard with the body through completion, cancellation or an undispatched retry.
+impl<B: Body, G> TimedBody<B, G> {
+    /// HTTP/2 retains a separate stream lease until the final frame.
     pub fn guarded(body: B, guard: G, deadline: Option<Instant>) -> Self {
-        let Some(end) = deadline.filter(|_| !body.is_end_stream()) else {
-            return Self::Direct(body, guard);
-        };
-        let body = Rc::new(RefCell::new(Some((body, guard))));
-        let pending = body.clone();
-        let alarm = runtime::spawn(async move {
-            sleep_until(end).await;
-            pending.borrow_mut().take();
-        });
-        Self::Limited { body, end, alarm }
+        let end = deadline.filter(|_| !body.is_end_stream());
+        Self { active: Some((body, guard)), end }
     }
 }
 
@@ -130,59 +108,34 @@ where
     type Data = B::Data;
     type Error = io::Error;
 
-    /// enforce the deadline before delivering the next data or trailer frame.
+    /// a late frame must not win a tie with the deadline.
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<B::Data>, io::Error>>> {
-        let frame = match &mut *self {
-            Self::Done => return Poll::Ready(None),
-            Self::Direct(body, _) => Pin::new(body).poll_frame(cx),
-            Self::Limited { body, end, alarm } => {
-                if Instant::now() >= *end || Pin::new(alarm).poll(cx).is_ready() {
-                    *self = Self::Done;
-                    return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
-                }
-                let mut active = body.borrow_mut();
-                let (inner, _) =
-                    active.as_mut().expect("timer is pending on this worker");
-                let frame = Pin::new(&mut *inner).poll_frame(cx);
-                let finished = match &frame {
-                    Poll::Ready(Some(Ok(f))) => f.is_trailers() || inner.is_end_stream(),
-                    Poll::Ready(_) => true,
-                    Poll::Pending => false,
-                };
-                drop(active);
-                if finished {
-                    *self = Self::Done;
-                }
-                frame
-            }
-        };
-        frame.map(|frame| frame.map(|r| r.map_err(io::Error::other)))
+        let this = self.get_mut();
+        let Some((body, _)) = &mut this.active else { return Poll::Ready(None) };
+        if this.end.is_some_and(|end| Instant::now() >= end) {
+            this.active = None;
+            return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
+        }
+        let frame = std::task::ready!(Pin::new(&mut *body).poll_frame(cx));
+        // trailers, EOF and errors are terminal even without another body poll.
+        if !matches!(&frame, Some(Ok(f)) if !f.is_trailers() && !body.is_end_stream()) {
+            this.active = None;
+        }
+        Poll::Ready(frame.map(|r| r.map_err(io::Error::other)))
     }
 
     /// report completion from the current storage state.
     fn is_end_stream(&self) -> bool {
-        match self {
-            Self::Done => true,
-            Self::Direct(body, _) => body.is_end_stream(),
-            Self::Limited { body, .. } => {
-                body.borrow().as_ref().is_some_and(|(body, _)| body.is_end_stream())
-            }
-        }
+        self.active.as_ref().is_none_or(|(body, _)| body.is_end_stream())
     }
 
     /// forward the available body's size estimate.
     fn size_hint(&self) -> SizeHint {
-        match self {
-            Self::Done => SizeHint::with_exact(0),
-            Self::Direct(body, _) => body.size_hint(),
-            Self::Limited { body, .. } => body
-                .borrow()
-                .as_ref()
-                .map(|(body, _)| body.size_hint())
-                .unwrap_or_default(),
-        }
+        self.active
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), |(body, _)| body.size_hint())
     }
 }
