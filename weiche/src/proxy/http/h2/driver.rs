@@ -6,27 +6,43 @@ use http_kit_h2::{
     Error,
     proto::{ProtoConn, ProtoEvent, Side},
 };
-use std::{future::pending, rc::Rc, time::Instant};
+use std::{
+    future::{pending, poll_fn},
+    io,
+    rc::Rc,
+    task::Poll,
+    time::Instant,
+};
 use stellio::time::sleep_until;
-use tokio::io::{AsyncReadExt, ReadHalf, WriteHalf, split};
+
+/// a completed write releases codec credit. a zero receive signals peer EOF.
+enum Progress {
+    /// the entire output batch reached the transport.
+    Flushed,
+    /// bytes appended to the input window.
+    Received(usize),
+}
 
 /// keep partial reads and writes across polls of individual requests.
 pub struct Driver<S: Side> {
+    /// protocol state shared with the live streams.
     pub connection: Rc<Connection<S>>,
-    reader: ReadHalf<Io>,
-    writer: WriteHalf<Io>,
+    /// one connection drives both directions and all TLS record output.
+    io: Io,
+    /// unconsumed frame bytes.
     input: BytesMut,
+    /// current write, independent of newly staged frames.
     output: Batch,
+    /// result to publish after flushing final control frames.
     terminal: Option<Result<(), Error>>,
 }
 
 impl<S: Side> Driver<S> {
+    /// attach the codec to the transport on this worker.
     pub fn new(io: Io, proto: ProtoConn<S>, limit: usize) -> Self {
-        let (reader, writer) = split(io);
         Self {
             connection: Rc::new(Connection::new(proto, limit)),
-            reader,
-            writer,
+            io,
             input: BytesMut::new(),
             output: Batch::default(),
             terminal: None,
@@ -67,20 +83,11 @@ impl<S: Side> Driver<S> {
                 return result.map(|()| None);
             }
             let read = self.terminal.is_none() && !conn.output.borrow().full();
-            // DATA slices can retain the backing allocation. without reserving
-            // a fresh read window BytesMut can fall back to 64-byte reads.
-            if read {
-                self.input.reserve(16 * 1024);
-            }
             let deadline = conn.proto.borrow().next_deadline();
             // TLS flush and TCP writes can stall while the peer awaits a read.
             // keep both directions live, including the protocol clock.
             tokio::select! {
                 biased;
-                result = self.output.write(&mut self.writer), if !self.output.is_empty() => {
-                    result?;
-                    conn.flushed();
-                }
                 _ = async {
                     match deadline {
                         Some(end) => sleep_until(end).await,
@@ -91,11 +98,21 @@ impl<S: Side> Driver<S> {
                         self.terminal = Some(Err(error));
                     }
                 }
-                result = self.reader.read_buf(&mut self.input), if read => {
-                    if result? == 0 {
-                        self.terminal = Some(conn.proto.borrow_mut().on_eof(self.input.is_empty()));
+                result = poll_fn(|cx| {
+                    if !self.output.is_empty()
+                        && let Poll::Ready(result) = self.output.poll_write(cx, &mut self.io)
+                    {
+                        return Poll::Ready(result.map(|()| Progress::Flushed));
                     }
-                }
+                    if read {
+                        return self.io.receive(cx, &mut self.input, 16 * 1024).map_ok(Progress::Received);
+                    }
+                    Poll::<io::Result<Progress>>::Pending
+                }) => match result? {
+                    Progress::Flushed => conn.flushed(),
+                    Progress::Received(0) => self.terminal = Some(conn.proto.borrow_mut().on_eof(self.input.is_empty())),
+                    Progress::Received(_) => {}
+                },
                 _ = conn.dirty.notified() => {}
             }
         }
