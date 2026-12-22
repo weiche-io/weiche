@@ -5,6 +5,7 @@ use super::super::{
     config::TcpConfig,
 };
 use asyncband::shutdown::ShutdownWatch;
+use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
     io,
@@ -52,7 +53,7 @@ struct Transfer {
     /// immutable socket options captured at accept.
     tcp: TcpConfig,
     /// downstream handshake prefix, replayed exactly once.
-    prefix: Vec<u8>,
+    prefix: Bytes,
     /// account for a dropped handoff even before it is polled.
     activity: Activity,
 }
@@ -75,14 +76,15 @@ impl Transfer {
             self.activity.adopted();
             client.set_nodelay(self.tcp.nodelay)?;
             let session = self.relay_permit.bind(client)?;
-            let session = stellio::time::timeout(
-                self.tcp.connect_timeout,
-                session.connect(self.target),
-            )
-            .await??;
+            let deadline = Instant::now() + self.tcp.connect_timeout;
+            let session =
+                stellio::time::timeout_at(deadline, session.connect(self.target))
+                    .await??;
             session.upstream().set_nodelay(self.tcp.nodelay)?;
             self.activity.stage = "prefix";
-            let session = session.write_prefix(&self.prefix).await?;
+            let session =
+                stellio::time::timeout_at(deadline, session.write_prefix(self.prefix))
+                    .await??;
             self.activity.stage = "relay";
             self.activity.relay(session.relay()?).await
         }
@@ -207,9 +209,11 @@ impl Ingress {
         client: TcpStream,
         target: SocketAddr,
         tcp: TcpConfig,
-        prefix: Vec<u8>,
+        prefix: Bytes,
         trace: Flow,
     ) -> io::Result<()> {
+        // a cancelled PROXY probe must retire before a relay can own the fd.
+        client.settle().await?;
         let dir = &self.directory;
         let Some(reservation) = dir.reserve(self.id) else {
             Steering::rejected();

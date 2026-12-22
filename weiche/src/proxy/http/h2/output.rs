@@ -43,7 +43,7 @@ impl Output {
 
     pub fn begin(&mut self, batch: &mut Batch) {
         if !self.writing && !self.pending.is_empty() {
-            mem::swap(&mut self.pending, &mut batch.parts);
+            mem::swap(&mut self.pending, batch.parts());
             self.bytes = 0;
             self.writing = true;
         }

@@ -14,6 +14,7 @@ use super::super::{
     worker::{Task, Worker},
 };
 pub use super::listen_tcp as listen;
+use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use rustls::pki_types::DnsName;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
@@ -193,7 +194,7 @@ pub async fn forward(
 ) -> io::Result<()> {
     let Some(address) = routes.borrow().select() else { return Ok(()) };
     ingress
-        .relay(client, address, config.tcp, Vec::new(), Flow::open(Protocol::Tcp))
+        .relay(client, address, config.tcp, Bytes::new(), Flow::open(Protocol::Tcp))
         .await
 }
 
@@ -231,52 +232,66 @@ pub async fn passthrough(
 /// upstream replay must not count these bytes a second time.
 async fn read_prefix(
     reader: &TcpStream,
-    mut buf: &mut [u8],
+    mut wire: BytesMut,
+    end: usize,
     trace: &Flow,
-) -> io::Result<()> {
-    while !buf.is_empty() {
-        let n = reader.read(buf).await?;
+) -> io::Result<BytesMut> {
+    wire.reserve(end - wire.len());
+    while wire.len() < end {
+        let remaining = end - wire.len();
+        let n;
+        (wire, n) = reader.recv_limit(wire, remaining).await?;
         trace.read(n);
-        // EOF before a complete TLS record cannot be forwarded as a ClientHello.
+        // only a complete TLS record can be replayed upstream.
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        buf = &mut buf[n..];
     }
-    Ok(())
+    Ok(wire)
 }
 
-/// assemble the first handshake across records while retaining every byte for replay.
-async fn client_hello(reader: &TcpStream, trace: &Flow) -> io::Result<(Vec<u8>, String)> {
+/// assemble a fragmented handshake only when the first record is incomplete.
+async fn client_hello(reader: &TcpStream, trace: &Flow) -> io::Result<(Bytes, String)> {
     let invalid = io::ErrorKind::InvalidData;
-    let mut wire = Vec::new();
-    let mut hello = Vec::new();
+    let mut wire = BytesMut::with_capacity(1024);
+    let mut fragments = Vec::new();
     loop {
-        let mut header = [0; 5];
-        read_prefix(reader, &mut header, trace).await?;
-        let [22, 3, 0..=3, high, low] = header else { return Err(invalid.into()) };
+        let start = wire.len() + 5;
+        if start > MAX_FLIGHT {
+            return Err(invalid.into());
+        }
+        wire = read_prefix(reader, wire, start, trace).await?;
+        let [22, 3, 0..=3, high, low] = wire[start - 5..start] else {
+            return Err(invalid.into());
+        };
         let size = usize::from(u16::from_be_bytes([high, low]));
-        let start = wire.len() + header.len();
         let end = start + size;
         if size == 0 || end > MAX_FLIGHT {
             return Err(invalid.into());
         }
-        wire.extend_from_slice(&header);
-        wire.resize(end, 0);
-        read_prefix(reader, &mut wire[start..end], trace).await?;
-        hello.extend_from_slice(&wire[start..end]);
+        wire = read_prefix(reader, wire, end, trace).await?;
+        let payload = &wire[start..end];
+        let hello = if fragments.is_empty() {
+            payload
+        } else {
+            fragments.extend_from_slice(payload);
+            fragments.as_slice()
+        };
         if hello[0] != 1 {
             return Err(invalid.into());
         }
-        if let [_, a, b, c, body @ ..] = hello.as_slice() {
+        if let [_, a, b, c, body @ ..] = hello {
             let size = u32::from_be_bytes([0, *a, *b, *c]) as usize;
             if size + 4 > MAX_FLIGHT - 5 {
                 return Err(invalid.into());
             }
             if let Some(body) = body.get(..size) {
-                let host = server_name(body).ok_or(invalid)?;
-                return Ok((wire, host.to_owned()));
+                let host = server_name(body).ok_or(invalid)?.to_owned();
+                return Ok((wire.freeze(), host));
             }
+        }
+        if fragments.is_empty() {
+            fragments.extend_from_slice(payload);
         }
     }
 }

@@ -216,12 +216,12 @@ impl Socket {
         while !body.is_end_stream() {
             let Some(frame) = body.frame().await else { break };
             match frame.map_err(Into::into)?.into_data() {
-                Ok(data) => encoder.data(data, &mut batch.parts)?,
+                Ok(data) => encoder.data(data, batch.parts())?,
                 Err(frame) => {
                     if let Ok(mut trailers) = frame.into_trailers() {
                         super::wire::strip_hop_headers(&mut trailers);
                         match encoder.trailers(&trailers) {
-                            Ok(bytes) => batch.parts.push(bytes),
+                            Ok(bytes) => batch.parts().push(bytes),
                             // only chunked HTTP/1 bodies can carry a trailer section.
                             Err(Error::TrailersNotChunked) => {}
                             Err(error) => return Err(error.into()),
@@ -232,7 +232,7 @@ impl Socket {
             }
             self.write_batch(&mut batch).await.context(WriteFailure)?;
         }
-        batch.parts.extend(encoder.finish()?);
+        batch.parts().extend(encoder.finish()?);
         if !batch.is_empty() {
             self.write_batch(&mut batch).await.context(WriteFailure)?;
         }
@@ -247,7 +247,7 @@ impl Socket {
     /// complete one encoded head or one block of upgraded protocol data.
     async fn write_bytes(&self, bytes: Bytes) -> io::Result<()> {
         let mut batch = Batch::default();
-        batch.parts.push(bytes);
+        batch.parts().push(bytes);
         self.write_batch(&mut batch).await
     }
 

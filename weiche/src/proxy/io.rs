@@ -32,7 +32,7 @@ impl Receiver {
     ) -> Poll<io::Result<usize>> {
         let pending = self.0.get_or_insert_with(|| {
             buf.reserve(window);
-            socket.recv(buf.split_off(buf.len()))
+            socket.recv_limit(buf.split_off(buf.len()), window)
         });
         let result = ready!(Pin::new(pending).poll(cx));
         self.0 = None;

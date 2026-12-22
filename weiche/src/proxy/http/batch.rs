@@ -1,29 +1,33 @@
 //! retain one codec batch across TCP completions and TLS backpressure.
 use super::super::{super::traffic::Event, io::Io};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use std::{
-    io::{self, IoSlice},
-    mem,
+    io, mem,
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use stellio::net::SendBatch;
+use stellio::net::{SendBatch, SendQueue};
 
 /// a cancelled driver wait leaves the operation and its exact cursor intact.
 #[derive(Default)]
 pub struct Batch {
     /// ordered slices emitted by the HTTP codec.
-    pub parts: Vec<Bytes>,
-    /// next plaintext slice for rustls.
-    first: usize,
+    queue: SendQueue,
+    /// keep ciphertext charged until rustls finishes flushing.
+    flushing: bool,
     /// owned gather operation and its downstream byte count.
     sending: Option<(SendBatch, usize)>,
 }
 
 impl Batch {
+    /// append a batch while the transport is idle.
+    pub fn parts(&mut self) -> &mut Vec<Bytes> {
+        self.queue.parts()
+    }
+
     /// an in-flight gather owns the vector until it completes.
     pub fn is_empty(&self) -> bool {
-        self.parts.is_empty() && self.sending.is_none()
+        self.queue.is_empty() && self.sending.is_none() && !self.flushing
     }
 
     /// complete the batch before releasing flow control to the codec.
@@ -34,48 +38,31 @@ impl Batch {
     ) -> Poll<io::Result<()>> {
         let tls = match io {
             Io::Plain(socket, flow, _) => {
-                let (request, n) = self.sending.get_or_insert_with(|| {
-                    let n = self.parts.iter().map(Bytes::len).sum();
-                    (socket.send_vectored(mem::take(&mut self.parts)), n)
+                let (request, reported) = self.sending.get_or_insert_with(|| {
+                    (socket.send_vectored(mem::take(&mut self.queue)), 0)
                 });
-                self.parts = ready!(Pin::new(request).poll(cx))?;
-                if *n != 0 {
-                    flow.record(Event::Down, *n);
+                let result = Pin::new(&mut *request).poll(cx);
+                let sent = request.sent();
+                if sent != *reported {
+                    flow.record(Event::Down, sent - *reported);
+                    *reported = sent;
                 }
+                self.queue = ready!(result)?;
                 self.sending = None;
                 return Poll::Ready(Ok(()));
             }
             Io::Tls(tls) => tls,
         };
-        while self.first < self.parts.len() {
-            let parts = &mut self.parts[self.first..];
-            let mut slices = [IoSlice::new(&[]); 64];
-            let count = slices.len().min(parts.len());
-            for (slice, bytes) in slices.iter_mut().zip(parts.iter()) {
-                *slice = IoSlice::new(bytes);
-            }
-            let mut n = if slices[..count].iter().all(|part| part.is_empty()) {
-                self.first += count;
-                continue;
-            } else {
-                ready!(tls.write_plaintext(cx, &slices[..count]))?
-            };
-            // a nonempty batch must make progress before the next iteration.
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            for bytes in parts {
-                if n < bytes.len() {
-                    bytes.advance(n);
-                    break;
-                }
-                n -= bytes.len();
-                self.first += 1;
-            }
+        if !self.flushing {
+            self.queue.prepare();
+            self.flushing = true;
+        }
+        while !self.queue.is_empty() {
+            let n = ready!(self.queue.with_slices(|s| tls.write_plaintext(cx, s)))?;
+            self.queue.advance(n)?;
         }
         ready!(tls.poll_output(cx, false))?;
-        self.parts.clear();
-        self.first = 0;
+        self.flushing = false;
         Poll::Ready(Ok(()))
     }
 }
