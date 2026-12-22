@@ -82,6 +82,8 @@ impl quinn::Runtime for Driver {
 struct Datagram {
     /// the endpoint driver is the only reader.
     input: SendWrapper<RefCell<Input>>,
+    /// sends and writable registrations never borrow the receive batch.
+    writer: SendWrapper<PollSocket<BoundUdp>>,
     /// configures GRO, packet info and ECN before the first receive.
     state: UdpSocketState,
 }
@@ -89,8 +91,10 @@ struct Datagram {
 /// reserve the descriptor through endpoint shutdown, including pending polls.
 pub fn datagrams(bound: BoundUdp) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     let state = UdpSocketState::new((&bound.socket).into())?;
-    let input = SendWrapper::new(RefCell::new(Input::new(bound)?));
-    Ok(Arc::new(Datagram { input, state }))
+    let input = Input::new(bound)?;
+    let writer = SendWrapper::new(input.writer());
+    let input = SendWrapper::new(RefCell::new(input));
+    Ok(Arc::new(Datagram { input, writer, state }))
 }
 
 /// one writable registration per connection so blocked sends cannot steal wakes.
@@ -113,17 +117,19 @@ impl UdpPoller for Writable {
 
 impl fmt::Debug for Datagram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Datagram").field(self.input.borrow().socket()).finish()
+        f.debug_tuple("Datagram")
+            .field(&self.writer.get_ref().socket)
+            .finish()
     }
 }
 
 impl AsyncUdpSocket for Datagram {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Writable(SendWrapper::new(self.input.borrow().writer())))
+        Box::pin(Writable(self.writer.clone()))
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        self.state.send(self.input.borrow().socket().into(), transmit)
+        self.state.send((&self.writer.get_ref().socket).into(), transmit)
     }
 
     fn poll_recv(
@@ -168,7 +174,7 @@ impl AsyncUdpSocket for Datagram {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.input.borrow().socket().local_addr()
+        self.writer.get_ref().socket.local_addr()
     }
 
     fn may_fragment(&self) -> bool {

@@ -51,23 +51,31 @@ async fn receive(
     .await
 }
 
+/// routing and cancellation belong to the listener, even during a blocked reply.
+struct Peer {
+    /// a route update can revoke this backend.
+    target: SocketAddr,
+    /// per-peer admission ends when this entry is removed.
+    _permit: Permit,
+    /// cancel the pending reply when the target is withdrawn.
+    abort: AbortHandle,
+    /// both directions use the same connected socket and idle clock.
+    flow: Rc<Flow>,
+}
+
 /// upstream socket and idle accounting for one downstream peer.
 struct Flow {
     /// sampled once for this peer's lifetime, independent of its address.
     trace: Trace,
-    /// selected backend for this flow.
-    target: SocketAddr,
     /// connected socket for sending and receiving backend datagrams.
     upstream: UdpSocket,
     /// time of the last successful send in either direction.
     active: Cell<Instant>,
-    /// connection slot held for the lifetime of the flow.
-    _permit: Permit,
 }
 
 impl Flow {
     /// bind in the backend address family and connect the flow.
-    fn connect(target: SocketAddr, permit: Permit) -> io::Result<Self> {
+    fn connect(target: SocketAddr) -> io::Result<Self> {
         let ip = if target.is_ipv4() {
             Ipv4Addr::UNSPECIFIED.into()
         } else {
@@ -78,13 +86,13 @@ impl Flow {
         let active = Cell::new(Instant::now());
         Ok(Self {
             trace: Trace::open(Protocol::Udp),
-            target,
             upstream,
             active,
-            _permit: permit,
         })
     }
+}
 
+impl Peer {
     /// send consecutive packets on the same connected upstream socket.
     async fn send(
         &self,
@@ -104,20 +112,20 @@ impl Flow {
             // record each client datagram before any wait, once across partial sends.
             if pending.len() == batch.len() {
                 for packet in batch {
-                    self.trace.record(Event::Up, packet.payload.len());
+                    self.flow.trace.record(Event::Up, packet.payload.len());
                 }
             }
             let result = if let [one] = pending {
                 // an empty payload is one datagram, even when send returns zero.
-                self.upstream.send(one.payload).await.map(|_| 1)
+                self.flow.upstream.send(one.payload).await.map(|_| 1)
             } else {
-                self.upstream.send_batch(pending).await
+                self.flow.upstream.send_batch(pending).await
             };
             // sendmmsg commits a prefix. on error drop only the failed packet,
             // allowing the remaining datagrams to proceed on the same flow.
             let advance = match result {
                 Ok(sent) => {
-                    self.active.set(Instant::now());
+                    self.flow.active.set(Instant::now());
                     sent
                 }
                 Err(_) => 1,
@@ -125,7 +133,9 @@ impl Flow {
             pending = &pending[advance..];
         }
     }
+}
 
+impl Flow {
     /// receive independently of the client's next packet, including multi-datagram replies.
     async fn replies(
         self: Rc<Self>,
@@ -171,7 +181,7 @@ pub async fn serve(
 ) -> io::Result<()> {
     // raw UDP leaves GRO disabled so one selected frame is one routing decision.
     let mut fallback = Vec::new();
-    let mut flows = HashMap::<SocketAddr, (Rc<Flow>, AbortHandle)>::new();
+    let mut flows = HashMap::<SocketAddr, Peer>::new();
     let mut replies = FuturesUnordered::new();
     let mut budget = 0;
     loop {
@@ -182,9 +192,9 @@ pub async fn serve(
                 if changed.is_err() { return Ok(()) }
                 // a new route may revoke a backend or its ReferenceGrant.
                 let targets: HashSet<_> = routes.borrow_and_update().targets().collect();
-                flows.retain(|_, (flow, abort)| {
-                    let keep = targets.contains(&flow.target);
-                    if !keep { abort.abort(); }
+                flows.retain(|_, peer| {
+                    let keep = targets.contains(&peer.target);
+                    if !keep { peer.abort.abort(); }
                     keep
                 });
                 continue;
@@ -212,16 +222,16 @@ pub async fn serve(
         while let Some((peer, payload)) = packets.next() {
             // invalid backends drop their weighted share even on established flows.
             let Some(target) = routes.borrow().select() else { continue };
-            let (flow, _) = match flows.entry(peer) {
+            let route = match flows.entry(peer) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let Some(permit) = admission.acquire() else { continue };
-                    let Ok(flow) = Flow::connect(target, permit) else { continue };
+                    let Ok(flow) = Flow::connect(target) else { continue };
                     let flow = Rc::new(flow);
                     let (reply, abort) =
                         abortable(flow.clone().replies(input.writer(), peer, idle));
                     replies.push(reply);
-                    entry.insert((flow, abort))
+                    entry.insert(Peer { target, _permit: permit, flow, abort })
                 }
             };
             // keep the peer's existing upstream and preserve arrival order.
@@ -235,7 +245,7 @@ pub async fn serve(
                     count += 1;
                 }
             }
-            flow.send(&batch[..count], &routes).await;
+            route.send(&batch[..count], &routes).await;
         }
         input.frames.clear();
     }
