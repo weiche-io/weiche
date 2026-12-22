@@ -5,6 +5,7 @@ use anyhow::ensure;
 use ring::digest::{self, SHA256};
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, DnsName, PrivateKeyDer, pem::PemObject},
     sign::{CertifiedKey, SingleCertAndKey},
 };
@@ -126,7 +127,9 @@ impl ServerTls {
         let certs =
             CertificateDer::pem_slice_iter(chain).collect::<Result<Vec<_>, _>>()?;
         let parsed_key = PrivateKeyDer::from_pem_slice(key)?;
-        let builder = ServerConfig::builder();
+        let builder =
+            ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+                .with_safe_default_protocol_versions()?;
         let certified = Arc::new(CertifiedKey::from_der(
             certs,
             parsed_key,
@@ -182,7 +185,9 @@ impl BackendTls {
         }
         // an empty trust store would accept the policy but fail every backend handshake.
         ensure!(!roots.is_empty(), "CA bundle is empty");
-        let builder = ClientConfig::builder();
+        let builder =
+            ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+                .with_safe_default_protocol_versions()?;
         // without explicit SANs the policy authenticates the SNI hostname as usual.
         let builder = if names.is_empty() {
             builder.with_root_certificates(roots)
