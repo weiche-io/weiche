@@ -1,5 +1,6 @@
 //! HTTP/3 message validation and stream cancellation.
 mod fields;
+mod transport;
 mod upload;
 use super::{
     Event, RequestBody, ResponseBody, Service, Trace,
@@ -16,12 +17,13 @@ use http_body_util::BodyExt;
 use quinn::Connection;
 use std::{io, net::SocketAddr, time::Duration};
 use stellio::time::timeout;
+use transport::Transport;
 pub(crate) use upload::Upload;
 
 /// established HTTP/3 control streams and their underlying QUIC connection.
 pub struct Session {
     /// accepts request streams and sends GOAWAY during drain.
-    http: h3::server::Connection<h3_quinn::Connection, Bytes>,
+    http: h3::server::Connection<Transport, Bytes>,
     /// supplies the current peer address and waits for outstanding sends at shutdown.
     transport: Connection,
 }
@@ -34,7 +36,7 @@ impl Session {
     ) -> Result<Self, ConnectionError> {
         let http = h3::server::builder()
             .max_field_section_size(max_field_section_size as u64)
-            .build(h3_quinn::Connection::new(transport.clone()))
+            .build(Transport::new(transport.clone()))
             .await?;
         Ok(Self { http, transport })
     }
@@ -53,10 +55,10 @@ impl Session {
                 biased;
                 _ = &mut stopping => break,
                 Some(()) = requests.next(), if !requests.is_empty() => {},
-                result = self.http.accept() => match result {
-                    Ok(Some(resolver)) => {
+                result = transport::accept(&mut self.http) => match result {
+                    Ok(Some((resolver, cancelled))) => {
                         let peer = self.transport.remote_address();
-                        requests.push(request(resolver, service, peer, &trace).unwrap_or_else(move |error| {
+                        requests.push(request(resolver, service, peer, &trace, cancelled).unwrap_or_else(move |error| {
                             tracing::debug!(%peer, %error, "http/3 stream ended");
                         }));
                     }
@@ -81,7 +83,23 @@ impl Session {
 
 /// resolve one request and forward its upload and response independently.
 async fn request(
-    resolver: RequestResolver<h3_quinn::Connection, Bytes>,
+    resolver: RequestResolver<Transport, Bytes>,
+    service: &impl Service,
+    peer: SocketAddr,
+    trace: &Trace,
+    cancelled: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    // the request owns cancellation through header decoding, routing and delivery.
+    tokio::select! {
+        biased;
+        _ = cancelled => Ok(()),
+        result = exchange(resolver, service, peer, trace) => result,
+    }
+}
+
+/// finish informational headers before sending the final response.
+async fn exchange(
+    resolver: RequestResolver<Transport, Bytes>,
     service: &impl Service,
     peer: SocketAddr,
     trace: &Trace,

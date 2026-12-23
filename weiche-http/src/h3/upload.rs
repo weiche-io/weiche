@@ -1,4 +1,5 @@
 //! poll the HTTP/3 receive stream on demand for the upstream request body.
+use super::transport::Receive as RecvStream;
 use super::{
     Event, Trace,
     fields::{self, ContentLength},
@@ -8,7 +9,6 @@ use h3::{
     error::{Code, StreamError},
     server::RequestStream,
 };
-use h3_quinn::RecvStream;
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
 use std::{
