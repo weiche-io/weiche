@@ -247,22 +247,29 @@ pub struct Handler<'a> {
 }
 
 impl Service for Handler<'_> {
-    async fn call(
+    fn invalid_request(&self, peer: SocketAddr, request: &Request<()>) {
+        drop(Access::start(peer, request));
+    }
+
+    fn call(
         &self,
         peer: SocketAddr,
         request: Request<RequestBody>,
-    ) -> io::Result<(Exchange, impl FnOnce())> {
+    ) -> impl Future<Output = io::Result<(Exchange, impl FnOnce())>> {
+        // count even a stream reset before the routing future is polled.
         let metric = self.service.measure(request.version());
         let mut access = Access::start(peer, &request);
-        let exchange = self
-            .service
-            .call(self.listener, self.tls_listener, peer, request, access.as_mut())
-            .await?;
-        let status = exchange.response.status();
-        if let Some(access) = access {
-            access.responded(status);
+        async move {
+            let exchange = self
+                .service
+                .call(self.listener, self.tls_listener, peer, request, access.as_mut())
+                .await?;
+            let status = exchange.response.status();
+            if let Some(access) = access {
+                access.responded(status);
+            }
+            Ok((exchange, move || metric.finish(status)))
         }
-        Ok((exchange, move || metric.finish(status)))
     }
 }
 

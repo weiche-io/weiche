@@ -1,5 +1,6 @@
 //! exercise the HTTP/3 session independently of the gateway's UDP steering.
 use bytes::{Buf, Bytes};
+use h3::error::{Code, StreamError};
 use http::{Request, StatusCode, Version};
 use http_body_util::BodyExt;
 use quinn::{
@@ -8,6 +9,7 @@ use quinn::{
 };
 use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
 use std::{
+    cell::Cell,
     io,
     net::{Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -42,9 +44,17 @@ fn endpoints() -> anyhow::Result<(Endpoint, Endpoint)> {
     Ok((Endpoint::server(server, address)?, endpoint))
 }
 
-struct Echo;
+#[derive(Default)]
+struct Echo {
+    rejected: Cell<usize>,
+}
 
 impl Service for Echo {
+    fn invalid_request(&self, _: SocketAddr, request: &Request<()>) {
+        assert_eq!(request.uri().path(), "/invalid");
+        self.rejected.set(self.rejected.get() + 1);
+    }
+
     async fn call(
         &self,
         _: SocketAddr,
@@ -56,41 +66,28 @@ impl Service for Echo {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn empty_data_does_not_end_an_http3_upload() -> anyhow::Result<()> {
+async fn session(
+    service: &Echo,
+    transfer: impl AsyncFnOnce(
+        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let (server, client) = endpoints()?;
     let limit = Duration::from_secs(5);
     let serve = async {
         let connection = server.accept().await.unwrap().await?;
         Session::new(connection, 16384)
             .await?
-            .serve(&Echo, Trace::default(), std::future::pending(), limit)
+            .serve(service, Trace::default(), std::future::pending(), limit)
             .await;
         anyhow::bail!("HTTP/3 session closed before reply")
     };
     let request = async {
         let conn = client.connect(server.local_addr()?, "localhost")?.await?;
-        let (mut driver, mut sender) =
+        let (mut driver, sender) =
             h3::client::new(h3_quinn::Connection::new(conn)).await?;
-        let transfer = async {
-            let request = Request::post("https://localhost/")
-                .header("content-length", "4")
-                .body(())?;
-            let mut stream = sender.send_request(request).await?;
-            stream.send_data(Bytes::from_static(b"ab")).await?;
-            stream.send_data(Bytes::new()).await?;
-            stream.send_data(Bytes::from_static(b"cd")).await?;
-            stream.finish().await?;
-            assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
-            let mut body = Vec::new();
-            while let Some(mut data) = stream.recv_data().await? {
-                body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
-            }
-            assert_eq!(body, b"abcd");
-            Ok::<_, anyhow::Error>(())
-        };
         tokio::select! {
-            result = transfer => result,
+            result = transfer(sender) => result,
             error = driver.wait_idle() => Err(error.into()),
         }
     };
@@ -98,4 +95,49 @@ async fn empty_data_does_not_end_an_http3_upload() -> anyhow::Result<()> {
         result = serve => result,
         result = tokio::time::timeout(limit, request) => result?,
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn empty_data_does_not_end_an_http3_upload() -> anyhow::Result<()> {
+    session(&Echo::default(), async |mut sender| {
+        let request = Request::post("https://localhost/")
+            .header("content-length", "4")
+            .body(())?;
+        let mut stream = sender.send_request(request).await?;
+        stream.send_data(Bytes::from_static(b"ab")).await?;
+        stream.send_data(Bytes::new()).await?;
+        stream.send_data(Bytes::from_static(b"cd")).await?;
+        stream.finish().await?;
+        assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+        let mut body = Vec::new();
+        while let Some(mut data) = stream.recv_data().await? {
+            body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+        }
+        assert_eq!(body, b"abcd");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_http3_length_resets_only_its_stream() -> anyhow::Result<()> {
+    let service = Echo::default();
+    session(&service, async |mut sender| {
+        let request = Request::post("https://localhost/invalid")
+            .header("content-length", "invalid")
+            .body(())?;
+        let mut stream = sender.send_request(request).await?;
+        // RFC 9114 §4.1.2 requires a stream error for a malformed message.
+        assert!(matches!(
+            stream.recv_response().await,
+            Err(StreamError::RemoteTerminate { code: Code::H3_MESSAGE_ERROR, .. })
+        ));
+        assert_eq!(service.rejected.get(), 1);
+        let request = Request::get("https://localhost/").body(())?;
+        let mut stream = sender.send_request(request).await?;
+        stream.finish().await?;
+        assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+        Ok(())
+    })
+    .await
 }

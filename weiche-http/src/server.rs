@@ -21,6 +21,10 @@ use stellio::{
 /// a worker-local request handler. the callback runs only after the downstream
 /// codec accepts the whole response. cancellation drops it without calling it.
 pub trait Service {
+    /// observe a decoded request rejected by HTTP/3 framing before routing.
+    fn invalid_request(&self, _peer: SocketAddr, _request: &Request<()>) {}
+
+    /// a peer reset can drop the returned future before its first poll.
     fn call(
         &self,
         peer: SocketAddr,

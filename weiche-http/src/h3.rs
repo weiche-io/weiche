@@ -93,6 +93,7 @@ async fn request(
     let (upload, malformed) = match Upload::new(recv, req.headers(), trace.clone()) {
         Ok(upload) => upload,
         Err(code) => {
+            service.invalid_request(peer, &req);
             send.stop_stream(code);
             return Ok(());
         }
