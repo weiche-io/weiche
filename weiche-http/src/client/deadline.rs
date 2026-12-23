@@ -81,6 +81,11 @@ pub trait ResponseLease {
     fn complete(self);
 }
 
+/// HTTP/2 already owns its reservation inside the stream.
+impl ResponseLease for () {
+    fn complete(self) {}
+}
+
 /// the exchange timer covers the entire downstream write, including periods
 /// when flow control prevents polling the body. check the same deadline here
 /// before yielding a frame because timeout_at polls the write first.

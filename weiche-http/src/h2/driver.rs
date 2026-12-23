@@ -14,9 +14,9 @@ use std::{
 use stellio::time::sleep_until;
 
 /// keep partial reads and writes across polls of individual requests.
-pub struct Driver<S: Side> {
+pub struct Driver<S: Side, L = ()> {
     /// protocol state shared with the live streams.
-    pub connection: Rc<Connection<S>>,
+    pub connection: Rc<Connection<S, L>>,
     /// one connection drives both directions and all TLS record output.
     io: Io,
     /// unconsumed frame bytes.
@@ -27,7 +27,7 @@ pub struct Driver<S: Side> {
     terminal: Option<Result<(), Error>>,
 }
 
-impl<S: Side> Driver<S> {
+impl<S: Side, L> Driver<S, L> {
     /// attach the codec to the transport on this worker.
     pub fn new(io: Io, proto: ProtoConn<S>, limit: usize) -> Self {
         Self {
@@ -105,7 +105,7 @@ impl<S: Side> Driver<S> {
     }
 }
 
-impl<S: Side> Drop for Driver<S> {
+impl<S: Side, L> Drop for Driver<S, L> {
     fn drop(&mut self) {
         self.connection.close();
     }

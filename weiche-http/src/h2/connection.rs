@@ -17,16 +17,16 @@ use tokio::sync::Notify;
 
 /// stream operations run synchronously on the same worker as the driver.
 /// only the protocol machine owns HTTP/2 stream state and window counters.
-pub struct Connection<S: Side> {
+pub struct Connection<S: Side, L = ()> {
     pub proto: RefCell<ProtoConn<S>>,
     pub dirty: Notify,
     writable: Notify,
     pub closed: Cell<bool>,
-    pub streams: RefCell<HashMap<StreamId, Weak<Stream<S>>>>,
+    pub streams: RefCell<HashMap<StreamId, Weak<Stream<S, L>>>>,
     pub output: RefCell<Output>,
 }
 
-impl<S: Side> Connection<S> {
+impl<S: Side, L> Connection<S, L> {
     pub fn new(proto: ProtoConn<S>, limit: usize) -> Self {
         Self {
             proto: RefCell::new(proto),
@@ -126,7 +126,7 @@ impl<S: Side> Connection<S> {
         }
     }
 
-    fn stream(&self, id: StreamId) -> Option<Rc<Stream<S>>> {
+    fn stream(&self, id: StreamId) -> Option<Rc<Stream<S, L>>> {
         self.streams.borrow().get(&id)?.upgrade()
     }
 

@@ -1,7 +1,7 @@
 //! a shared HTTP/2 connection and its active request and response streams.
 use super::{
     super::{RequestBody, ResponseBody, body::ResponseKind, h2},
-    deadline::{ResponseLease, TimedBody},
+    deadline::TimedBody,
     pool::{ConnectionPool, Endpoint, Slot},
     upstream::{Exchange, Upload},
 };
@@ -16,8 +16,11 @@ use std::{
 };
 use stellio as runtime;
 
+/// the stream owns the reservation for both directions of the exchange.
+pub type Http2Body = TimedBody<h2::Incoming<Http2Lease>, ()>;
+
 enum Admission {
-    Reuse(Rc<Http2Lease>),
+    Reuse(Http2Lease),
     Wait,
     Dial,
 }
@@ -27,7 +30,7 @@ impl ConnectionPool {
     pub async fn acquire_http2(
         &self,
         endpoint: &Rc<Endpoint>,
-    ) -> anyhow::Result<Rc<Http2Lease>> {
+    ) -> anyhow::Result<Http2Lease> {
         loop {
             let changed = self.watch_capacity(endpoint)?;
             let admission = self.http2_admission(endpoint);
@@ -90,10 +93,7 @@ impl ConnectionPool {
         }))
     }
 
-    async fn wait_http2(
-        &self,
-        endpoint: &Rc<Endpoint>,
-    ) -> anyhow::Result<Rc<Http2Lease>> {
+    async fn wait_http2(&self, endpoint: &Rc<Endpoint>) -> anyhow::Result<Http2Lease> {
         loop {
             self.watch_capacity(endpoint)?.await;
             if let Admission::Reuse(lease) = self.http2_admission(endpoint) {
@@ -132,7 +132,7 @@ impl ConnectionPool {
 /// shared HTTP/2 upstream connection and its active stream counter.
 pub struct Http2Connection {
     /// multiplexed sender and its worker driver.
-    sender: h2::Client,
+    sender: h2::Client<Http2Lease>,
     _driver: runtime::Task<()>,
     /// reservation for the underlying connection.
     _slot: Slot,
@@ -159,7 +159,7 @@ impl Http2Connection {
     }
 
     /// reserve a stream slot across both halves.
-    fn lease(self: &Rc<Self>) -> Rc<Http2Lease> {
+    fn lease(self: &Rc<Self>) -> Http2Lease {
         let active = self.active.get();
         self.active.set(active + 1);
         if active == 0
@@ -167,19 +167,14 @@ impl Http2Connection {
         {
             endpoint.refresh();
         }
-        Rc::new(Http2Lease { connection: self.clone() })
+        Http2Lease { connection: self.clone() }
     }
 }
 
-/// the connection remains live while either half is still transferring frames.
+/// reserve one local slot before open, then transfer it into the protocol stream.
 pub struct Http2Lease {
     /// shared transport retained by the upload and the response.
     connection: Rc<Http2Connection>,
-}
-
-impl ResponseLease for Rc<Http2Lease> {
-    // the upload may still own the other half of this stream.
-    fn complete(self) {}
 }
 
 impl Drop for Http2Lease {
@@ -202,14 +197,17 @@ impl Drop for Http2Lease {
 impl Http2Lease {
     /// open the stream on this worker without handing it to a dispatch queue.
     pub async fn send(
-        self: Rc<Self>,
+        self,
         pending: &mut Option<Request<RequestBody>>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
-        let (sender, reader, body) = self.connection.sender.open(pending)?;
+        let grace = self.connection.upload_drain;
+        let (sender, reader, body) =
+            self.connection.sender.clone().open(pending, self)?;
         let mut response = std::pin::pin!(reader.response());
         let mut writer = None;
         let response = if body.is_end_stream() {
+            drop(sender);
             response.await?
         } else {
             // admission already times this entire attempt through response
@@ -224,18 +222,13 @@ impl Http2Lease {
                 }
                 result = &mut response => {
                     let response = result?;
-                    writer = Some(Upload::Http2 {
-                        writer: upload,
-                        _lease: self.clone(),
-                        grace: self.connection.upload_drain,
-                    });
+                    writer = Some(Upload::Http2 { writer: upload, grace });
                     response
                 }
             }
         };
-        let response = response.map(|body| {
-            ResponseBody(ResponseKind::Http2(TimedBody::new(body, self, end)))
-        });
+        let response = response
+            .map(|body| ResponseBody(ResponseKind::Http2(TimedBody::new(body, (), end))));
         Ok(Exchange::upstream(response, writer, end))
     }
 }

@@ -29,17 +29,13 @@ use std::{
 /// HTTP/1 stops at response EOF. an HTTP/2 stream can outlive the response.
 pub enum Upload {
     Http1(Weak<h1::Upload>),
-    Http2 {
-        writer: LocalBoxFuture<'static, anyhow::Result<()>>,
-        _lease: Rc<Http2Lease>,
-        grace: Duration,
-    },
+    Http2 { writer: LocalBoxFuture<'static, anyhow::Result<()>>, grace: Duration },
 }
 
 impl Upload {
     /// only HTTP/2 permits the upload to continue after response delivery.
     pub async fn finish(self, deadline: Option<Instant>) {
-        if let Self::Http2 { writer, grace, _lease } = self {
+        if let Self::Http2 { writer, grace } = self {
             let end = Instant::now() + grace;
             let end = deadline.map_or(end, |limit| end.min(limit));
             let _ = stellio::time::timeout_at(end, writer).await;
@@ -190,7 +186,7 @@ pub enum Sender<'a> {
         lease: DropGuard<Lease, fn(Lease)>,
     },
     /// one independent stream on a shared connection.
-    Http2(Rc<Http2Lease>),
+    Http2(Http2Lease),
 }
 
 impl ConnectionPool {

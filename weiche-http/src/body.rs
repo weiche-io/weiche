@@ -1,8 +1,8 @@
 //! adapt worker-local transport bodies for proxy dispatch.
 use super::{
-    client::{Http2Lease, ResponseSlot, TimedBody},
+    client::{Http2Body, ResponseSlot, TimedBody},
     h1::Incoming,
-    h2::{Incoming as Http2Body, Receive},
+    h2::Receive,
     h3,
     replay::{Buffered, Recording},
     upload::Upload,
@@ -13,7 +13,6 @@ use http_body_util::Full;
 use std::{
     io,
     pin::Pin,
-    rc::Rc,
     task::{Context, Poll, ready},
 };
 
@@ -100,7 +99,7 @@ pub enum ResponseKind {
         Full<Bytes>,
     ),
     /// one stream whose upload may still be in progress.
-    Http2(TimedBody<Http2Body, Rc<Http2Lease>>),
+    Http2(Http2Body),
     /// HTTP/1 response with an exclusive lease.
     Http1(
         /// leased body with its attempt deadline.

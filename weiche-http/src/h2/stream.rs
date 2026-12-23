@@ -42,8 +42,8 @@ impl Input {
 }
 
 /// both halves keep the protocol stream alive. the driver holds a weak index.
-pub struct Stream<S: Side> {
-    pub conn: Rc<Connection<S>>,
+pub struct Stream<S: Side, L = ()> {
+    pub conn: Rc<Connection<S, L>>,
     pub id: StreamId,
     pub replied: Cell<bool>,
     /// a writer cannot retain an abandoned response or request body.
@@ -52,18 +52,21 @@ pub struct Stream<S: Side> {
     stopped: OnceCell<Result<(), Error>>,
     /// only the writer can be waiting for reset while sending or routing.
     writer: Cell<Option<Waker>>,
+    /// release admission after the last half unregisters the stream and queues its reset.
+    _lease: L,
 }
 
 /// unique owner of the outgoing message.
-pub struct Writer<S: Side>(pub Rc<Stream<S>>);
+pub struct Writer<S: Side, L = ()>(pub Rc<Stream<S, L>>);
 
-impl<S: Side> Stream<S> {
+impl<S: Side, L> Stream<S, L> {
     /// an END_STREAM request needs no receive allocation or frame queue.
     pub fn open(
-        conn: &Rc<Connection<S>>,
+        conn: &Rc<Connection<S, L>>,
         id: StreamId,
         ended: bool,
-    ) -> (Writer<S>, Receive<S>) {
+        lease: L,
+    ) -> (Writer<S, L>, Receive<S, L>) {
         let stream = Rc::new(Self {
             conn: conn.clone(),
             id,
@@ -71,6 +74,7 @@ impl<S: Side> Stream<S> {
             input: RefCell::new((!ended).then(Box::default)),
             stopped: OnceCell::new(),
             writer: Cell::default(),
+            _lease: lease,
         });
         conn.streams.borrow_mut().insert(id, Rc::downgrade(&stream));
         let receive = Receive { stream: stream.clone(), remaining: None };
@@ -138,7 +142,7 @@ impl<S: Side> Stream<S> {
     }
 }
 
-impl<S: Side> Writer<S> {
+impl<S: Side, L> Writer<S, L> {
     /// observe failure during routing or a blocked body upload.
     pub async fn stopped(&self) -> Result<(), Error> {
         poll_fn(|cx| {
@@ -195,13 +199,13 @@ impl<S: Side> Writer<S> {
     }
 }
 
-impl<S: Side> Drop for Writer<S> {
+impl<S: Side, L> Drop for Writer<S, L> {
     fn drop(&mut self) {
         self.0.writer.take();
     }
 }
 
-impl<S: Side> Drop for Stream<S> {
+impl<S: Side, L> Drop for Stream<S, L> {
     fn drop(&mut self) {
         self.conn.streams.borrow_mut().remove(&self.id);
         // the protocol machine ignores resets for completed streams. a
@@ -218,14 +222,14 @@ impl<S: Side> Drop for Stream<S> {
 }
 
 /// the reader alone owns the response head and unconsumed frames.
-pub struct Receive<S: Side> {
+pub struct Receive<S: Side, L = ()> {
     /// release credit or cancel the stream even if the writer has finished.
-    stream: Rc<Stream<S>>,
+    stream: Rc<Stream<S, L>>,
     /// Content-Length is a size hint. only END_STREAM finishes a message.
     remaining: Option<u64>,
 }
 
-impl Receive<ClientSide> {
+impl<L> Receive<ClientSide, L> {
     /// transfer the existing input to the body after the final response head.
     pub async fn response(self) -> Result<Response<Self>, Error> {
         let (mut head, length) = poll_fn(|cx| {
@@ -246,7 +250,7 @@ impl Receive<ClientSide> {
     }
 }
 
-impl<S: Side> Receive<S> {
+impl<S: Side, L> Receive<S, L> {
     /// the decoder checks duplicate lengths for equality. pass on one field.
     pub fn with_headers(
         mut self,
@@ -262,7 +266,7 @@ impl<S: Side> Receive<S> {
     }
 }
 
-impl<S: Side> Drop for Receive<S> {
+impl<S: Side, L> Drop for Receive<S, L> {
     fn drop(&mut self) {
         let Some(input) = self.stream.input.take() else { return };
         let ended = input.ended;
@@ -276,7 +280,7 @@ impl<S: Side> Drop for Receive<S> {
     }
 }
 
-impl<S: Side> Body for Receive<S> {
+impl<S: Side, L> Body for Receive<S, L> {
     type Data = Bytes;
     type Error = Error;
 

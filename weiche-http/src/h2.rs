@@ -20,11 +20,14 @@ use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll, time::Instant};
 use stream::{Stream, Writer};
 
 pub type Receive = stream::Receive<ServerSide>;
-pub type Incoming = stream::Receive<ClientSide>;
+pub type Incoming<L> = stream::Receive<ClientSide, L>;
 pub type Respond = Writer<ServerSide>;
 
+/// the request body moves to its writer only after the codec accepts the head.
+type Opened<L, B> = (Writer<ClientSide, L>, Incoming<L>, B);
+
 /// published only after the peer grants the first stream.
-pub type Client = Rc<Sender>;
+pub type Client<L> = Rc<Sender<L>>;
 
 /// distinguish a peer concurrency limit from local write backpressure.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,8 +37,8 @@ pub enum Capacity {
     Blocked,
 }
 
-pub struct Sender {
-    connection: Rc<Connection<ClientSide>>,
+pub struct Sender<L> {
+    connection: Rc<Connection<ClientSide, L>>,
     waiting: Cell<Option<Capacity>>,
 }
 
@@ -85,7 +88,7 @@ impl Driver<ServerSide> {
             } = event
             {
                 let (writer, reader) =
-                    Stream::open(&self.connection, stream_id, end_stream);
+                    Stream::open(&self.connection, stream_id, end_stream, ());
                 let body = reader.with_headers(&mut parts.headers, content_length);
                 return Ok(Some((Request::from_parts(parts, body), writer)));
             }
@@ -120,11 +123,11 @@ impl Writer<ServerSide> {
 
 /// complete SETTINGS before reserving the first stream. cancellation here
 /// drops just the socket, with the original request still in admission.
-pub async fn connect(
+pub async fn connect<L>(
     io: Io,
     limit: usize,
     changed: impl Fn(),
-) -> Result<(Client, impl Future<Output = Result<(), Error>>), Error> {
+) -> Result<(Client<L>, impl Future<Output = Result<(), Error>>), Error> {
     let mut config = ClientConfig::default();
     config.limits.max_header_list_size = limit as u32;
     let mut driver =
@@ -168,7 +171,7 @@ pub async fn connect(
     Ok((sender, run))
 }
 
-impl Sender {
+impl<L> Sender<L> {
     pub fn closing(&self) -> bool {
         self.connection.closed.get() || self.connection.proto.borrow().is_closing()
     }
@@ -197,14 +200,15 @@ impl Sender {
     pub fn open<B: Body>(
         &self,
         pending: &mut Option<Request<B>>,
-    ) -> Result<(Writer<ClientSide>, Incoming, B), Error> {
+        lease: L,
+    ) -> Result<Opened<L, B>, Error> {
         let (head, body) = pending.take().expect("pending upload").into_parts();
         let result = self.connection.update(|proto| {
             proto.open_request(&head, body.size_hint().exact(), body.is_end_stream())
         });
         match result {
             Ok(id) => {
-                let (writer, reader) = Stream::open(&self.connection, id, false);
+                let (writer, reader) = Stream::open(&self.connection, id, false, lease);
                 Ok((writer, reader, body))
             }
             Err(error) => {
