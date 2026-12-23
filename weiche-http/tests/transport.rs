@@ -36,9 +36,13 @@ fn listen() -> TcpListener {
 }
 
 fn client() -> Client<()> {
+    limited_client(1, 2)
+}
+
+fn limited_client(connections: usize, max_streams: u32) -> Client<()> {
     Client::new(PoolConfig {
-        max_connections: 1.try_into().unwrap(),
-        max_streams: 2,
+        max_connections: connections.try_into().unwrap(),
+        max_streams,
         max_headers: 64,
         max_buffer: 16384,
         connect_timeout: LIMIT,
@@ -199,6 +203,40 @@ fn http1_releases_the_socket_on_trailers_without_an_eof_poll() {
                 .unwrap();
         };
         futures::join!(peer, requests);
+    });
+}
+
+#[test]
+fn http2_reuse_cancels_the_losing_handshake_and_frees_its_slot() {
+    run(async {
+        let listener = listen();
+        let client = limited_client(2, 1);
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let service = Echo(None);
+        let requests = async {
+            let request = || post(&client, Protocol::Http2, Bytes::from_static(b"held"));
+            let (first, _) = client.send(&(), request(), budget(), false).await;
+            let mut held = first.unwrap();
+            // a second round needs the reservation released by the first losing dial.
+            for _ in 0..2 {
+                let release = async {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    // withhold SETTINGS until the original connection has capacity.
+                    socket.read_exact(&mut [0; 24]).await.unwrap();
+                    assert_eq!(collect(held).await, b"held"[..]);
+                    // cancellation must close the new socket after its preface.
+                    while socket.read(&mut [0; 256]).await.unwrap() != 0 {}
+                };
+                let send = client.send(&(), request(), budget(), false);
+                let ((next, _), ()) = futures::join!(send, release);
+                held = next.unwrap();
+            }
+            assert_eq!(collect(held).await, b"held"[..]);
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &service) => panic!("unexpected close"),
+            _ = requests => {}
+        }
     });
 }
 
