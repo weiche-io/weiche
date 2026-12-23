@@ -179,6 +179,10 @@ impl<S: Side> Writer<S> {
                     break;
                 }
             }
+            // an early response can leave this writer as the driver's last owner.
+            if S::IS_CLIENT {
+                self.0.conn.flush_upload().await;
+            }
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {

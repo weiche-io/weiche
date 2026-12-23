@@ -10,6 +10,8 @@ pub struct Output {
     bytes: usize,
     limit: usize,
     writing: bool,
+    /// count completed transport batches, independently of window updates.
+    pub completed: u64,
 }
 
 impl Output {
@@ -19,6 +21,7 @@ impl Output {
             bytes: 0,
             limit,
             writing: false,
+            completed: 0,
         }
     }
 
@@ -49,7 +52,13 @@ impl Output {
         }
     }
 
+    /// trailers can queue behind a batch already in flight.
+    pub fn outstanding(&self) -> u64 {
+        u64::from(self.writing) + u64::from(!self.pending.is_empty())
+    }
+
     pub fn flushed(&mut self) {
+        self.completed = self.completed.wrapping_add(1);
         self.writing = false;
     }
 }

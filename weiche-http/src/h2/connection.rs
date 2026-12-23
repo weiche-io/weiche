@@ -100,6 +100,18 @@ impl<S: Side> Connection<S> {
         }
     }
 
+    /// hold the last upload through its own batch, even on a retired endpoint.
+    /// later streams can keep the output busy indefinitely.
+    pub async fn flush_upload(&self) {
+        let (start, count) = {
+            let output = self.output.borrow();
+            (output.completed, output.outstanding())
+        };
+        while self.output.borrow().completed.wrapping_sub(start) < count {
+            self.writable.notified().await;
+        }
+    }
+
     pub fn flushed(&self) {
         self.output.borrow_mut().flushed();
         self.writable.notify_waiters();
