@@ -20,6 +20,7 @@ use std::{
     future::poll_fn,
     io,
     mem::DropGuard,
+    pin::{Pin, pin},
     rc::{Rc, Weak},
     task::Poll,
     time::{Duration, Instant},
@@ -114,7 +115,7 @@ impl Exchange {
     /// an informational response can still be blocked when the upstream replies.
     pub(crate) async fn interim<T>(
         &mut self,
-        write: impl Future<Output = T>,
+        write: Pin<&mut impl Future<Output = T>>,
     ) -> io::Result<T> {
         Self::write(write, &mut self.pending, self.deadline).await
     }
@@ -122,23 +123,23 @@ impl Exchange {
     /// poll the request writer even while a downstream write stalls. a late
     /// upload error cannot replace the response already selected for delivery.
     async fn write<T>(
-        write: impl Future<Output = T>,
+        mut write: Pin<&mut impl Future<Output = T>>,
         pending: &mut Pending,
         end: Option<Instant>,
     ) -> io::Result<T> {
-        let write = async {
-            let mut write = std::pin::pin!(write);
+        // keep the downstream future in one place across the upload race and timer.
+        let drive = async {
             if let Pending::Upload(active) = pending {
                 tokio::select! {
                     result = &mut write => return result,
                     _ = active.progress() => *pending = Pending::None,
                 }
             }
-            write.await
+            write.as_mut().await
         };
         match end {
-            Some(end) => stellio::time::timeout_at(end, write).await,
-            None => Ok(write.await),
+            Some(end) => stellio::time::timeout_at(end, drive).await,
+            None => Ok(drive.await),
         }
     }
 
@@ -159,8 +160,9 @@ impl Exchange {
         complete: impl FnOnce(),
         send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Option<Box<Tunnel>>)> {
-        let write = send(self.response);
-        let result = Self::write(write, &mut self.pending, self.deadline).await??;
+        let result =
+            Self::write(pin!(send(self.response)), &mut self.pending, self.deadline)
+                .await??;
         complete();
         match self.pending {
             Pending::Tunnel(tunnel) => return Ok((result, Some(tunnel))),

@@ -3,7 +3,7 @@ use http_body::{Body, Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -68,7 +68,7 @@ impl Deadlines {
         if Instant::now() >= end {
             return Err(expired());
         }
-        match runtime::time::timeout_at(end, send).await {
+        match runtime::time::timeout_at(end, pin!(send)).await {
             Ok(result) if Instant::now() < end => result,
             _ => Err(expired()),
         }

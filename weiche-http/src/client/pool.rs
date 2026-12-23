@@ -11,6 +11,7 @@ use http_kit_h1::Limits;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
+    pin::pin,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -81,6 +82,7 @@ impl Endpoint {
         timeout: Duration,
         handshake: impl Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
+        let handshake = pin!(handshake);
         tokio::select! {
             biased;
             _ = self.retired.wait() => anyhow::bail!("backend was removed while connecting"),

@@ -133,6 +133,76 @@ fn http1_reuses_a_connection_after_consuming_the_body() {
 }
 
 #[test]
+fn empty_responses_release_capacity_before_delivery() {
+    for protocol in [Protocol::Http1, Protocol::Http2] {
+        run(async {
+            let listener = listen();
+            let client = client();
+            connect(&client, listener.local_addr().unwrap(), protocol);
+            let service = Echo(None);
+            let requests = async {
+                // keep both exchanges alive. a third request needs the socket or
+                // one of the two stream slots even though nobody polled a body.
+                let mut replies = Vec::new();
+                for _ in 0..2 {
+                    let request = post(&client, protocol, Bytes::new());
+                    let (reply, _) = client.send(&(), request, budget(), false).await;
+                    replies.push(reply.unwrap());
+                }
+                echo(&client, protocol, Bytes::from_static(b"next")).await;
+                for reply in replies {
+                    assert!(collect(reply).await.is_empty());
+                }
+            };
+            tokio::select! {
+                _ = serve_one(&listener, protocol, &service) => panic!("unexpected close"),
+                _ = requests => {}
+            }
+        });
+    }
+}
+
+#[test]
+fn http1_releases_the_socket_on_trailers_without_an_eof_poll() {
+    run(async {
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http1);
+        let peer = async {
+            let socket = accept_head(&listener).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: checksum\r\n\r\n0\r\nchecksum: ok\r\n\r\n").await.unwrap();
+            read_head(&socket).await;
+            socket.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            socket
+        };
+        let requests = async {
+            let first = post(&client, Protocol::Http1, Bytes::new());
+            let (reply, _) = client.send(&(), first, budget(), false).await;
+            reply
+                .unwrap()
+                .deliver(
+                    || {},
+                    async |reply| {
+                        let mut body = reply.into_body();
+                        let trailers =
+                            body.frame().await.unwrap()?.into_trailers().unwrap();
+                        assert_eq!(trailers["checksum"], "ok");
+                        // the first body is still alive and a second dial cannot succeed.
+                        let second = post(&client, Protocol::Http1, Bytes::new());
+                        let (reply, _) = client.send(&(), second, budget(), false).await;
+                        assert_eq!(reply.unwrap().status(), StatusCode::NO_CONTENT);
+                        drop(body);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        };
+        futures::join!(peer, requests);
+    });
+}
+
+#[test]
 fn http2_multiplexes_bodies_larger_than_the_flow_control_window() {
     run(async {
         let listener = listen();
