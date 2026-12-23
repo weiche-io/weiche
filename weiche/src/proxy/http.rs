@@ -10,7 +10,7 @@ pub mod server;
 pub mod wire;
 
 use super::{
-    super::metrics::{RequestGuard, WorkerMetrics},
+    super::metrics::WorkerMetrics,
     admission::{Cluster, EndpointKey},
     config::{PublishedSnapshot, RuntimeConfig},
 };
@@ -142,11 +142,6 @@ impl ProxyService {
     /// close the worker pool during shutdown.
     pub fn close(&self) {
         self.pool.close();
-    }
-
-    /// start measuring a request whose response is owned by a downstream codec.
-    pub fn measure(&self, version: Version) -> RequestGuard {
-        self.metrics.start_request(version)
     }
 
     /// select the route, backend and CORS policy against the original request.
