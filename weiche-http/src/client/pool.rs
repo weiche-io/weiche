@@ -2,10 +2,10 @@
 
 use super::{
     super::{
-        admission::{EndpointKey, Protocol},
-        config::{RuntimeConfig, TcpConfig},
-        http::h1::{self, Incoming},
+        Protocol,
+        h1::{self, Incoming},
     },
+    Origin, PoolConfig,
     http1::{Connection, Lease},
     http2::Http2Connection,
 };
@@ -54,7 +54,7 @@ impl Drop for Slot {
 /// one generation of a resolved upstream endpoint.
 pub struct Endpoint {
     /// immutable address, protocol and TLS identity.
-    pub key: EndpointKey,
+    pub origin: Origin,
     /// stays set for this generation, even if the same address returns.
     pub retired: ManualResetEvent,
     /// idle reusable HTTP/1 connections.
@@ -128,7 +128,7 @@ impl Endpoint {
 
     /// find the oldest idle socket and its index in the protocol's connection list.
     fn oldest_idle(&self) -> Option<(Instant, usize)> {
-        match self.key.protocol {
+        match self.origin.protocol {
             Protocol::Http1 => self
                 .idle
                 .borrow()
@@ -148,7 +148,7 @@ impl Endpoint {
 
     /// remove the selected idle connection.
     fn evict_idle(&self, index: usize) {
-        match self.key.protocol {
+        match self.origin.protocol {
             Protocol::Http1 => {
                 self.idle.borrow_mut().pop_first();
             }
@@ -197,13 +197,16 @@ impl Budget {
 }
 
 /// bounded worker-local pool of active endpoint generations.
+pub struct Client<K> {
+    pub(super) pool: ConnectionPool,
+    endpoints: RefCell<HashMap<K, Rc<Endpoint>>>,
+}
+
 pub struct ConnectionPool {
-    /// current connection state keyed by endpoint identity.
-    endpoints: RefCell<HashMap<EndpointKey, Rc<Endpoint>>>,
     /// maximum simultaneous socket reservations.
     limit: usize,
     /// connection settings for new backend sockets.
-    pub tcp: TcpConfig,
+    pub connect_timeout: Duration,
     /// maximum active streams per HTTP/2 connection.
     pub max_streams: usize,
     /// maximum idle age before a connection expires.
@@ -222,36 +225,31 @@ pub struct ConnectionPool {
     reaper: RefCell<Option<runtime::Task<()>>>,
 }
 
-impl ConnectionPool {
+impl<K: Eq + std::hash::Hash + Clone> Client<K> {
     /// initialize socket budgets and schedule idle eviction.
-    pub fn new(config: &RuntimeConfig) -> Rc<Self> {
-        let pool = Rc::new(Self {
-            endpoints: RefCell::new(HashMap::new()),
-            limit: config.upstream_connections_per_worker.get(),
-            tcp: config.tcp,
-            max_streams: config.http2_max_concurrent_streams as usize,
-            idle_timeout: config.upstream_idle_timeout,
-            upload_drain: config.connection_drain_timeout,
-            max_buffer: config.http_max_buffer,
-            http1: h1::limits(config.http_max_headers, config.http_max_buffer),
+    pub fn new(config: PoolConfig) -> Self {
+        let pool = ConnectionPool {
+            limit: config.max_connections.get(),
+            connect_timeout: config.connect_timeout,
+            max_streams: config.max_streams as usize,
+            idle_timeout: config.idle_timeout,
+            upload_drain: config.upload_drain,
+            max_buffer: config.max_buffer,
+            http1: h1::limits(config.max_headers, config.max_buffer),
             budget: Rc::new(Budget::default()),
             closed: Cell::new(false),
             reaper: RefCell::new(None),
-        });
+        };
         let budget = pool.budget.clone();
         let timeout = pool.idle_timeout;
         *pool.reaper.borrow_mut() = Some(runtime::spawn(async move {
             budget.expire(timeout).await;
         }));
-        pool
+        Self { pool, endpoints: RefCell::default() }
     }
 
     /// retain connections only for endpoints reachable through active routes.
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "TLS session caches do not participate in endpoint key equality or hashing"
-    )]
-    pub fn reconcile(&self, allowed: &HashSet<EndpointKey>) {
+    pub fn reconcile(&self, allowed: &HashSet<K>, origin: impl Fn(&K) -> Origin) {
         let mut endpoints = self.endpoints.borrow_mut();
         endpoints.retain(|address, endpoint| {
             if allowed.contains(address) {
@@ -269,31 +267,35 @@ impl ConnectionPool {
                     indexed: Cell::new(None),
                     serial: Cell::new(0),
                     changed: Notify::new(),
-                    key: key.clone(),
+                    origin: origin(key),
                     retired: ManualResetEvent::new(),
                     idle: RefCell::default(),
                     http2: RefCell::new(Vec::new()),
                     connecting: Cell::new(false),
-                    budget: self.budget.clone(),
+                    budget: self.pool.budget.clone(),
                 })
             });
         }
     }
 
     /// look up the current generation for a selected address.
-    pub fn endpoint(&self, key: EndpointKey) -> Option<Rc<Endpoint>> {
-        self.endpoints.borrow().get(&key).cloned()
+    pub(super) fn endpoint(&self, key: &K) -> Option<Rc<Endpoint>> {
+        self.endpoints.borrow().get(key).cloned()
     }
+}
 
+impl<K> Client<K> {
     /// retire all endpoint generations.
     pub fn close(&self) {
-        self.closed.set(true);
-        self.reaper.borrow_mut().take();
+        self.pool.closed.set(true);
+        self.pool.reaper.borrow_mut().take();
         for endpoint in self.endpoints.borrow().values() {
             endpoint.retire();
         }
     }
+}
 
+impl ConnectionPool {
     /// watch the global budget only after a dial actually fails to reserve.
     pub async fn wait_slot(&self, local: Notified<'_>) {
         tokio::select! {
@@ -331,7 +333,7 @@ impl ConnectionPool {
     }
 }
 
-impl Drop for ConnectionPool {
+impl<K> Drop for Client<K> {
     /// retire endpoint generations when the worker releases its pool.
     fn drop(&mut self) {
         self.close();

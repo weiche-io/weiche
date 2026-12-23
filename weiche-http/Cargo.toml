@@ -8,6 +8,10 @@ license = "MIT"
 publish = false
 
 [dependencies]
+asyncband = { version = "0.8.1", features = ["event", "shutdown"] }
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+httpdate = "1"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http-kit-h2 = "0.9"

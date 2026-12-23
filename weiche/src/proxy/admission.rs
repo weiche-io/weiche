@@ -21,15 +21,7 @@ pub struct ClusterSpec {
     pub tls: Option<Arc<BackendTls>>,
 }
 
-/// supported upstream HTTP wire protocols.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Protocol {
-    /// use HTTP/1.1 for upstream requests.
-    #[default]
-    Http1,
-    /// use HTTP/2 for upstream requests.
-    Http2,
-}
+pub use weiche_http::Protocol;
 
 /// identity of a pooled upstream transport.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

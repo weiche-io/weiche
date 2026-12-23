@@ -2753,6 +2753,7 @@ name = "weiche-http"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "asyncband",
  "bytes",
  "futures",
  "h3",
@@ -2762,9 +2763,12 @@ dependencies = [
  "http-body-util",
  "http-kit-h1",
  "http-kit-h2",
+ "httpdate",
  "rustls",
+ "serde",
  "stellio",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

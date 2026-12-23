@@ -49,3 +49,83 @@ pub fn strip_hop_headers(headers: &mut HeaderMap) {
         headers.remove(name);
     }
 }
+
+use super::{RequestBody, ResponseBody};
+use http::{Method, Request, Response, StatusCode, Version};
+use http_body::Body;
+use std::{io, time::SystemTime};
+/// choose framing for a new upload or a completed replay.
+pub fn prepare_upload(request: Request<RequestBody>) -> io::Result<Request<RequestBody>> {
+    let (mut head, mut body) = request.into_parts();
+    let http1 = head.version == Version::HTTP_11;
+    let headers = &mut head.headers;
+    let trailers = headers.contains_key(header::TRAILER);
+    if let RequestBody::Stream(upload) = &mut body {
+        upload.start(http1 && !trailers)?;
+    }
+    if !http1 {
+        return Ok(Request::from_parts(head, body));
+    }
+
+    if body.is_end_stream() {
+        // FIN rules out any announced trailers (RFC 9110 §6.6.2). a replay
+        // can also be known empty after the first attempt streamed chunked.
+        headers.remove(header::TRAILER);
+        headers.remove(header::TRANSFER_ENCODING);
+        // preserve explicit lengths and frame empty submissions (RFC 9110 §8.6).
+        if headers.contains_key(header::CONTENT_LENGTH)
+            || matches!(head.method, Method::POST | Method::PUT | Method::PATCH)
+        {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
+    } else if !trailers && let Some(length @ 1..) = body.size_hint().exact() {
+        // prefer the known body length even if a filter removed the field (RFC 9112 §6.3).
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.insert(header::CONTENT_LENGTH, length.into());
+    } else {
+        // even an unsized GET or HEAD can carry DATA or trailing fields.
+        set_chunked(headers);
+    }
+    Ok(Request::from_parts(head, body))
+}
+
+/// transfer coding and content length are mutually exclusive (RFC 9112 §6.2).
+fn set_chunked(headers: &mut HeaderMap) {
+    headers.remove(header::CONTENT_LENGTH);
+    headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+}
+
+/// choose downstream framing after all response filters, including for local errors.
+pub fn prepare_response(
+    response: &mut Response<ResponseBody>,
+    version: Version,
+    head: bool,
+) {
+    *response.version_mut() = version;
+    // a recipient with a clock supplies a missing Date before forwarding
+    // (RFC 9110 §6.6.1). local responses take the same path.
+    response.headers_mut().entry(header::DATE).or_insert_with(|| {
+        httpdate::fmt_http_date(SystemTime::now()).parse().expect("HTTP date")
+    });
+    let status = response.status();
+    let no_length = status.is_informational() || status == StatusCode::NO_CONTENT;
+    if no_length || head || status == StatusCode::NOT_MODIFIED {
+        // HEAD and 304 can describe the representation length (RFC 9110 §8.6).
+        if no_length {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+        } else if head
+            && let ResponseBody::Full(body) = response.body()
+            && let Some(len @ 1..) = body.size_hint().exact()
+        {
+            response.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+        }
+        // end the stream at the headers even when the codec has no request method.
+        *response.body_mut() = ResponseBody::Full(Default::default());
+    } else if version == Version::HTTP_11
+        && response.headers().contains_key(header::TRAILER)
+        && !response.body().is_end_stream()
+    {
+        // HTTP/1.1 needs chunked encoding to carry the trailing section.
+        set_chunked(response.headers_mut());
+    }
+}

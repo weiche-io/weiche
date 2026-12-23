@@ -1,15 +1,13 @@
 //! validate HTTP/1 upgrade negotiation and relay the switched protocol locally.
 use super::{
-    super::{
-        admission::Protocol,
-        http::{
-            h1::Socket,
-            wire::{ProxyError, header_tokens},
-        },
-    },
+    super::{Protocol, h1::Socket, wire::header_tokens},
     http1::Lease,
 };
 use http::{HeaderMap, HeaderValue, Request, Response, Version, header};
+
+/// malformed offer or unsupported upstream protocol.
+#[derive(Debug)]
+pub struct InvalidUpgrade;
 
 /// protocols offered by the downstream client.
 pub struct Upgrade {
@@ -45,15 +43,14 @@ impl Upgrade {
     pub fn request<B>(
         request: &Request<B>,
         protocol: Protocol,
-    ) -> Result<Option<Self>, ProxyError> {
+    ) -> Result<Option<Self>, InvalidUpgrade> {
         if !request.headers().contains_key(header::UPGRADE) {
             return Ok(None);
         }
         if protocol != Protocol::Http1 || request.version() != Version::HTTP_11 {
-            return Err(ProxyError::UnsupportedUpgrade);
+            return Err(InvalidUpgrade);
         }
-        let protocols =
-            protocols(request.headers()).ok_or(ProxyError::UnsupportedUpgrade)?;
+        let protocols = protocols(request.headers()).ok_or(InvalidUpgrade)?;
         Ok(Some(Self { protocols }))
     }
 

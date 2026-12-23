@@ -1,7 +1,6 @@
 //! exclusive HTTP/1 leases and idle connection reuse.
 use super::{
-    super::http::h1::{Socket, Upload},
-    connector::open,
+    super::h1::{Socket, Upload},
     pool::{ConnectionPool, Endpoint, Slot},
 };
 use std::{
@@ -115,9 +114,8 @@ impl ConnectionPool {
             }
             if let Some(slot) = self.try_reserve() {
                 drop(changed);
-                let io = endpoint
-                    .dial(self.tcp.connect_timeout, open(&endpoint.key, &self.tcp))
-                    .await?;
+                let io =
+                    endpoint.dial(self.connect_timeout, (endpoint.origin.open)()).await?;
                 let socket = Socket::new(io, self.http1.clone());
                 let connection = Connection { socket, _slot: slot, watch: None };
                 return Ok(Lease { connection, endpoint, reused: false, upload: None });

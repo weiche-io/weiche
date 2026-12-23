@@ -1,7 +1,7 @@
 //! adapt worker-local transport bodies for proxy dispatch.
-use super::super::{
-    net::h3,
-    up::{Http2Lease, PooledBody, TimedBody},
+use super::{
+    client::{Http2Lease, PooledBody, TimedBody},
+    h3,
 };
 use super::{
     h1::Incoming,

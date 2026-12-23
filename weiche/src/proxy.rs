@@ -7,7 +7,7 @@ use weiche_http::io;
 pub mod net;
 mod subscription;
 pub mod tls;
-pub mod up;
+
 mod watch;
 mod worker;
 

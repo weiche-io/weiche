@@ -134,7 +134,7 @@ async fn request(
                 mut reply = &mut route => {
                     // a blocked QUIC write must not suspend admission or its timer.
                     if let Ok(exchange) = &mut reply {
-                        super::super::up::Exchange::write(
+                        weiche_http::Exchange::write(
                             write, &mut exchange.upload, exchange.deadline,
                         ).await??;
                     }
@@ -152,10 +152,15 @@ async fn request(
                 return Ok(());
             }
         };
+        let status = reply.response.status();
+        if let Some(access) = access {
+            access.responded(status);
+        }
         reply
-            .deliver(access, metric, async |response| {
-                respond(&mut send, response, trace).await
-            })
+            .deliver(
+                || metric.finish(status),
+                async |response| respond(&mut send, response, trace).await,
+            )
             .await
     };
     let result = tokio::select! {

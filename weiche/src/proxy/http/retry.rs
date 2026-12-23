@@ -1,37 +1,10 @@
-//! retry a selected HTTP rule within its request deadline and additional attempt budget.
+//! apply the selected rule's retry policy to transport outcomes.
 use super::{
     Access, Cluster, Exchange, ProxyError, ProxyService, RequestBody, Selection, Upgrade,
-    replay::Replay,
-    wire::{prepare_upload, timed_out},
+    wire::timed_out,
 };
 use http::Request;
-
-/// an upload the route still owns, before handing it to a sender.
-enum Next {
-    /// start the original stream or frame a complete replay.
-    New(Request<RequestBody>, Option<usize>),
-    /// a prepared upload whose recorder is still intact.
-    Returned(Request<RequestBody>),
-}
-
-impl Next {
-    /// only the original stream carries a capture budget.
-    fn prepare(
-        self,
-        replay: &mut Option<Replay>,
-    ) -> Result<Request<RequestBody>, ProxyError> {
-        match self {
-            Self::Returned(request) => Ok(request),
-            Self::New(request, limit) => {
-                let request = prepare_upload(request)?;
-                let Some(limit) = limit else { return Ok(request) };
-                let (request, recording) = Replay::track(request, limit);
-                *replay = recording;
-                Ok(request)
-            }
-        }
-    }
-}
+use weiche_http::Failure;
 
 impl ProxyService {
     /// select a fresh endpoint of the same weighted Service for each route attempt.
@@ -39,7 +12,7 @@ impl ProxyService {
         &self,
         cluster: &Cluster,
         request: Request<RequestBody>,
-        mut upgrade: Option<Upgrade>,
+        upgrade: Option<Upgrade>,
         selection: &Selection,
         mut access: Option<&mut Access>,
     ) -> Result<Exchange, ProxyError> {
@@ -47,32 +20,14 @@ impl ProxyService {
         let mut remaining = policy.map_or(0, |p| p.attempts);
         let idempotent = request.method().is_idempotent();
         let budget = selection.budget;
-        // upgrades own a single transport and can only retry before dispatch.
-        let capture =
-            (remaining > 0 && upgrade.is_none()).then_some(self.pool.max_buffer);
-        let mut next = Next::New(request, capture);
-        let mut replay = None;
+        let mut next = self.pool.dispatch(request, upgrade, remaining > 0);
         loop {
             let key = cluster.select().ok_or(ProxyError::NoEndpoints)?;
-            let endpoint = self.pool.endpoint(key).ok_or(ProxyError::NoEndpoints)?;
-            let address = endpoint.key.address;
             if let Some(access) = access.as_deref_mut() {
-                access.forwarding(&endpoint.key);
+                access.forwarding(&key);
             }
-            // connection setup and response headers share one absolute deadline.
-            let end = budget.attempt();
-            let admission = self.pool.admit(&endpoint, upgrade.is_none());
-            let (result, unsent) = match budget.dispatch(end, admission).await {
-                Err(error) => (Err(error), Some(next)),
-                Ok(sender) => {
-                    let request = next.prepare(&mut replay)?;
-                    let mut pending = Some(request);
-                    let send =
-                        sender.send(&mut pending, &mut upgrade, end, policy.is_none());
-                    let result = budget.dispatch(end, send).await;
-                    (result, pending.map(Next::Returned))
-                }
-            };
+            let (result, retry_body) =
+                self.pool.send(&key, next, budget, policy.is_none()).await;
             let retry = policy.filter(|p| {
                 remaining > 0
                     && match &result {
@@ -82,16 +37,13 @@ impl ProxyService {
                         }
                         // an untouched request is safe for any method. after dispatch a
                         // timeout is ambiguous, so only idempotent requests may be repeated.
-                        Err(error) => {
-                            unsent.is_some()
-                                || super::h2::rejected(error)
-                                || (idempotent && timed_out(error))
-                        }
+                        Err(Failure::Unsent(_) | Failure::Rejected(_)) => true,
+                        Err(Failure::Dispatched(error)) => idempotent && timed_out(error),
+                        Err(Failure::Upload(_) | Failure::Unavailable) => false,
                     }
             });
             if let Some(retry) = retry
-                && let Some(request) = unsent
-                    .or_else(|| replay.as_ref()?.request().map(|r| Next::New(r, None)))
+                && let Some(request) = retry_body.request()
             {
                 // release this response stream and its pool capacity before sleeping.
                 drop(result);
@@ -101,7 +53,13 @@ impl ProxyService {
                 budget.backoff(retry.backoff).await.map_err(|_| ProxyError::Timeout)?;
                 continue;
             }
-            return result.map_err(|error| ProxyError::backend(address, error));
+            return result.map_err(|error| match error {
+                Failure::Unavailable => ProxyError::NoEndpoints,
+                Failure::Upload(error) => ProxyError::Upload(error),
+                Failure::Unsent(error)
+                | Failure::Rejected(error)
+                | Failure::Dispatched(error) => ProxyError::backend(key.address, error),
+            });
         }
     }
 }

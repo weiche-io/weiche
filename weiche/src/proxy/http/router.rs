@@ -1,10 +1,5 @@
 //! select HTTP routes by hostname, path, method, headers and query parameters.
-use super::super::{
-    admission::Cluster,
-    hostname_matches,
-    net::route::weighted_by,
-    up::{Deadlines, Timeouts},
-};
+use super::super::{admission::Cluster, hostname_matches, net::route::weighted_by};
 use super::{cors, filter::Filters};
 use ::http::{HeaderMap, Request, Uri};
 use regex::Regex;
@@ -18,6 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use weiche_http::{Deadlines, Timeouts};
 
 /// action selected after a route matches.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

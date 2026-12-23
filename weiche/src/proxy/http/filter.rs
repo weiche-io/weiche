@@ -1,5 +1,4 @@
 //! apply validated HTTPRoute filters without decoding the request path or query.
-use super::super::up::Exchange;
 use super::router::Selection;
 use super::wire::{
     ProxyError, header_tokens, host_authority, join_cookies, strip_hop_headers,
@@ -13,6 +12,7 @@ use http::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use weiche_http::Exchange;
 
 /// transformations shared by rule and backend reference filters.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

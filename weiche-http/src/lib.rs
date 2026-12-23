@@ -38,3 +38,24 @@ impl Trace {
         self.record(if bytes == 0 { Event::UpEof } else { Event::Up }, bytes);
     }
 }
+
+mod body;
+mod client;
+mod replay;
+mod upload;
+pub use body::{RequestBody, ResponseBody};
+pub use client::{
+    Client, Deadlines, Dispatch, Exchange, Failure, Origin, PoolConfig, Retry, Timeouts,
+    Upgrade,
+};
+use serde::{Deserialize, Serialize};
+
+/// supported upstream HTTP wire protocols.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Protocol {
+    /// use HTTP/1.1 for upstream requests.
+    #[default]
+    Http1,
+    /// use HTTP/2 for upstream requests.
+    Http2,
+}

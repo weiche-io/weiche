@@ -1,6 +1,6 @@
 //! a shared HTTP/2 connection and its active request and response streams.
 use super::{
-    super::http::{RequestBody, ResponseBody, h2},
+    super::{RequestBody, ResponseBody, h2},
     connector::Connected,
     deadline::TimedBody,
     pool::{ConnectionPool, Endpoint, Slot},
@@ -48,7 +48,7 @@ impl ConnectionPool {
                 let transport = tokio::select! {
                     biased;
                     lease = self.wait_http2(endpoint) => return lease,
-                    result = endpoint.dial(self.tcp.connect_timeout, self.connect_http2(endpoint)) => result?,
+                    result = endpoint.dial(self.connect_timeout, self.connect_http2(endpoint)) => result?,
                 };
                 let connection = Rc::new(Http2Connection {
                     transport,

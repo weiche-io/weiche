@@ -9,7 +9,6 @@ use super::{
             },
         },
         net::route::{StreamRoute, Transport},
-        up::Timeouts,
     },
     Inputs,
     compile::RouteReport,
@@ -40,6 +39,7 @@ use weiche_gtwapi::v1::{
     tlsroutes::TlsRoute,
     udproutes::UdpRoute,
 };
+use weiche_http::Timeouts;
 
 /// errors which prevent the route itself from being accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -302,10 +302,15 @@ impl Server {
                 };
                 let tunnel = exchange.tunnel.take();
                 let close = owner.guard.is_shutdown_requested();
+                let status = exchange.response.status();
+                if let Some(access) = access {
+                    access.responded(status);
+                }
                 let keep_alive = exchange
-                    .deliver(access, metric, async |response| {
-                        socket.respond(&info, response, close).await
-                    })
+                    .deliver(
+                        || metric.finish(status),
+                        async |response| socket.respond(&info, response, close).await,
+                    )
                     .await?;
                 if let Some(tunnel) = tunnel {
                     tunnel.relay(&mut socket).await?;
@@ -399,8 +404,12 @@ impl Server {
                 }
             }
         };
+        let status = exchange.response.status();
+        if let Some(access) = access {
+            access.responded(status);
+        }
         exchange
-            .deliver(access, metric, |response| stream.respond(response))
+            .deliver(|| metric.finish(status), |response| stream.respond(response))
             .await
     }
 }

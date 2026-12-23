@@ -1,29 +1,25 @@
 //! worker-local service composition; keep-alive requests borrow the current view.
 pub mod access;
 pub use weiche_http::{h1, h2};
-mod body;
+mod connector;
 pub mod cors;
 pub mod filter;
 
 mod hops;
-mod replay;
+
 mod retry;
 pub mod router;
 pub mod server;
-mod upload;
+
 pub mod wire;
 
 use super::{
     super::metrics::{RequestGuard, WorkerMetrics},
     admission::{Cluster, EndpointKey},
     config::{PublishedSnapshot, RuntimeConfig},
-    up::{ConnectionPool, Exchange, Upgrade},
 };
 use access::Access;
-pub use body::{RequestBody, ResponseBody};
-use http::{
-    HeaderValue, Method, Request, Response, StatusCode, Version, header, uri::Authority,
-};
+use http::{HeaderValue, Method, Request, StatusCode, Version, header, uri::Authority};
 use router::Selection;
 use server::Binding;
 use std::{
@@ -35,32 +31,12 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+use weiche_http::{Client, Exchange, PoolConfig, Upgrade};
+pub use weiche_http::{RequestBody, ResponseBody};
 use wire::{
     ProxyError, is_grpc, join_cookies, normalize_authority, prepare_request,
     strip_hop_headers,
 };
-
-impl Exchange {
-    /// log the selected status immediately but count success only after the codec flushes.
-    pub async fn deliver<T>(
-        mut self,
-        access: Option<Access>,
-        metric: RequestGuard,
-        send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let status = self.response.status();
-        if let Some(access) = access {
-            access.responded(status);
-        }
-        let write = send(self.response);
-        let result = Self::write(write, &mut self.upload, self.deadline).await??;
-        metric.finish(status);
-        if let Some(upload) = self.upload {
-            upload.finish(self.deadline).await;
-        }
-        Ok(result)
-    }
-}
 
 /// each worker owns its rotation cursors, indexed by the shared Gateway's backend IDs.
 struct WorkerView {
@@ -107,7 +83,8 @@ pub struct ProxyService {
     /// current route snapshot for new requests.
     view: RefCell<WorkerView>,
     /// pool reconciled when the active snapshot changes.
-    pool: Rc<ConnectionPool>,
+    pool: Client<EndpointKey>,
+    tcp: super::config::TcpConfig,
     /// worker-local cache-line-aligned metric shard.
     metrics: Arc<WorkerMetrics>,
     /// alternative services for the HTTPS sockets with a bound QUIC endpoint.
@@ -122,12 +99,22 @@ impl ProxyService {
         metrics: Arc<WorkerMetrics>,
     ) -> Self {
         let (view, endpoints) = WorkerView::prepare(snapshot, None);
-        let pool = ConnectionPool::new(runtime);
-        pool.reconcile(&endpoints);
+        let tcp = runtime.tcp;
+        let pool = Client::new(PoolConfig {
+            max_connections: runtime.upstream_connections_per_worker,
+            max_streams: runtime.http2_max_concurrent_streams,
+            max_headers: runtime.http_max_headers,
+            max_buffer: runtime.http_max_buffer,
+            connect_timeout: tcp.connect_timeout,
+            idle_timeout: runtime.upstream_idle_timeout,
+            upload_drain: runtime.connection_drain_timeout,
+        });
+        pool.reconcile(&endpoints, |key| connector::origin(key, tcp));
         Self {
             view: RefCell::new(view),
             advertised: RefCell::default(),
             pool,
+            tcp,
             metrics,
         }
     }
@@ -140,7 +127,8 @@ impl ProxyService {
         let (next, endpoints) =
             WorkerView::prepare(snapshot.clone(), Some(&self.view.borrow()));
         // no await separates retiring old endpoints from publishing the new index.
-        self.pool.reconcile(&endpoints);
+        self.pool
+            .reconcile(&endpoints, |key| connector::origin(key, self.tcp));
         *self.view.borrow_mut() = next;
     }
 
@@ -300,7 +288,8 @@ impl ProxyService {
         }
         let filters = &backend.filters;
         let cluster = &backend.cluster;
-        let upgrade = Upgrade::request(&request, cluster.spec.protocol)?;
+        let upgrade = Upgrade::request(&request, cluster.spec.protocol)
+            .map_err(|_| ProxyError::UnsupportedUpgrade)?;
         let (mut head, body) = request.into_parts();
         let (authority, trailers) = filter::request_headers(
             &mut head,

@@ -1,10 +1,10 @@
 //! request dispatch and conservative retry over the worker's connection pool.
-use super::super::http::{
+use super::super::{
     RequestBody, ResponseBody,
     h1::{self, Reply},
 };
 use super::{
-    super::admission::Protocol,
+    super::Protocol,
     deadline::TimedBody,
     http1::Lease,
     http2::Http2Lease,
@@ -131,7 +131,7 @@ impl ConnectionPool {
         endpoint: &'a Rc<Endpoint>,
         reuse: bool,
     ) -> anyhow::Result<Sender<'a>> {
-        match endpoint.key.protocol {
+        match endpoint.origin.protocol {
             Protocol::Http1 => {
                 let lease = self.acquire(endpoint.clone(), reuse).await?;
                 Ok(Sender::Http1 {
@@ -200,5 +200,21 @@ impl Lease {
             upload: writer,
             deadline: end,
         })
+    }
+}
+impl Exchange {
+    /// complete accounting when the downstream codec accepts the final frame.
+    pub async fn deliver<T>(
+        mut self,
+        complete: impl FnOnce(),
+        send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let write = send(self.response);
+        let result = Self::write(write, &mut self.upload, self.deadline).await??;
+        complete();
+        if let Some(upload) = self.upload {
+            upload.finish(self.deadline).await;
+        }
+        Ok(result)
     }
 }
