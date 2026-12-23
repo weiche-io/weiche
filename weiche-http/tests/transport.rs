@@ -332,3 +332,63 @@ fn failed_downstream_delivery_does_not_report_success() {
         io::ErrorKind::BrokenPipe
     );
 }
+
+/// keep the receive half alive while the server sends a complete early response.
+struct Early(tokio::sync::mpsc::UnboundedSender<RequestBody>);
+
+impl Service for Early {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        request: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        self.0.send(request.into_body()).unwrap();
+        Ok((Exchange::local(StatusCode::ACCEPTED, "accepted"), || {}))
+    }
+}
+
+#[test]
+fn early_http2_reply_drains_the_upload_after_response_delivery() {
+    run(async {
+        let (source, request) = pending_upload().await;
+        let request = Request::post("http://localhost/")
+            .version(Version::HTTP_2)
+            .body(request.into_body())
+            .unwrap();
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let service = Early(send);
+        let delivered = tokio::sync::Notify::new();
+        let proxy = async {
+            let dispatch = client.dispatch(request, None, true);
+            let (result, retry) = client.send(&(), dispatch, budget(), false).await;
+            let exchange = result.unwrap();
+            assert_eq!(exchange.response.status(), StatusCode::ACCEPTED);
+            assert!(retry.request().is_none());
+            exchange
+                .deliver(
+                    || delivered.notify_one(),
+                    async |response| {
+                        let body = response.into_body().collect().await?.to_bytes();
+                        assert_eq!(body, "accepted");
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        };
+        let upload = async {
+            // only start uploading after the downstream has received the final reply.
+            delivered.notified().await;
+            source.write_all(b"body").await.unwrap();
+            let body = receive.recv().await.unwrap().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "body");
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &service) => panic!("unexpected close"),
+            _ = async { futures::join!(proxy, upload); } => {}
+        }
+    });
+}
