@@ -161,3 +161,10 @@ impl Body for Recording {
         self.source.size_hint()
     }
 }
+
+impl From<Bytes> for RequestBody {
+    /// build an already complete upload without requiring a downstream socket.
+    fn from(bytes: Bytes) -> Self {
+        Self::Buffered(Buffered { bytes, trailers: None })
+    }
+}
