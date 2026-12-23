@@ -104,7 +104,7 @@ fn set_chunked(headers: &mut HeaderMap) {
 }
 
 /// choose downstream framing after all response filters, including for local errors.
-pub fn prepare_response(
+pub(crate) fn prepare_response(
     response: &mut Response<ResponseBody>,
     version: Version,
     head: bool,

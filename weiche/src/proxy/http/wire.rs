@@ -8,7 +8,6 @@ use http::{
 };
 use std::{io, net::SocketAddr};
 use weiche_http::Exchange;
-pub use weiche_http::wire::prepare_response;
 
 /// routing, upload and forwarding errors for a single request.
 pub enum ProxyError {
@@ -119,8 +118,7 @@ impl ProxyError {
         };
         if grpc && let Some(code) = grpc_code {
             let mut exchange = Exchange::local(S::OK, "");
-            *exchange.response.version_mut() = Version::HTTP_2;
-            let headers = exchange.response.headers_mut();
+            let headers = exchange.headers_mut();
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/grpc"),
@@ -129,7 +127,7 @@ impl ProxyError {
             return Ok(exchange);
         }
         let mut exchange = Exchange::local(status, text);
-        exchange.response.headers_mut().insert(
+        exchange.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );

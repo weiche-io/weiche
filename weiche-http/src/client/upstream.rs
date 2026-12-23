@@ -14,7 +14,7 @@ use super::{
 };
 use bytes::Bytes;
 use futures::future::LocalBoxFuture;
-use http::{Request, Response, StatusCode};
+use http::{HeaderMap, Request, Response, StatusCode, Version};
 use http_body_util::Full;
 use std::{
     future::poll_fn,
@@ -63,22 +63,53 @@ impl Upload {
     }
 }
 
-/// a response with its streaming budget and optional upgraded transport.
+/// a switched connection cannot simultaneously have an HTTP upload.
+enum Pending {
+    None,
+    Upload(Upload),
+    Tunnel(Box<Tunnel>),
+}
+
+/// a response and all remaining work for its exchange. filters may edit
+/// headers, but only delivery can consume the body and its live upload.
 pub struct Exchange {
-    /// downstream response with its local payload or leased backend body.
-    pub response: Response<ResponseBody>,
-    /// dedicated connection after a validated switching response.
-    pub(crate) tunnel: Option<Tunnel>,
-    /// an early response can still have a live request writer.
-    pub(super) upload: Option<Upload>,
-    /// absolute cutoff for streaming and flushing the response.
-    pub(super) deadline: Option<Instant>,
+    response: Response<ResponseBody>,
+    pending: Pending,
+    deadline: Option<Instant>,
 }
 
 impl Exchange {
+    /// retain the upload until the response is delivered or abandoned.
+    pub(super) fn upstream(
+        response: Response<ResponseBody>,
+        upload: Option<Upload>,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            response,
+            pending: upload.map_or(Pending::None, Pending::Upload),
+            deadline,
+        }
+    }
+
+    /// response selected for delivery or retry.
+    pub fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    /// apply response filters before the downstream codec chooses framing.
+    pub fn headers_mut(&mut self) -> &mut HeaderMap {
+        self.response.headers_mut()
+    }
+
+    /// use the original downstream method and version after routing.
+    pub(crate) fn prepare(&mut self, version: Version, head: bool) {
+        super::super::wire::prepare_response(&mut self.response, version, head);
+    }
+
     /// reapply the negotiated fields after the caller has filtered the response.
     pub fn restore_upgrade(&mut self) {
-        if let Some(tunnel) = &self.tunnel {
+        if let Pending::Tunnel(tunnel) = &self.pending {
             tunnel.restore(self.response.headers_mut());
         }
     }
@@ -88,22 +119,22 @@ impl Exchange {
         &mut self,
         write: impl Future<Output = T>,
     ) -> io::Result<T> {
-        Self::write(write, &mut self.upload, self.deadline).await
+        Self::write(write, &mut self.pending, self.deadline).await
     }
 
     /// poll the request writer even while a downstream write stalls. a late
     /// upload error cannot replace the response already selected for delivery.
     async fn write<T>(
         write: impl Future<Output = T>,
-        upload: &mut Option<Upload>,
+        pending: &mut Pending,
         end: Option<Instant>,
     ) -> io::Result<T> {
         let write = async {
             let mut write = std::pin::pin!(write);
-            if let Some(active) = upload {
+            if let Pending::Upload(active) = pending {
                 tokio::select! {
                     result = &mut write => return result,
-                    _ = active.progress() => *upload = None,
+                    _ = active.progress() => *pending = Pending::None,
                 }
             }
             write.await
@@ -116,17 +147,30 @@ impl Exchange {
 
     /// complete accounting when the downstream codec accepts the final frame.
     pub async fn deliver<T>(
-        mut self,
+        self,
         complete: impl FnOnce(),
         send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.deliver_with_tunnel(complete, send)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// transfer a switched socket to the HTTP/1 driver only after a successful 101.
+    pub(crate) async fn deliver_with_tunnel<T>(
+        mut self,
+        complete: impl FnOnce(),
+        send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(T, Option<Box<Tunnel>>)> {
         let write = send(self.response);
-        let result = Self::write(write, &mut self.upload, self.deadline).await??;
+        let result = Self::write(write, &mut self.pending, self.deadline).await??;
         complete();
-        if let Some(upload) = self.upload {
-            upload.finish(self.deadline).await;
+        match self.pending {
+            Pending::Tunnel(tunnel) => return Ok((result, Some(tunnel))),
+            Pending::Upload(upload) => upload.finish(self.deadline).await,
+            Pending::None => {}
         }
-        Ok(result)
+        Ok((result, None))
     }
 
     /// complete a local response without an upstream transport or attempt deadline.
@@ -134,12 +178,7 @@ impl Exchange {
         let body = Full::new(content.into());
         let mut response = Response::new(ResponseBody(ResponseKind::Full(body)));
         *response.status_mut() = status;
-        Self {
-            response,
-            tunnel: None,
-            upload: None,
-            deadline: None,
-        }
+        Self { response, pending: Pending::None, deadline: None }
     }
 }
 
@@ -216,20 +255,23 @@ impl Lease {
     ) -> anyhow::Result<Exchange> {
         let writer = upload.as_ref().map(|writer| Upload::Http1(Rc::downgrade(writer)));
         self.upload = upload;
-        let (response, tunnel) = if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let (response, pending) = if response.status() == StatusCode::SWITCHING_PROTOCOLS
+        {
             let offer = upgrade
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("unexpected backend upgrade"))?;
             let tunnel = offer.accept(&response, self)?;
-            (response.map(PooledBody::upgraded), Some(tunnel))
+            (response.map(PooledBody::upgraded), Pending::Tunnel(Box::new(tunnel)))
         } else {
-            (PooledBody::attach(response, self, keep_alive), None)
+            (
+                PooledBody::attach(response, self, keep_alive),
+                writer.map_or(Pending::None, Pending::Upload),
+            )
         };
         Ok(Exchange {
             response: response
                 .map(|body| ResponseBody(ResponseKind::Http1(TimedBody::new(body, end)))),
-            tunnel,
-            upload: writer,
+            pending,
             deadline: end,
         })
     }

@@ -121,7 +121,7 @@ async fn exchange(
     let exchange = async {
         let interim = continue_response(&req);
         let reply = 'routing: {
-            let mut route = std::pin::pin!(service.call(peer, req));
+            let mut route = std::pin::pin!(super::server::route(service, peer, req));
             // skip 100 for an immediate final response. once a write starts
             // it must finish before the final headers, even if routing wins.
             let Some(response) = interim else { break 'routing route.await };

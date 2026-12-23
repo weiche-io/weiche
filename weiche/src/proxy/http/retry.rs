@@ -32,9 +32,7 @@ impl ProxyService {
                 remaining > 0
                     && match &result {
                         // a listed status is an explicit rejection under the selected rule.
-                        Ok(exchange) => {
-                            p.codes.contains(&exchange.response.status().as_u16())
-                        }
+                        Ok(exchange) => p.codes.contains(&exchange.status().as_u16()),
                         // an untouched request is safe for any method. after dispatch a
                         // timeout is ambiguous, so only idempotent requests may be repeated.
                         Err(Failure::Unsent(_) | Failure::Rejected(_)) => true,

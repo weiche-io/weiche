@@ -197,7 +197,6 @@ impl ProxyService {
     ) -> io::Result<Exchange> {
         let start = Instant::now();
         let version = request.version();
-        let head = request.method() == Method::HEAD;
         let finish = |mut exchange: Exchange, selection: Option<Selection>| {
             if listener.tls
                 && version != Version::HTTP_3
@@ -206,7 +205,6 @@ impl ProxyService {
                 && **active == *listener
             {
                 exchange
-                    .response
                     .headers_mut()
                     .entry(header::ALT_SVC)
                     .or_insert_with(|| value.clone());
@@ -214,7 +212,6 @@ impl ProxyService {
             if let Some(selection) = selection {
                 filter::response(&mut exchange, selection);
             }
-            wire::prepare_response(&mut exchange.response, version, head);
             Ok(exchange)
         };
         if request.method() == Method::CONNECT
@@ -274,7 +271,7 @@ impl ProxyService {
         {
             let location = filter::location(r, listener, original, request.uri())?;
             let mut exchange = Exchange::local(r.status, "");
-            exchange.response.headers_mut().insert(header::LOCATION, location);
+            exchange.headers_mut().insert(header::LOCATION, location);
             return Ok(exchange);
         }
         let backend = backend.ok_or(ProxyError::InvalidBackend)?;
@@ -316,7 +313,7 @@ impl ProxyService {
         let request = Request::from_parts(head, body);
         let mut exchange =
             self.dispatch(cluster, request, upgrade, selection, access).await?;
-        strip_hop_headers(exchange.response.headers_mut());
+        strip_hop_headers(exchange.headers_mut());
         Ok(exchange)
     }
 }

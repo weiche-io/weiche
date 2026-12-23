@@ -141,8 +141,7 @@ pub fn request_headers(
 
 /// apply backend and rule filters before restoring upgrade and CORS headers.
 pub fn response(exchange: &mut Exchange, selection: Selection) {
-    let response = &mut exchange.response;
-    let headers = response.headers_mut();
+    let headers = exchange.headers_mut();
     let backend_changes = selection
         .backend
         .as_ref()
@@ -154,7 +153,7 @@ pub fn response(exchange: &mut Exchange, selection: Selection) {
     }
     exchange.restore_upgrade();
     if let Some(cors) = selection.cors {
-        cors.apply(exchange.response.headers_mut());
+        cors.apply(exchange.headers_mut());
     }
 }
 

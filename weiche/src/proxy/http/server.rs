@@ -264,7 +264,7 @@ impl Service for Handler<'_> {
                 .service
                 .call(self.listener, self.tls_listener, peer, request, access.as_mut())
                 .await?;
-            let status = exchange.response.status();
+            let status = exchange.status();
             if let Some(access) = access {
                 access.responded(status);
             }

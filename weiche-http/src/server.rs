@@ -6,7 +6,7 @@ use futures::{
     future::{Fuse, FusedFuture},
     stream,
 };
-use http::Request;
+use http::{Method, Request};
 use http_kit_h1::Limits;
 use std::{
     io,
@@ -30,6 +30,21 @@ pub trait Service {
         peer: SocketAddr,
         request: Request<RequestBody>,
     ) -> impl Future<Output = io::Result<(Exchange, impl FnOnce())>>;
+}
+
+/// choose framing after application filters using the original downstream head.
+/// construct the handler synchronously so an immediate reset is observable.
+pub(super) fn route(
+    service: &impl Service,
+    peer: SocketAddr,
+    request: Request<RequestBody>,
+) -> impl Future<Output = io::Result<(Exchange, impl FnOnce())>> {
+    let version = request.version();
+    let head = request.method() == Method::HEAD;
+    service.call(peer, request).map_ok(move |(mut exchange, complete)| {
+        exchange.prepare(version, head);
+        (exchange, complete)
+    })
 }
 
 /// protocol limits shared by the connections of a worker.
@@ -95,10 +110,12 @@ impl Server {
             };
             let Some((mut info, request)) = next else { break };
             let mut active = std::pin::pin!(async {
-                let (mut exchange, complete) = {
-                    let mut route = std::pin::pin!(
-                        service.call(peer, request.map(RequestBody::from))
-                    );
+                let (exchange, complete) = {
+                    let mut route = std::pin::pin!(route(
+                        service,
+                        peer,
+                        request.map(RequestBody::from)
+                    ));
                     // only look ahead when the upload no longer owns the reader.
                     tokio::select! {
                         biased;
@@ -111,10 +128,9 @@ impl Server {
                         }
                     }
                 };
-                let tunnel = exchange.tunnel.take();
                 let close = stopping.is_shutdown_requested();
-                let keep_alive = exchange
-                    .deliver(complete, async |response| {
+                let (keep_alive, tunnel) = exchange
+                    .deliver_with_tunnel(complete, async |response| {
                         socket.respond(&info, response, close).await
                     })
                     .await?;
@@ -189,7 +205,7 @@ impl Server {
         let request = request.map(RequestBody::http2);
         let mut interim = continue_response(&request);
         let (exchange, complete) = {
-            let mut route = std::pin::pin!(service.call(peer, request));
+            let mut route = std::pin::pin!(route(service, peer, request));
             loop {
                 tokio::select! {
                     biased;

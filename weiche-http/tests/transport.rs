@@ -99,12 +99,20 @@ async fn serve_one(listener: &TcpListener, protocol: Protocol, service: &impl Se
     .unwrap();
 }
 
+/// always drive pending requests while reading their replies.
+async fn collect(exchange: Exchange) -> Bytes {
+    exchange
+        .deliver(|| {}, async |res| Ok(res.into_body().collect().await?.to_bytes()))
+        .await
+        .unwrap()
+}
+
 async fn echo(client: &Client<()>, protocol: Protocol, bytes: Bytes) {
     let dispatch = post(client, protocol, bytes.clone());
     let (result, _) = client.send(&(), dispatch, budget(), false).await;
-    let response = result.unwrap().response;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), bytes);
+    let exchange = result.unwrap();
+    assert_eq!(exchange.status(), StatusCode::OK);
+    assert_eq!(collect(exchange).await, bytes);
 }
 
 #[test]
@@ -265,8 +273,7 @@ fn retirement_cancels_a_pending_dial_and_preserves_the_unsent_request() {
             _ = async {
                 let next = retry.request().unwrap();
                 let (result, _) = client.send(&(), next, budget(), false).await;
-                let body = result.unwrap().response.into_body();
-                let bytes = body.collect().await.unwrap().to_bytes();
+                let bytes = collect(result.unwrap()).await;
                 assert_eq!(&bytes[..], b"unsent");
             } => {}
         }
@@ -365,7 +372,7 @@ fn early_http2_reply_drains_the_upload_after_response_delivery() {
             let dispatch = client.dispatch(request, None, true);
             let (result, retry) = client.send(&(), dispatch, budget(), false).await;
             let exchange = result.unwrap();
-            assert_eq!(exchange.response.status(), StatusCode::ACCEPTED);
+            assert_eq!(exchange.status(), StatusCode::ACCEPTED);
             assert!(retry.request().is_none());
             exchange
                 .deliver(
@@ -422,14 +429,8 @@ fn http2_preserves_a_complete_reply_when_the_peer_stops_the_upload() {
             let (reply, _) = client.send(&(), dispatch, budget(), false).await;
             // RFC 9113 §8.1 preserves the complete response after NO_ERROR.
             let reply = reply.unwrap();
-            assert_eq!(reply.response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-            let bytes = reply
-                .deliver(
-                    || {},
-                    async |res| Ok(res.into_body().collect().await?.to_bytes()),
-                )
-                .await
-                .unwrap();
+            assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let bytes = collect(reply).await;
             assert_eq!(bytes, b"too big"[..]);
         };
         tokio::select! {

@@ -203,11 +203,6 @@ impl Http2Lease {
         };
         let (head, body) = response.into_parts();
         let body = ResponseBody(ResponseKind::Http2(TimedBody::guarded(body, self, end)));
-        Ok(Exchange {
-            response: Response::from_parts(head, body),
-            tunnel: None,
-            upload: writer,
-            deadline: end,
-        })
+        Ok(Exchange::upstream(Response::from_parts(head, body), writer, end))
     }
 }
