@@ -616,6 +616,54 @@ fn cancelling_one_http2_stream_resets_its_handler_and_keeps_the_connection() {
     });
 }
 
+/// report whether delivery invoked its callback or dropped it on cancellation.
+struct LargeReply(tokio::sync::mpsc::UnboundedSender<bool>);
+
+impl Service for LargeReply {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        _: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        let done = std::mem::DropGuard::new(false, |done| self.0.send(done).unwrap());
+        let response = Exchange::local(StatusCode::OK, vec![1; 512 * 1024]);
+        Ok((response, move || {
+            let mut done = done;
+            *done = true;
+        }))
+    }
+}
+
+#[test]
+fn http2_reset_after_headers_cancels_delivery_and_preserves_the_next_stream() {
+    run(async {
+        let listener = listen();
+        let client = limited_client(1, 1);
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let (send, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+        let service = LargeReply(send);
+        let requests = async {
+            let request = || post(&client, Protocol::Http2, Bytes::new());
+            let (reply, _) = client.send(&(), request(), budget(), false).await;
+            let reply = reply.unwrap();
+            // headers alone cannot complete a response larger than the receive window.
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert!(outcomes.try_recv().is_err());
+            drop(reply);
+            assert!(!outcomes.recv().await.unwrap());
+
+            // the reset must free both the local slot and the peer's connection credit.
+            let (reply, _) = client.send(&(), request(), budget(), false).await;
+            assert_eq!(collect(reply.unwrap()).await.len(), 512 * 1024);
+            assert!(outcomes.recv().await.unwrap());
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &service) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
 #[test]
 fn failed_downstream_delivery_does_not_report_success() {
     let exchange = Exchange::local(StatusCode::OK, "hello");
