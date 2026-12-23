@@ -241,6 +241,37 @@ fn http2_reuse_cancels_the_losing_handshake_and_frees_its_slot() {
 }
 
 #[test]
+fn http2_open_failure_releases_the_only_reservation() {
+    run(async {
+        let listener = listen();
+        let client = limited_client(1, 1);
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let requests = async {
+            // the codec rejects a missing authority after admission, before stream creation.
+            let request = Request::get("/")
+                .version(Version::HTTP_2)
+                .body(Bytes::new().into())
+                .unwrap();
+            let dispatch = client.dispatch(request, None, false);
+            let (result, retry) = client.send(&(), dispatch, budget(), false).await;
+            let Err(weiche_http::Failure::Unsent(error)) = result else {
+                panic!("invalid head entered the transport")
+            };
+            assert!(matches!(
+                error.downcast_ref::<http_kit_h2::Error>(),
+                Some(http_kit_h2::Error::MissingAuthority)
+            ));
+            assert!(retry.request().is_some());
+            echo(&client, Protocol::Http2, Bytes::from_static(b"next")).await;
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &Echo(None)) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+#[test]
 fn http2_multiplexes_bodies_larger_than_the_flow_control_window() {
     run(async {
         let listener = listen();
@@ -644,6 +675,69 @@ fn early_http2_reply_drains_the_upload_after_response_delivery() {
         tokio::select! {
             _ = serve_one(&listener, Protocol::Http2, &service) => panic!("unexpected close"),
             _ = async { futures::join!(proxy, upload); } => {}
+        }
+    });
+}
+
+#[test]
+fn retired_http2_connection_drains_the_last_upload_before_replacement() {
+    run(async {
+        let (source, request) = pending_upload().await;
+        let request = Request::post("http://localhost/")
+            .version(Version::HTTP_2)
+            .body(request.into_body())
+            .unwrap();
+        let old = listen();
+        let new = listen();
+        let client = limited_client(1, 1);
+        connect(&client, old.local_addr().unwrap(), Protocol::Http2);
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let service = Early(send);
+        let requests = async {
+            let dispatch = client.dispatch(request, None, false);
+            let (result, _) = client.send(&(), dispatch, budget(), false).await;
+            let delivered = tokio::sync::Notify::new();
+            let reply = result.unwrap().deliver(
+                || delivered.notify_one(),
+                async |reply| {
+                    reply.into_body().collect().await?;
+                    Ok(())
+                },
+            );
+            let mut reply = std::pin::pin!(reply);
+            tokio::select! {
+                _ = delivered.notified() => {}
+                _ = &mut reply => panic!("upload ended before its source was ready"),
+            }
+            // the upload is now the sole owner of a retired transport.
+            client.reconcile(&Default::default(), |_| unreachable!());
+            let dialed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let address = new.local_addr().unwrap();
+            client.reconcile(&[()].into(), |_| {
+                let dialed = dialed.clone();
+                Origin::new(address, Protocol::Http2, move || {
+                    dialed.set(true);
+                    async move { Ok(Io::plain(TcpStream::connect(address).await?)) }
+                })
+            });
+            let mut next = std::pin::pin!(echo(
+                &client,
+                Protocol::Http2,
+                Bytes::from_static(b"next")
+            ));
+            assert!(futures::poll!(&mut next).is_pending());
+            assert!(!dialed.get(), "retirement released a socket still in use");
+            source.write_all(b"body").await.unwrap();
+            let body = receive.recv().await.unwrap();
+            let (result, data, ()) = futures::join!(reply, body.collect(), next);
+            result.unwrap();
+            // END_STREAM must reach the old peer even when no new request can reuse it.
+            assert_eq!(data.unwrap().to_bytes(), "body");
+        };
+        let replacement = Echo(None);
+        tokio::select! {
+            _ = serve_one(&new, Protocol::Http2, &replacement) => panic!("unexpected close"),
+            _ = async { futures::join!(serve_one(&old, Protocol::Http2, &service), requests); } => {}
         }
     });
 }
