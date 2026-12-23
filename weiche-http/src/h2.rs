@@ -46,7 +46,7 @@ pub type Incoming = stream::Receive<ClientSide>;
 pub type Respond = Writer<ServerSide>;
 
 /// published only after the peer grants the first stream.
-pub type Client = Rc<Sender>;
+pub type Client = Rc<Connection<ClientSide>>;
 
 /// distinguish a peer concurrency limit from local write backpressure.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,11 +54,6 @@ pub enum Capacity {
     Ready,
     Full,
     Blocked,
-}
-
-pub struct Sender {
-    connection: Rc<Connection<ClientSide>>,
-    waiting: Cell<Option<Capacity>>,
 }
 
 /// only upstream protocol errors establish that a dispatched request was
@@ -156,10 +151,7 @@ pub async fn connect(
     config.limits.max_header_list_size = limit as u32;
     let mut driver =
         Driver::new(io, ProtoConn::new_client(&config, Instant::now()), limit);
-    let sender = Rc::new(Sender {
-        connection: driver.connection.clone(),
-        waiting: Cell::new(None),
-    });
+    let sender = driver.connection.clone();
     let mut drive = Box::pin(async move {
         while let Some(event) = driver.next(|_| false).await? {
             driver.connection.dispatch(event);
@@ -195,18 +187,18 @@ pub async fn connect(
     Ok((sender, run))
 }
 
-impl Sender {
+impl Connection<ClientSide> {
     pub fn closing(&self) -> bool {
-        self.connection.closed.get() || self.connection.proto.borrow().is_closing()
+        self.closed.get() || self.proto.borrow().is_closing()
     }
 
     fn state(&self) -> Capacity {
-        let proto = self.connection.proto.borrow();
-        if self.connection.output.borrow().room() == 0 {
+        let proto = self.proto.borrow();
+        if self.output.borrow().room() == 0 {
             Capacity::Blocked
         } else if proto.is_handshake_complete()
             && proto.can_open_stream()
-            && !self.connection.closed.get()
+            && !self.closed.get()
         {
             Capacity::Ready
         } else {
@@ -222,17 +214,17 @@ impl Sender {
     }
 
     pub fn open<B: Body>(
-        &self,
+        self: &Rc<Self>,
         pending: &mut Option<Request<B>>,
         lease: Http2Lease,
     ) -> Result<(Writer<ClientSide>, Incoming, B), Error> {
         let (head, body) = pending.take().expect("pending upload").into_parts();
-        let result = self.connection.update(|proto| {
+        let result = self.update(|proto| {
             proto.open_request(&head, body.size_hint().exact(), body.is_end_stream())
         });
         match result {
             Ok(id) => {
-                let (writer, reader) = Stream::open(&self.connection, id, false, lease);
+                let (writer, reader) = Stream::open(self, id, false, lease);
                 Ok((writer, reader, body))
             }
             Err(error) => {

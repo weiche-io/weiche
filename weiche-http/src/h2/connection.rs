@@ -1,5 +1,5 @@
 //! a worker-local HTTP/2 connection shared by its active streams.
-use super::{Side, Stream, output::Output};
+use super::{Capacity, Side, Stream, output::Output};
 use bytes::Bytes;
 use http_body::Frame;
 use http_kit_h2::{
@@ -22,6 +22,8 @@ pub struct Connection<S: Side> {
     pub dirty: Notify,
     writable: Notify,
     pub closed: Cell<bool>,
+    /// capacity seen by the upstream pool on its last unsuccessful lookup.
+    pub waiting: Cell<Option<Capacity>>,
     pub streams: RefCell<HashMap<StreamId, Weak<Stream<S>>>>,
     pub output: RefCell<Output>,
 }
@@ -33,6 +35,7 @@ impl<S: Side> Connection<S> {
             dirty: Notify::new(),
             writable: Notify::new(),
             closed: Cell::new(false),
+            waiting: Cell::new(None),
             streams: RefCell::default(),
             output: RefCell::new(Output::new(limit)),
         }
