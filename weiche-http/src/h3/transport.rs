@@ -63,7 +63,7 @@ impl quic::Connection<Bytes> for Transport {
         let (send, recv) = ready!(self.incoming.poll_next_unpin(cx))
             .expect("continuous QUIC accept")
             .map_err(connection_error)?;
-        Poll::Ready(Ok(RequestStream { send, pending: None, recv: Receive(recv) }))
+        Poll::Ready(Ok(Stream { send: Writer { stream: send, pending: None }, recv }))
     }
 
     fn opener(&self) -> Self {
@@ -72,7 +72,7 @@ impl quic::Connection<Bytes> for Transport {
 }
 
 impl quic::OpenStreams<Bytes> for Transport {
-    type BidiStream = RequestStream<Receive>;
+    type BidiStream = Stream<Writer, RecvStream>;
     type SendStream = h3_quinn::SendStream<Bytes>;
 
     fn poll_open_bidi(
@@ -112,12 +112,24 @@ fn connection_error(error: quinn::ConnectionError) -> ConnectionError {
     }
 }
 
-/// keep the send cursor across short writes and the split at request headers.
-pub struct RequestStream<R> {
-    send: SendStream,
-    pending: Option<WriteBuf<Bytes>>,
+/// the connection failure has the same scope on either stream half.
+fn lost(error: quinn::ConnectionError) -> StreamError {
+    StreamError::ConnectionErrorIncoming { connection_error: connection_error(error) }
+}
+
+/// splitting moves each half out without changing how it is polled.
+pub struct Stream<S, R> {
+    send: S,
     recv: R,
 }
+
+/// keep the send cursor across short writes and the split at request headers.
+pub struct Writer {
+    stream: SendStream,
+    pending: Option<WriteBuf<Bytes>>,
+}
+
+pub type Receive = Stream<(), RecvStream>;
 
 /// obtain the stop signal before h3 takes exclusive ownership of the stream.
 /// use the same resolver and final GOAWAY as h3's regular accept path.
@@ -131,7 +143,7 @@ pub async fn accept(
         http.shutdown(0).await?;
         return Ok(None);
     };
-    let stopped = stream.send.stopped();
+    let stopped = stream.send.stream.stopped();
     let resolver = http.create_resolver(FrameStream::new(BufRecvStream::new(stream)));
     let cancelled = async move {
         // an acknowledged FIN must not cancel an outstanding upstream upload.
@@ -142,35 +154,31 @@ pub async fn accept(
     Ok(Some((resolver, cancelled)))
 }
 
-impl quic::BidiStream<Bytes> for RequestStream<Receive> {
-    type SendStream = RequestStream<()>;
+impl quic::BidiStream<Bytes> for Stream<Writer, RecvStream> {
+    type SendStream = Stream<Writer, ()>;
     type RecvStream = Receive;
 
     fn split(self) -> (Self::SendStream, Receive) {
-        (RequestStream { send: self.send, pending: self.pending, recv: () }, self.recv)
+        (Stream { send: self.send, recv: () }, Stream { send: (), recv: self.recv })
     }
 }
 
-impl<R> quic::SendStream<Bytes> for RequestStream<R> {
+impl<R> quic::SendStream<Bytes> for Stream<Writer, R> {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
-        if let Some(frame) = &mut self.pending {
-            while frame.has_remaining() {
-                let n = ready!(Pin::new(&mut self.send).poll_write(cx, frame.chunk()))
-                    .map_err(|error| match error {
-                        WriteError::Stopped(code) => {
-                            StreamError::StreamTerminated { error_code: code.into() }
-                        }
-                        WriteError::ConnectionLost(error) => {
-                            StreamError::ConnectionErrorIncoming {
-                                connection_error: connection_error(error),
-                            }
-                        }
-                        error => StreamError::Unknown(Box::new(error)),
-                    })?;
-                frame.advance(n);
-            }
-            self.pending = None;
+        let Writer { stream, pending } = &mut self.send;
+        let Some(frame) = pending else { return Poll::Ready(Ok(())) };
+        while frame.has_remaining() {
+            let n = ready!(Pin::new(&mut *stream).poll_write(cx, frame.chunk()))
+                .map_err(|error| match error {
+                    WriteError::Stopped(code) => {
+                        StreamError::StreamTerminated { error_code: code.into() }
+                    }
+                    WriteError::ConnectionLost(error) => lost(error),
+                    error => StreamError::Unknown(Box::new(error)),
+                })?;
+            frame.advance(n);
         }
+        *pending = None;
         Poll::Ready(Ok(()))
     }
 
@@ -179,14 +187,14 @@ impl<R> quic::SendStream<Bytes> for RequestStream<R> {
         data: T,
     ) -> Result<(), StreamError> {
         // never overwrite a partially sent frame if the caller skips poll_ready.
-        if self.pending.is_some() {
+        if self.send.pending.is_some() {
             return Err(StreamError::ConnectionErrorIncoming {
                 connection_error: ConnectionError::InternalError(
                     "HTTP/3 write still pending".into(),
                 ),
             });
         }
-        self.pending = Some(data.into());
+        self.send.pending = Some(data.into());
         Ok(())
     }
 
@@ -194,24 +202,26 @@ impl<R> quic::SendStream<Bytes> for RequestStream<R> {
         ready!(self.poll_ready(cx))?;
         Poll::Ready(
             self.send
+                .stream
                 .finish()
                 .map_err(|error| StreamError::Unknown(Box::new(error))),
         )
     }
 
     fn reset(&mut self, code: u64) {
-        let _ = self.send.reset(VarInt::from_u64(code).expect("HTTP/3 error code"));
+        let _ = self
+            .send
+            .stream
+            .reset(VarInt::from_u64(code).expect("HTTP/3 error code"));
     }
 
     fn send_id(&self) -> StreamId {
-        u64::from(self.send.id()).try_into().expect("QUIC stream id")
+        u64::from(self.send.stream.id()).try_into().expect("QUIC stream id")
     }
 }
 
 /// ordered reads leave the stream available for immediate STOP_SENDING on drop.
-pub struct Receive(RecvStream);
-
-impl quic::RecvStream for Receive {
+impl<S> quic::RecvStream for Stream<S, RecvStream> {
     type Buf = Bytes;
 
     fn poll_data(
@@ -219,46 +229,23 @@ impl quic::RecvStream for Receive {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>, StreamError>> {
         // read_chunk is cancellation-safe and registers the waker on the stream.
-        let read = pin!(self.0.read_chunk(usize::MAX, true));
+        let read = pin!(self.recv.read_chunk(usize::MAX, true));
         read.poll(cx).map_ok(|chunk| chunk.map(|c| c.bytes)).map_err(
             |error| match error {
                 ReadError::Reset(code) => {
                     StreamError::StreamTerminated { error_code: code.into() }
                 }
-                ReadError::ConnectionLost(error) => {
-                    StreamError::ConnectionErrorIncoming {
-                        connection_error: connection_error(error),
-                    }
-                }
+                ReadError::ConnectionLost(error) => lost(error),
                 error => StreamError::Unknown(Box::new(error)),
             },
         )
     }
 
     fn stop_sending(&mut self, code: u64) {
-        let _ = self.0.stop(VarInt::from_u64(code).expect("HTTP/3 error code"));
+        let _ = self.recv.stop(VarInt::from_u64(code).expect("HTTP/3 error code"));
     }
 
     fn recv_id(&self) -> StreamId {
-        u64::from(self.0.id()).try_into().expect("QUIC stream id")
-    }
-}
-
-impl quic::RecvStream for RequestStream<Receive> {
-    type Buf = Bytes;
-
-    fn poll_data(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Bytes>, StreamError>> {
-        self.recv.poll_data(cx)
-    }
-
-    fn stop_sending(&mut self, code: u64) {
-        self.recv.stop_sending(code);
-    }
-
-    fn recv_id(&self) -> StreamId {
-        self.recv.recv_id()
+        u64::from(self.recv.id()).try_into().expect("QUIC stream id")
     }
 }
