@@ -8,20 +8,10 @@ use http_kit_h2::{
 };
 use std::{
     future::{pending, poll_fn},
-    io,
     rc::Rc,
-    task::Poll,
     time::Instant,
 };
 use stellio::time::sleep_until;
-
-/// a completed write releases codec credit. a zero receive signals peer EOF.
-enum Progress {
-    /// the entire output batch reached the transport.
-    Flushed,
-    /// bytes appended to the input window.
-    Received(usize),
-}
 
 /// keep partial reads and writes across polls of individual requests.
 pub struct Driver<S: Side> {
@@ -98,21 +88,17 @@ impl<S: Side> Driver<S> {
                         self.terminal = Some(Err(error));
                     }
                 }
-                result = poll_fn(|cx| {
-                    if !self.output.is_empty()
-                        && let Poll::Ready(result) = self.output.poll_write(cx, &self.io.writer)
-                    {
-                        return Poll::Ready(result.map(|()| Progress::Flushed));
+                result = poll_fn(|cx| self.output.poll_write(cx, &self.io.writer)),
+                    if !self.output.is_empty() => {
+                    result?;
+                    conn.flushed();
+                }
+                result = poll_fn(|cx| self.io.reader.receive(cx, &mut self.input, 16 * 1024)),
+                    if read => {
+                    if result? == 0 {
+                        self.terminal = Some(conn.proto.borrow_mut().on_eof(self.input.is_empty()));
                     }
-                    if read {
-                        return self.io.reader.receive(cx, &mut self.input, 16 * 1024).map_ok(Progress::Received);
-                    }
-                    Poll::<io::Result<Progress>>::Pending
-                }) => match result? {
-                    Progress::Flushed => conn.flushed(),
-                    Progress::Received(0) => self.terminal = Some(conn.proto.borrow_mut().on_eof(self.input.is_empty())),
-                    Progress::Received(_) => {}
-                },
+                }
                 _ = conn.dirty.notified() => {}
             }
         }
