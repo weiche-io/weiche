@@ -9,7 +9,9 @@ use http_kit_h2::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    future::poll_fn,
     rc::{Rc, Weak},
+    task::{Poll, ready},
 };
 use tokio::sync::Notify;
 
@@ -18,7 +20,7 @@ use tokio::sync::Notify;
 pub struct Connection<S: Side> {
     pub proto: RefCell<ProtoConn<S>>,
     pub dirty: Notify,
-    pub writable: Notify,
+    writable: Notify,
     pub closed: Cell<bool>,
     pub streams: RefCell<HashMap<StreamId, Weak<Stream<S>>>>,
     pub output: RefCell<Output>,
@@ -48,9 +50,28 @@ impl<S: Side> Connection<S> {
         result
     }
 
+    /// a stream WINDOW_UPDATE wakes the writer directly. always retry DATA
+    /// before waiting for a connection-wide window update or batch flush.
+    pub async fn data(
+        &self,
+        id: StreamId,
+        data: &mut Bytes,
+        end: bool,
+    ) -> Result<(), Error> {
+        let mut shared = std::pin::pin!(self.writable.notified());
+        poll_fn(|cx| {
+            while !self.try_data(id, data, end)? {
+                ready!(shared.as_mut().poll(cx));
+                shared.as_mut().set(self.writable.notified());
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+
     /// submit one DATA frame at a time so both the codec window and the
     /// encoded byte budget can stop a large upload.
-    pub fn data(&self, id: StreamId, data: &mut Bytes, end: bool) -> Result<bool, Error> {
+    fn try_data(&self, id: StreamId, data: &mut Bytes, end: bool) -> Result<bool, Error> {
         const HEADER: usize = 9;
         let mut output = self.output.borrow_mut();
         let mut proto = self.proto.borrow_mut();
@@ -122,7 +143,7 @@ impl<S: Side> Connection<S> {
             }
             StreamReset { stream_id, reason } => {
                 if let Some(stream) = self.stream(stream_id) {
-                    stream.fail(Error::StreamReset(reason));
+                    stream.reset(reason);
                 }
             }
             StreamError { stream_id, error } => {
@@ -130,7 +151,12 @@ impl<S: Side> Connection<S> {
                     stream.fail(error);
                 }
             }
-            SendWindowAvailable { .. } => self.writable.notify_waiters(),
+            SendWindowAvailable { stream_id: Some(id) } => {
+                if let Some(stream) = self.stream(id) {
+                    stream.wake_writer();
+                }
+            }
+            SendWindowAvailable { stream_id: None } => self.writable.notify_waiters(),
             GoAway { rejected_streams, .. } => {
                 for id in rejected_streams {
                     if let Some(stream) = self.stream(id) {

@@ -193,7 +193,7 @@ impl Server {
             loop {
                 tokio::select! {
                     biased;
-                    _ = stream.failed() => return Ok(()),
+                    _ = stream.stopped() => return Ok(()),
                     result = &mut route => break result?,
                     Some(response) = std::future::ready(interim.take()), if interim.is_some() => {
                         stream.inform(response)?;

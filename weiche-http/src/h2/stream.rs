@@ -9,32 +9,32 @@ use http_kit_h2::{
     proto::{ClientSide, Side},
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     future::poll_fn,
     io,
     mem::DropGuard,
     pin::Pin,
-    rc::{Rc, Weak},
+    rc::Rc,
     task::{Context, Poll, Waker},
 };
 
-/// the connection delivers frames through a weak link to the live reader.
+/// the receive half takes this storage when it leaves the stream.
 #[derive(Default)]
 struct Input {
     /// upstream headers waiting for the request owner.
-    head: Cell<Option<(Parts, Option<u64>)>>,
+    head: Option<(Parts, Option<u64>)>,
     /// queued DATA and trailers belong exclusively to the receive half.
-    inbox: RefCell<Inbox>,
+    inbox: Inbox,
     /// only END_STREAM completes this body.
-    ended: Cell<bool>,
+    ended: bool,
     /// response head and body are read sequentially.
-    reader: Cell<Option<Waker>>,
+    reader: Option<Waker>,
 }
 
 impl Input {
     /// publish the message boundary before waking the reader.
-    fn wake(&self, end: bool) {
-        self.ended.set(end);
+    fn wake(&mut self, end: bool) {
+        self.ended = end;
         if let Some(reader) = self.reader.take() {
             reader.wake();
         }
@@ -47,9 +47,9 @@ pub struct Stream<S: Side> {
     pub id: StreamId,
     pub replied: Cell<bool>,
     /// a writer cannot retain an abandoned response or request body.
-    input: Weak<Input>,
-    /// the first reset is visible in both directions.
-    failure: RefCell<Option<Error>>,
+    input: RefCell<Option<Box<Input>>>,
+    /// only a completed response permits the peer to stop just the upload.
+    stopped: OnceCell<Result<(), Error>>,
     /// only the writer can be waiting for reset while sending or routing.
     writer: Cell<Option<Waker>>,
 }
@@ -64,32 +64,31 @@ impl<S: Side> Stream<S> {
         id: StreamId,
         ended: bool,
     ) -> (Writer<S>, Receive<S>) {
-        let input = (!ended).then(Rc::<Input>::default);
         let stream = Rc::new(Self {
             conn: conn.clone(),
             id,
             replied: Cell::default(),
-            input: input.as_ref().map(Rc::downgrade).unwrap_or_default(),
-            failure: RefCell::default(),
+            input: RefCell::new((!ended).then(Box::default)),
+            stopped: OnceCell::new(),
             writer: Cell::default(),
         });
         conn.streams.borrow_mut().insert(id, Rc::downgrade(&stream));
-        let receive = Receive { stream: stream.clone(), input, remaining: None };
+        let receive = Receive { stream: stream.clone(), remaining: None };
         (Writer(stream), receive)
     }
 
     /// deliver headers only while the response is still wanted.
     pub fn response(&self, parts: Parts, length: Option<u64>, end: bool) {
-        if let Some(input) = self.input.upgrade() {
-            input.head.set(Some((parts, length)));
+        if let Some(input) = self.input.borrow_mut().as_mut() {
+            input.head = Some((parts, length));
             input.wake(end);
         }
     }
 
     /// DATA received after the body was discarded must not consume window credit.
     pub fn push(&self, frame: Frame<Bytes>, end: bool) {
-        if let Some(input) = self.input.upgrade() {
-            input.inbox.borrow_mut().push(frame);
+        if let Some(input) = self.input.borrow_mut().as_mut() {
+            input.inbox.push(frame);
             input.wake(end);
         } else if let Some(data) = frame.data_ref() {
             self.release(data.len());
@@ -102,12 +101,31 @@ impl<S: Side> Stream<S> {
         }
     }
 
-    /// propagate a peer reset or connection failure to both halves.
-    pub fn fail(&self, error: Error) {
-        self.failure.borrow_mut().get_or_insert(error);
-        if let Some(input) = self.input.upgrade() {
-            input.wake(input.ended.get());
+    /// classify the reset when it arrives, before either half runs again.
+    pub fn reset(&self, reason: Reason) {
+        // RFC 9113 §8.1 preserves a complete reply when the server stops the upload.
+        if S::IS_CLIENT
+            && reason == Reason::NO_ERROR
+            && self.input.borrow().as_ref().is_some_and(|input| input.ended)
+        {
+            let _ = self.stopped.set(Ok(()));
+            self.wake_writer();
+        } else {
+            self.fail(Error::StreamReset(reason));
         }
+    }
+
+    /// a terminal error wakes both halves, including a reader waiting for headers.
+    pub fn fail(&self, error: Error) {
+        let _ = self.stopped.set(Err(error));
+        if let Some(input) = self.input.borrow_mut().as_mut() {
+            input.wake(input.ended);
+        }
+        self.wake_writer();
+    }
+
+    /// the only writer waits for both stream credit and cancellation.
+    pub fn wake_writer(&self) {
         if let Some(writer) = self.writer.take() {
             writer.wake();
         }
@@ -122,10 +140,10 @@ impl<S: Side> Stream<S> {
 
 impl<S: Side> Writer<S> {
     /// observe failure during routing or a blocked body upload.
-    pub async fn failed(&self) -> Error {
+    pub async fn stopped(&self) -> Result<(), Error> {
         poll_fn(|cx| {
-            if let Some(error) = self.0.failure.borrow().clone() {
-                return Poll::Ready(error);
+            if let Some(result) = self.0.stopped.get() {
+                return Poll::Ready(result.clone());
             }
             self.0.writer.set(Some(cx.waker().clone()));
             Poll::Pending
@@ -156,9 +174,7 @@ impl<S: Side> Writer<S> {
                         }
                     },
                 };
-                while !self.0.conn.data(self.0.id, &mut data, end)? {
-                    self.0.conn.writable.notified().await;
-                }
+                self.0.conn.data(self.0.id, &mut data, end).await?;
                 if end {
                     break;
                 }
@@ -167,7 +183,7 @@ impl<S: Side> Writer<S> {
         };
         tokio::select! {
             biased;
-            error = self.failed() => return Err(error.into()),
+            result = self.stopped() => result?,
             result = write => result?,
         }
         DropGuard::dismiss(guard);
@@ -201,8 +217,6 @@ impl<S: Side> Drop for Stream<S> {
 pub struct Receive<S: Side> {
     /// release credit or cancel the stream even if the writer has finished.
     stream: Rc<Stream<S>>,
-    /// absent for a request that ended with its headers.
-    input: Option<Rc<Input>>,
     /// Content-Length is a size hint. only END_STREAM finishes a message.
     remaining: Option<u64>,
 }
@@ -210,15 +224,16 @@ pub struct Receive<S: Side> {
 impl Receive<ClientSide> {
     /// transfer the existing input to the body after the final response head.
     pub async fn response(self) -> Result<Response<Self>, Error> {
-        let input = self.input.as_ref().expect("pending response");
         let (mut head, length) = poll_fn(|cx| {
+            let mut slot = self.stream.input.borrow_mut();
+            let input = slot.as_mut().expect("pending response");
             if let Some(head) = input.head.take() {
                 return Poll::Ready(Ok(head));
             }
-            if let Some(error) = self.stream.failure.borrow().clone() {
+            if let Some(Err(error)) = self.stream.stopped.get().cloned() {
                 return Poll::Ready(Err(error));
             }
-            input.reader.set(Some(cx.waker().clone()));
+            input.reader = Some(cx.waker().clone());
             Poll::Pending
         })
         .await?;
@@ -245,9 +260,9 @@ impl<S: Side> Receive<S> {
 
 impl<S: Side> Drop for Receive<S> {
     fn drop(&mut self) {
-        let Some(input) = self.input.take() else { return };
-        let ended = input.ended.get();
-        let unread = input.inbox.borrow().unread();
+        let Some(input) = self.stream.input.take() else { return };
+        let ended = input.ended;
+        let unread = input.inbox.unread();
         drop(input);
         // abandoning an upstream response must interrupt any duplex upload.
         if S::IS_CLIENT && !ended {
@@ -267,8 +282,9 @@ impl<S: Side> Body for Receive<S> {
     ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
         let this = self.get_mut();
         let stream = &this.stream;
-        let Some(input) = &this.input else { return Poll::Ready(None) };
-        if let Some(frame) = input.inbox.borrow_mut().pop() {
+        let mut slot = stream.input.borrow_mut();
+        let Some(input) = slot.as_mut() else { return Poll::Ready(None) };
+        if let Some(frame) = input.inbox.pop() {
             if let Some(data) = frame.data_ref() {
                 stream.release(data.len());
                 if let Some(left) = &mut this.remaining {
@@ -277,20 +293,22 @@ impl<S: Side> Body for Receive<S> {
             }
             return Poll::Ready(Some(Ok(frame)));
         }
-        if input.ended.get() {
+        if input.ended {
             return Poll::Ready(None);
         }
-        if let Some(error) = stream.failure.borrow().clone() {
+        if let Some(Err(error)) = stream.stopped.get().cloned() {
             return Poll::Ready(Some(Err(error)));
         }
-        input.reader.set(Some(cx.waker().clone()));
+        input.reader = Some(cx.waker().clone());
         Poll::Pending
     }
 
     fn is_end_stream(&self) -> bool {
-        self.input
+        self.stream
+            .input
+            .borrow()
             .as_ref()
-            .is_none_or(|input| input.ended.get() && input.inbox.borrow().is_empty())
+            .is_none_or(|input| input.ended && input.inbox.is_empty())
     }
 
     fn size_hint(&self) -> SizeHint {
