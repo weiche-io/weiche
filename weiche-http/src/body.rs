@@ -14,19 +14,21 @@ use std::{
     io,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 /// upload received from the downstream transport.
-pub struct RequestBody(pub(crate) RequestKind);
+pub struct RequestBody {
+    pub(crate) source: RequestKind,
+    /// a streaming upload has at most one recorder, regardless of retry count.
+    pub(crate) recording: Option<Box<Recording>>,
+}
 
 pub enum RequestKind {
     /// HTTP/1 already has a message boundary enforced by its decoder.
     Incoming(Incoming),
     /// HTTP/2 or HTTP/3 stream whose end is independent of its DATA length.
     Stream(Upload),
-    /// pass through the first upload while retaining a bounded copy.
-    Recording(Recording),
     /// complete upload from a previous attempt.
     Buffered(Buffered),
 }
@@ -41,19 +43,50 @@ pub enum Source {
 
 impl From<Incoming> for RequestBody {
     fn from(body: Incoming) -> Self {
-        Self(RequestKind::Incoming(body))
+        Self::new(RequestKind::Incoming(body))
     }
 }
 
 impl RequestBody {
+    pub(crate) fn new(source: RequestKind) -> Self {
+        Self { source, recording: None }
+    }
+
     /// expose validated HTTP/2 frames to the framing adapter.
     pub(crate) fn http2(body: Receive) -> Self {
-        Self(RequestKind::Stream(Upload::new(Source::Http2(body))))
+        Self::new(RequestKind::Stream(Upload::new(Source::Http2(body))))
     }
 
     /// defer reading QUIC streams until admission.
     pub(crate) fn http3(body: h3::Upload) -> Self {
-        Self(RequestKind::Stream(Upload::new(Source::Http3(body))))
+        Self::new(RequestKind::Stream(Upload::new(Source::Http3(body))))
+    }
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    /// the source alone drives framing and flow control.
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        let this = self.get_mut();
+        let frame = ready!(Pin::new(&mut this.source).poll_frame(cx));
+        if let Some(recording) = this.recording.take() {
+            this.recording =
+                recording.observe(frame.as_ref(), this.source.is_end_stream());
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.source.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.source.size_hint()
     }
 }
 
@@ -110,5 +143,5 @@ macro_rules! forward_body {
 }
 
 forward_body!(Source as Source, Http2 => io::Error::other, Http3);
-forward_body!(RequestBody.0 as RequestKind, Incoming, Stream, Recording, Buffered);
+forward_body!(RequestKind as RequestKind, Incoming, Stream, Buffered);
 forward_body!(ResponseBody.0 as ResponseKind, Full => io::Error::other, Http1, Http2);

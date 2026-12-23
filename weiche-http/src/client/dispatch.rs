@@ -4,7 +4,7 @@ use super::{
     Client, Deadlines, Exchange, Upgrade,
 };
 use http::Request;
-use std::{hash::Hash, io};
+use std::{hash::Hash, io, rc::Rc};
 
 /// an upload the route still owns, before handing it to a sender.
 enum Next {
@@ -16,7 +16,10 @@ enum Next {
 
 impl Next {
     /// only the original stream carries a capture budget.
-    fn prepare(self, replay: &mut Option<Replay>) -> io::Result<Request<RequestBody>> {
+    fn prepare(
+        self,
+        replay: &mut Option<Rc<Replay>>,
+    ) -> io::Result<Request<RequestBody>> {
         match self {
             Self::Returned(request) => Ok(request),
             Self::New(request, limit) => {
@@ -33,14 +36,14 @@ impl Next {
 /// an attempt owns either the original upload or a complete replay.
 pub struct Dispatch {
     next: Next,
-    replay: Option<Replay>,
+    replay: Option<Rc<Replay>>,
     upgrade: Option<Upgrade>,
 }
 
 /// a caller may choose to replay only after inspecting the attempt outcome.
 pub struct Retry {
     unsent: Option<Next>,
-    replay: Option<Replay>,
+    replay: Option<Rc<Replay>>,
     upgrade: Option<Upgrade>,
 }
 

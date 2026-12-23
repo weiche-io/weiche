@@ -68,7 +68,7 @@ pub(crate) fn prepare_upload(
     let http1 = head.version == Version::HTTP_11;
     let headers = &mut head.headers;
     let trailers = headers.contains_key(header::TRAILER);
-    if let RequestKind::Stream(upload) = &mut body.0 {
+    if let RequestKind::Stream(upload) = &mut body.source {
         upload.start(http1 && !trailers)?;
     }
     if !http1 {

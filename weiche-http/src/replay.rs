@@ -8,50 +8,53 @@ use std::{
     io,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 
-/// the filtered request head and a complete copy of its upload, once available.
+/// publish the filtered head and complete body together, at most once.
 pub struct Replay {
-    /// transformations run once, before capture.
     head: Parts,
-    /// an early response, oversized upload or body error leaves this empty.
-    finished: Rc<OnceCell<Buffered>>,
+    finished: OnceCell<Buffered>,
 }
 
 impl Replay {
-    /// observe the first upload without delaying dispatch or reading ahead.
+    /// capture only after admission, without reading ahead.
     pub fn track(
         request: Request<RequestBody>,
         limit: usize,
-    ) -> (Request<RequestBody>, Option<Self>) {
-        // a known oversized body can still be sent untouched after a failed dial.
-        if request.body().size_hint().lower() > limit as u64 {
-            return (request, None);
-        }
-        let (head, body) = request.into_parts();
-        let finished = Rc::new(OnceCell::new());
-        // an empty upload needs no body poll to become replayable.
-        let body = if body.is_end_stream() {
-            finished.set(Buffered::default()).ok();
-            body
-        } else {
-            RequestBody(RequestKind::Recording(Recording {
-                source: Box::new(body),
-                bytes: Some(BytesMut::new()),
-                limit,
-                finished: finished.clone(),
-            }))
+    ) -> (Request<RequestBody>, Option<Rc<Self>>) {
+        let (head, mut body) = request.into_parts();
+        let ready = match &body.source {
+            // trailers can hide the payload length from size_hint.
+            RequestKind::Buffered(buffer) if buffer.bytes.len() <= limit => {
+                Some(buffer.clone())
+            }
+            RequestKind::Buffered(_) => return (Request::from_parts(head, body), None),
+            _ if body.size_hint().lower() > limit as u64 => {
+                return (Request::from_parts(head, body), None);
+            }
+            _ if body.is_end_stream() => Some(Buffered::default()),
+            _ => None,
         };
-        let replay = Self { head: head.clone(), finished };
+        let replay = Rc::new(Self { head: head.clone(), finished: OnceCell::new() });
+        if let Some(buffer) = ready {
+            replay.finished.set(buffer).ok();
+        } else {
+            body.recording = Some(Box::new(Recording {
+                bytes: BytesMut::new(),
+                limit,
+                replay: replay.clone(),
+            }));
+        }
         (Request::from_parts(head, body), Some(replay))
     }
 
-    /// rebuild the request only after all data and trailers have been observed.
+    /// clone the head only after the entire capture is available.
     pub fn request(&self) -> Option<Request<RequestBody>> {
+        let body = self.finished.get()?.clone();
         Some(Request::from_parts(
             self.head.clone(),
-            RequestBody(RequestKind::Buffered(self.finished.get()?.clone())),
+            RequestBody::new(RequestKind::Buffered(body)),
         ))
     }
 }
@@ -97,74 +100,83 @@ impl Body for Buffered {
     }
 }
 
-/// forward each original frame immediately while the upload fits the capture budget.
+/// only incomplete streams need a mutable capture buffer.
 pub struct Recording {
-    /// downstream transport still owns flow control and validation.
-    source: Box<RequestBody>,
-    /// discarded as soon as the body exceeds the limit.
-    bytes: Option<BytesMut>,
-    /// maximum retained payload per request.
+    bytes: BytesMut,
     limit: usize,
-    /// publish the immutable replay at end of stream.
-    finished: Rc<OnceCell<Buffered>>,
+    replay: Rc<Replay>,
 }
 
-impl Body for Recording {
-    type Data = Bytes;
-    type Error = io::Error;
-
-    /// keep streaming an oversized body and never publish a truncated capture.
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        let this = self.get_mut();
-        let frame = ready!(Pin::new(&mut *this.source).poll_frame(cx));
-        let Some(bytes) = &mut this.bytes else { return Poll::Ready(frame) };
-        let trailers = match &frame {
-            Some(Err(_)) => {
-                this.bytes = None;
-                return Poll::Ready(frame);
-            }
-            Some(Ok(received)) => {
-                if let Some(data) = received.data_ref() {
-                    // untrusted streaming bodies have no reliable upper size bound.
-                    if data.len() > this.limit - bytes.len() {
-                        this.bytes = None;
-                        return Poll::Ready(frame);
+impl Recording {
+    /// retain the recorder only while the capture is both valid and incomplete.
+    pub fn observe(
+        mut self: Box<Self>,
+        frame: Option<&io::Result<Frame<Bytes>>>,
+        ended: bool,
+    ) -> Option<Box<Self>> {
+        let trailers = match frame {
+            Some(Err(_)) => return None,
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    // an untrusted streaming body can exceed its initial size hint.
+                    if data.len() > self.limit - self.bytes.len() {
+                        return None;
                     }
-                    bytes.extend_from_slice(data);
+                    self.bytes.extend_from_slice(data);
                 }
-                received.trailers_ref()
+                if !ended && !frame.is_trailers() {
+                    return Some(self);
+                }
+                frame.trailers_ref().cloned()
             }
             None => None,
         };
-        // some transports finish on the last data frame and never poll for EOF.
-        if trailers.is_some() || frame.is_none() || this.source.is_end_stream() {
-            let body = Buffered {
-                bytes: bytes.split().freeze(),
-                trailers: trailers.cloned(),
-            };
-            this.finished.set(body).ok();
-            this.bytes = None;
-        }
-        Poll::Ready(frame)
-    }
-
-    /// preserve downstream completion on the first attempt.
-    fn is_end_stream(&self) -> bool {
-        self.source.is_end_stream()
-    }
-
-    /// preserve downstream framing on the first attempt.
-    fn size_hint(&self) -> SizeHint {
-        self.source.size_hint()
+        // a final data frame or trailers may be the last poll of this upload.
+        let body = Buffered { bytes: self.bytes.freeze(), trailers };
+        self.replay.finished.set(body).ok();
+        None
     }
 }
 
 impl From<Bytes> for RequestBody {
     /// build an already complete upload without requiring a downstream socket.
     fn from(bytes: Bytes) -> Self {
-        Self(RequestKind::Buffered(Buffered { bytes, trailers: None }))
+        Self::new(RequestKind::Buffered(Buffered { bytes, trailers: None }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn buffered_retries_share_the_payload_before_the_first_poll() {
+        let bytes = Bytes::from(vec![42; 1024]);
+        let request = Request::new(RequestBody::from(bytes.clone()));
+        let (first, replay) = Replay::track(request, bytes.len());
+        // a complete upload needs no recorder or read-ahead, even on early rejection.
+        assert!(first.body().recording.is_none());
+        let replay = replay.unwrap();
+        for _ in 0..2 {
+            let mut body = replay.request().unwrap().into_body();
+            let frame = futures::executor::block_on(body.frame()).unwrap().unwrap();
+            let data = frame.into_data().unwrap();
+            // each attempt owns its cursor into the same backing allocation.
+            assert_eq!(data.as_ptr(), bytes.as_ptr());
+            assert_eq!(data, bytes);
+        }
+    }
+
+    #[test]
+    fn buffered_trailers_cannot_hide_an_oversized_payload() {
+        let body = Buffered {
+            bytes: Bytes::from_static(b"12345"),
+            trailers: Some(HeaderMap::new()),
+        };
+        // a replay with trailers has no fixed framing length.
+        let request = Request::new(RequestBody::new(RequestKind::Buffered(body)));
+        let (_, replay) = Replay::track(request, 4);
+        assert!(replay.is_none());
     }
 }
