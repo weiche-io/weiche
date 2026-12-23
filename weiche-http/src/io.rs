@@ -6,7 +6,7 @@ mod transport;
 pub use handshake::AcceptedTls;
 pub use tls::TlsIo;
 
-use super::super::traffic::{Event, Flow, Protocol};
+use super::{Event, Trace};
 use bytes::BytesMut;
 use std::{
     cell::RefCell,
@@ -58,28 +58,28 @@ pub struct Io {
 
 /// a codec keeps its receive across idle watches and exchange boundaries.
 pub enum Reader {
-    Plain(net::Reader, Flow, Receiver),
+    Plain(net::Reader, Trace, Receiver),
     Tls(transport::Input, Rc<RefCell<tls::Session>>),
 }
 
 /// each HTTP encoder owns its pending batch separately.
 pub enum Writer {
-    Plain(net::Writer, Flow),
+    Plain(net::Writer, Trace),
     Tls(Rc<RefCell<tls::Session>>),
 }
 
 impl Io {
     /// build a plain HTTP transport over an established socket.
     pub fn plain(stream: TcpStream) -> Self {
-        Self::tcp(stream, Flow::default())
+        Self::tcp(stream, Trace::default())
     }
 
     /// keep upstream connections and metrics sockets outside downstream sampling.
-    pub fn downstream(stream: TcpStream) -> Self {
-        Self::tcp(stream, Flow::open(Protocol::Http))
+    pub fn downstream(stream: TcpStream, trace: Trace) -> Self {
+        Self::tcp(stream, trace)
     }
 
-    fn tcp(stream: TcpStream, flow: Flow) -> Self {
+    fn tcp(stream: TcpStream, flow: Trace) -> Self {
         let (reader, writer) = stream.into_split();
         Self {
             reader: Reader::Plain(reader, flow.clone(), Receiver::default()),

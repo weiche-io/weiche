@@ -3,11 +3,8 @@ mod client;
 mod incoming;
 
 use super::{
-    super::{
-        config::RuntimeConfig,
-        io::{Io, Reader, Writer},
-    },
     batch::Batch,
+    io::{Io, Reader, Writer},
 };
 use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
@@ -29,10 +26,10 @@ use std::{
 };
 
 /// apply the worker's header limits on both sides of the proxy.
-pub fn limits(config: &RuntimeConfig) -> Limits {
+pub fn limits(max_headers: usize, max_buffer: usize) -> Limits {
     let mut limits = Limits::default();
-    limits.max_headers = config.http_max_headers;
-    limits.max_head_size = config.http_max_buffer;
+    limits.max_headers = max_headers;
+    limits.max_head_size = max_buffer;
     limits
 }
 

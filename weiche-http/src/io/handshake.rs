@@ -1,5 +1,5 @@
 //! keep the ClientHello and any trailing records on the socket used for the handshake.
-use super::super::super::traffic::{Flow, Protocol};
+use super::super::Trace;
 use super::{
     tls::{TlsIo, tls_error},
     transport::{self, Input, Output},
@@ -33,9 +33,8 @@ pub struct AcceptedTls {
 
 impl AcceptedTls {
     /// read a ClientHello over io_uring before choosing a server configuration.
-    pub async fn accept(stream: TcpStream) -> io::Result<Self> {
-        let (mut input, mut output) =
-            transport::split(stream, Flow::open(Protocol::Https));
+    pub async fn accept(stream: TcpStream, trace: Trace) -> io::Result<Self> {
+        let (mut input, mut output) = transport::split(stream, trace);
         let mut acceptor = Acceptor::default();
         loop {
             poll_fn(|cx| input.poll_input(cx)).await?;
@@ -72,7 +71,7 @@ impl TlsIo {
         name: ServerName<'static>,
         config: Arc<ClientConfig>,
     ) -> io::Result<Self> {
-        let (input, output) = transport::split(stream, Flow::default());
+        let (input, output) = transport::split(stream, Trace::default());
         let conn = ClientConnection::new(config, name).map_err(tls_error)?;
         Self::handshake(input, output, conn.into()).await
     }

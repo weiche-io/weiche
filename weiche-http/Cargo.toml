@@ -1,0 +1,20 @@
+[package]
+name = "weiche-http"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Worker-local HTTP clients and servers for Stellio"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+futures = "0.3"
+http = "1"
+http-kit-h1 = { version = "0.9", default-features = false }
+http-body = "1"
+http-body-util = "0.1"
+rustls = "0.23.46"
+stellio = { git = "https://github.com/weiche-io/stellio.git", rev = "1e7b37f7f35c2b31b2f3914f9f3a3ca71a45dfde" }
+tokio = { version = "1", features = ["macros", "sync"] }

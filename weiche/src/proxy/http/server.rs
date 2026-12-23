@@ -1,5 +1,8 @@
 //! serve downstream HTTP/1 and HTTP/2 connections on their owning runtime.
-use super::super::super::log;
+use super::super::super::{
+    log,
+    traffic::{Flow, Protocol},
+};
 use super::super::{
     admission::Permit,
     config::RuntimeConfig,
@@ -91,7 +94,7 @@ impl Server {
     pub fn new(service: ProxyService, config: &RuntimeConfig) -> Self {
         let http2 =
             h2::Server::new(config.http2_max_concurrent_streams, config.http_max_buffer);
-        let http1 = h1::limits(config);
+        let http1 = h1::limits(config.http_max_headers, config.http_max_buffer);
         Self {
             http1,
             service: Rc::new(service),
@@ -183,7 +186,13 @@ impl Server {
             if !listener.tls {
                 let first = Instant::now() + self.header;
                 let h2 = timeout_at(first, tcp::http2(&stream)).await.ok()?.ok()?;
-                return Some((peer, Io::downstream(stream), h2, None, first));
+                return Some((
+                    peer,
+                    Io::downstream(stream, Flow::http(Protocol::Http)),
+                    h2,
+                    None,
+                    first,
+                ));
             }
             let handshake = accept_tls(stream, &certs);
             let (stream, selected) = match timeout(self.handshake, handshake).await {
@@ -415,7 +424,7 @@ async fn accept_tls(
     stream: TcpStream,
     certs: &[Arc<ServerTls>],
 ) -> io::Result<(TlsIo, String)> {
-    let handshake = AcceptedTls::accept(stream).await?;
+    let handshake = AcceptedTls::accept(stream, Flow::http(Protocol::Https)).await?;
     let tls = ServerTls::for_sni(certs, handshake.client_hello().server_name())
         .ok_or_else(|| io::Error::other("SNI does not match a listener hostname"))?;
     Ok((handshake.into_stream(tls.config()).await?, tls.hostname.clone()))

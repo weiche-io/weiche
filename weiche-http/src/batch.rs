@@ -1,5 +1,5 @@
 //! retain one codec batch across TCP completions and TLS backpressure.
-use super::super::{super::traffic::Event, io::Writer};
+use super::{Event, io::Writer};
 use bytes::Bytes;
 use std::{
     io, mem,

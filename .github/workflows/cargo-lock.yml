@@ -5,6 +5,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'weiche/Cargo.toml'
+      - 'weiche-http/Cargo.toml'
       - 'weiche-gtwapi/Cargo.toml'
       - 'rust-toolchain.toml'
 permissions:

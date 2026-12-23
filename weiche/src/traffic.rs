@@ -134,6 +134,23 @@ impl Drop for Selected {
 pub struct Flow(Option<Arc<Selected>>);
 
 impl Flow {
+    /// adapt sampled HTTP traffic without allocating for unsampled connections.
+    pub fn http(protocol: Protocol) -> weiche_http::Trace {
+        use weiche_http::Event as Http;
+        let Some(selected) = Self::open(protocol).0 else { return Default::default() };
+        weiche_http::Trace::new(move |event, bytes| {
+            let event = match event {
+                Http::Up => Event::Up,
+                Http::Down => Event::Down,
+                Http::UpEof => Event::UpEof,
+                Http::DownEof => Event::DownEof,
+                Http::Request => Event::Request,
+                Http::Response => Event::Response,
+            };
+            selected.record(event, bytes);
+        })
+    }
+
     /// select once at admission, before either direction starts.
     pub fn open(protocol: Protocol) -> Self {
         let Some(r) = RECORDER.get() else { return Self::default() };

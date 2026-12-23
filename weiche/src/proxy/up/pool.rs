@@ -233,7 +233,7 @@ impl ConnectionPool {
             idle_timeout: config.upstream_idle_timeout,
             upload_drain: config.connection_drain_timeout,
             max_buffer: config.http_max_buffer,
-            http1: h1::limits(config),
+            http1: h1::limits(config.http_max_headers, config.http_max_buffer),
             budget: Rc::new(Budget::default()),
             closed: Cell::new(false),
             reaper: RefCell::new(None),

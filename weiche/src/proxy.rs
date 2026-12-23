@@ -3,7 +3,7 @@ pub mod admission;
 pub mod config;
 mod driver;
 pub mod http;
-mod io;
+use weiche_http::io;
 pub mod net;
 mod subscription;
 pub mod tls;

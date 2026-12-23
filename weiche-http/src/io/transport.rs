@@ -1,5 +1,5 @@
 //! hold rustls record buffers until the worker receives their completions.
-use super::super::super::traffic::{Event, Flow};
+use super::super::{Event, Trace};
 use super::Receiver;
 use bytes::{Buf, BytesMut};
 use futures::task::{ArcWake, AtomicWaker, waker_ref};
@@ -32,7 +32,7 @@ impl ArcWake for SendWake {
 /// only the reader owns encrypted input and its pending receive.
 pub struct Input {
     /// downstream ciphertext accounting, including the handshake.
-    trace: Flow,
+    trace: Trace,
     /// receive direction of the underlying TCP connection.
     reader: Reader,
     /// preserve trailing records when the handshake finishes.
@@ -46,7 +46,7 @@ pub struct Input {
 /// either rustls direction can generate records for this ordered output.
 pub struct Output {
     /// account for each completed prefix only once.
-    trace: Flow,
+    trace: Trace,
     /// send records and the final FIN on the same direction.
     pub writer: Writer,
     /// ciphertext retained until the full batch is written.
@@ -60,7 +60,7 @@ pub struct Output {
 }
 
 /// use the same TCP halves for the handshake and application records.
-pub fn split(socket: TcpStream, trace: Flow) -> (Input, Output) {
+pub fn split(socket: TcpStream, trace: Trace) -> (Input, Output) {
     let (reader, writer) = socket.into_split();
     let input = Input {
         trace: trace.clone(),
