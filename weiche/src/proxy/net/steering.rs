@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use stellio::{Handle, RelayPermit, net::TcpStream};
+use stellio::{Handle, Relay, RelayPermit, RelayStats, net::TcpStream, time::timeout};
 use tokio::sync::{mpsc, oneshot};
 
 /// shared gateway state, independent of trace sampling.
@@ -81,15 +81,44 @@ impl Transfer {
                 stellio::time::timeout_at(deadline, session.connect(self.target))
                     .await??;
             session.upstream().set_nodelay(self.tcp.nodelay)?;
-            self.activity.stage = "prefix";
+            self.activity.prefix();
             let session =
                 stellio::time::timeout_at(deadline, session.write_prefix(self.prefix))
                     .await??;
-            self.activity.stage = "relay";
-            self.activity.relay(session.relay()?).await
+            self.activity.relaying();
+            Self::forward(session.relay()?, &mut self.activity).await
         }
         .await;
-        self.activity.outcome(result)
+        match result {
+            Ok(report) => {
+                self.activity.completed(report);
+                Ok(())
+            }
+            Err(error) => Self::failed(&mut self.activity, error),
+        }
+    }
+
+    /// the socket owner drives the same relay through every sample and cancellation.
+    /// an unsampled transfer awaits the kernel directly without scheduling timers.
+    async fn forward(
+        mut relay: Relay,
+        activity: &mut Activity,
+    ) -> io::Result<RelayStats> {
+        activity.admitted(relay.admission());
+        while let Some(period) = activity.sample_interval() {
+            if let Ok(result) = timeout(period, &mut relay).await {
+                return result;
+            }
+            activity.sample(relay.progress());
+        }
+        relay.await
+    }
+
+    /// a peer closing either socket is a normal end to forwarding.
+    fn failed(activity: &mut Activity, error: io::Error) -> io::Result<()> {
+        let closed = stellio::is_peer_closed(&error);
+        activity.failed(error.raw_os_error(), closed);
+        if closed { Ok(()) } else { Err(error) }
     }
 }
 
@@ -248,7 +277,7 @@ impl Ingress {
         if let Some(inbox) = reservation.inbox {
             let socket = match client.into_std() {
                 Ok(socket) => socket,
-                Err(e) => return transfer.activity.outcome(Err(e)),
+                Err(e) => return Transfer::failed(&mut transfer.activity, e),
             };
             let (done, result) = oneshot::channel();
             inbox.send(Job { socket, transfer, done });

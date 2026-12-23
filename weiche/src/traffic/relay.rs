@@ -3,12 +3,9 @@ use super::{Event, Flow, Recorder, Selected, driver_label};
 use std::{
     collections::HashMap,
     sync::atomic::Ordering::{Acquire, Relaxed},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use std::{io, time::Duration};
-use stellio::{
-    Admission, Relay, RelayProgress, RelayStats, host::CpuProfile, time::timeout,
-};
+use stellio::{Admission, RelayProgress, RelayStats, host::CpuProfile};
 
 /// only selected TCP transfers need a timer. a short relay emits its final
 /// counters on completion and a stalled relay emits no empty transfers.
@@ -77,11 +74,13 @@ impl Drop for Release {
 /// follow a connection from the handoff through upstream setup and drain.
 pub struct Activity {
     /// original admission metadata.
-    pub steering: Steering,
+    steering: Steering,
     /// current stage, including when dropped during an await.
-    pub stage: &'static str,
+    stage: &'static str,
     /// admission to the destination ring.
     admission: Option<(Admission, Instant)>,
+    /// last periodic research record, independent of byte sampling.
+    checkpoint: Instant,
     /// sampled downstream trace.
     flow: Flow,
     /// first reservation, including inbox delay.
@@ -106,6 +105,7 @@ impl Activity {
                 steering,
                 stage: "handoff",
                 admission: None,
+                checkpoint: start,
                 flow,
                 start,
                 last: None,
@@ -123,24 +123,26 @@ impl Activity {
         self.stage = "connect";
     }
 
-    /// classify a terminal error in the stage where it was observed.
-    pub fn outcome(&mut self, result: io::Result<()>) -> io::Result<()> {
-        match result {
-            Ok(()) => {
-                self.state = "ok";
-                Ok(())
-            }
-            Err(error) => {
-                self.errno = error.raw_os_error();
-                if stellio::is_peer_closed(&error) {
-                    self.state = "peer_closed";
-                    return Ok(());
-                }
-                self.state =
-                    if self.stage == "relay" { "relay_failed" } else { "setup_failed" };
-                Err(error)
-            }
-        }
+    /// prefix writes share the connect deadline but have their own failure stage.
+    pub fn prefix(&mut self) {
+        self.stage = "prefix";
+    }
+
+    /// count a failure to start the relay in the same stage as a failed transfer.
+    pub fn relaying(&mut self) {
+        self.stage = "relay";
+    }
+
+    /// record the transport's decision without changing the caller's result.
+    pub fn failed(&mut self, errno: Option<i32>, peer_closed: bool) {
+        self.errno = errno;
+        self.state = if peer_closed {
+            "peer_closed"
+        } else if self.stage == "relay" {
+            "relay_failed"
+        } else {
+            "setup_failed"
+        };
     }
 
     /// update downstream timing exactly once per observed byte.
@@ -149,35 +151,38 @@ impl Activity {
         self.flow.advance(previous, sample);
     }
 
-    /// sample only while this recording generation is active. timing out a
-    /// borrowed relay leaves its transfer running on the same worker.
-    pub async fn relay(&mut self, mut relay: Relay) -> io::Result<()> {
-        let Some(selected) = &self.flow.0 else {
-            return relay.await.map(drop);
-        };
-        let active = &selected.recorder.active;
-        let generation = selected.generation;
-        self.admission = Some((relay.admission(), Instant::now()));
-        let mut checkpoint = Instant::now();
-        let report = loop {
-            // stop scheduling timers after the recording has been revoked.
-            if active.load(Acquire) != generation {
-                break relay.await?;
-            }
-            if let Ok(result) = timeout(PERIOD, &mut relay).await {
-                break result?;
-            }
-            if let Some(sample) = relay.progress() {
-                self.advance(sample);
-            }
-            if checkpoint.elapsed() >= Duration::from_secs(1) {
-                self.record("active");
-                checkpoint = Instant::now();
-            }
-        };
-        self.advance(report.progress);
-        self.result = Some(report);
-        Ok(())
+    /// record physical admission only for a sampled flow.
+    pub fn admitted(&mut self, admission: Admission) {
+        if self.flow.0.is_some() {
+            self.checkpoint = Instant::now();
+            self.admission = Some((admission, self.checkpoint));
+        }
+    }
+
+    /// revoking capture also disarms sampling on long-lived transfers.
+    pub fn sample_interval(&self) -> Option<Duration> {
+        let selected = self.flow.0.as_ref()?;
+        (selected.recorder.active.load(Acquire) == selected.generation).then_some(PERIOD)
+    }
+
+    /// byte deltas and periodic research records share one cumulative sample.
+    pub fn sample(&mut self, progress: Option<RelayProgress>) {
+        if let Some(progress) = progress {
+            self.advance(progress);
+        }
+        if self.checkpoint.elapsed() >= Duration::from_secs(1) {
+            self.record("active");
+            self.checkpoint = Instant::now();
+        }
+    }
+
+    /// the final sample includes any bytes since the last checkpoint.
+    pub fn completed(&mut self, report: RelayStats) {
+        self.state = "ok";
+        if self.flow.0.is_some() {
+            self.advance(report.progress);
+            self.result = Some(report);
+        }
     }
 
     /// keep the writer off the issuing thread.
