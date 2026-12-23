@@ -63,8 +63,6 @@ pub struct Endpoint {
     pub serial: Cell<usize>,
     /// current position in the worker expiry index.
     indexed: Cell<Option<Instant>>,
-    /// weak reference for expiry and transport callbacks.
-    pub weak: Weak<Endpoint>,
     /// transport changes are local to this generation.
     pub changed: Notify,
     /// multiplexed HTTP/2 transports.
@@ -77,7 +75,7 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// stop new handshakes and release idle transports for this generation.
-    fn retire(&self) {
+    fn retire(self: &Rc<Self>) {
         self.retired.set();
         self.idle.borrow_mut().clear();
         self.http2.borrow_mut().clear();
@@ -99,13 +97,13 @@ impl Endpoint {
     }
 
     /// move just this generation in the expiry index after an idle transition.
-    pub fn refresh(&self) {
+    pub fn refresh(self: &Rc<Self>) {
         let since = self.oldest_idle().map(|(time, _)| time);
         let previous = self.indexed.replace(since);
         if since == previous {
             return;
         }
-        let id = self.weak.as_ptr() as usize;
+        let id = Rc::as_ptr(self) as usize;
         let mut index = self.budget.oldest.borrow_mut();
         if let Some(old) = previous {
             index.remove(&(old, id));
@@ -113,7 +111,7 @@ impl Endpoint {
         if let Some(time) = since {
             let earlier =
                 index.first_key_value().is_none_or(|(&(first, _), _)| time < first);
-            index.insert((time, id), self.weak.clone());
+            index.insert((time, id), Rc::downgrade(self));
             if earlier {
                 self.budget.earlier.notify_one();
             }
@@ -121,7 +119,7 @@ impl Endpoint {
     }
 
     /// wake a dial that can now reclaim a socket from another endpoint.
-    pub fn reclaimable(&self) {
+    pub fn reclaimable(self: &Rc<Self>) {
         self.refresh();
         self.budget.available.notify_one();
     }
@@ -147,7 +145,7 @@ impl Endpoint {
     }
 
     /// remove the selected idle connection.
-    fn evict_idle(&self, index: usize) {
+    fn evict_idle(self: &Rc<Self>, index: usize) {
         match self.origin.protocol {
             Protocol::Http1 => {
                 self.idle.borrow_mut().pop_first();
@@ -222,12 +220,17 @@ pub struct ConnectionPool {
     /// whether the worker has stopped accepting new connections.
     closed: Cell<bool>,
     /// task expiring idle transports.
-    reaper: RefCell<Option<runtime::Task<()>>>,
+    reaper: Cell<Option<runtime::Task<()>>>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone> Client<K> {
     /// initialize socket budgets and schedule idle eviction.
     pub fn new(config: PoolConfig) -> Self {
+        let budget = Rc::new(Budget::default());
+        let expiry = budget.clone();
+        let reaper = runtime::spawn(async move {
+            expiry.expire(config.idle_timeout).await;
+        });
         let pool = ConnectionPool {
             limit: config.max_connections.get(),
             connect_timeout: config.connect_timeout,
@@ -236,15 +239,10 @@ impl<K: Eq + std::hash::Hash + Clone> Client<K> {
             upload_drain: config.upload_drain,
             max_buffer: config.max_buffer,
             http1: h1::limits(config.max_headers, config.max_buffer),
-            budget: Rc::new(Budget::default()),
+            budget,
             closed: Cell::new(false),
-            reaper: RefCell::new(None),
+            reaper: Cell::new(Some(reaper)),
         };
-        let budget = pool.budget.clone();
-        let timeout = pool.idle_timeout;
-        *pool.reaper.borrow_mut() = Some(runtime::spawn(async move {
-            budget.expire(timeout).await;
-        }));
         Self { pool, endpoints: RefCell::default() }
     }
 
@@ -262,8 +260,7 @@ impl<K: Eq + std::hash::Hash + Clone> Client<K> {
         });
         for key in allowed {
             endpoints.entry(key.clone()).or_insert_with(|| {
-                Rc::new_cyclic(|weak| Endpoint {
-                    weak: weak.clone(),
+                Rc::new(Endpoint {
                     indexed: Cell::new(None),
                     serial: Cell::new(0),
                     changed: Notify::new(),
@@ -288,7 +285,7 @@ impl<K> Client<K> {
     /// retire all endpoint generations.
     pub fn close(&self) {
         self.pool.closed.set(true);
-        self.pool.reaper.borrow_mut().take();
+        self.pool.reaper.take();
         for endpoint in self.endpoints.borrow().values() {
             endpoint.retire();
         }

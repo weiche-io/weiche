@@ -25,7 +25,7 @@ impl ConnectionPool {
     /// acquire stream capacity or open a new HTTP/2 transport.
     pub async fn acquire_http2(
         &self,
-        endpoint: &Endpoint,
+        endpoint: &Rc<Endpoint>,
     ) -> anyhow::Result<Rc<Http2Lease>> {
         loop {
             let changed = self.watch_capacity(endpoint)?;
@@ -53,7 +53,7 @@ impl ConnectionPool {
                 let connection = Rc::new(Http2Connection {
                     transport,
                     _slot: slot,
-                    endpoint: endpoint.weak.clone(),
+                    endpoint: Rc::downgrade(endpoint),
                     upload_drain: self.upload_drain,
                     active: Cell::new(0),
                     idle_since: Cell::new(Instant::now()),
@@ -65,7 +65,10 @@ impl ConnectionPool {
         }
     }
 
-    async fn wait_http2(&self, endpoint: &Endpoint) -> anyhow::Result<Rc<Http2Lease>> {
+    async fn wait_http2(
+        &self,
+        endpoint: &Rc<Endpoint>,
+    ) -> anyhow::Result<Rc<Http2Lease>> {
         loop {
             self.watch_capacity(endpoint)?.await;
             if let Admission::Reuse(lease) = self.http2_admission(endpoint) {
@@ -74,7 +77,7 @@ impl ConnectionPool {
         }
     }
 
-    fn http2_admission(&self, endpoint: &Endpoint) -> Admission {
+    fn http2_admission(&self, endpoint: &Rc<Endpoint>) -> Admission {
         let before = endpoint.http2.borrow().len();
         endpoint.http2.borrow_mut().retain(|c| !c.expired(self.idle_timeout));
         if endpoint.http2.borrow().len() != before {

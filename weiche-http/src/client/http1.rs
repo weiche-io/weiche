@@ -19,59 +19,60 @@ pub struct Connection {
     /// reserved worker capacity.
     _slot: Slot,
     /// start monitoring only if this socket actually reaches keep-alive.
-    watch: Option<Rc<Watch>>,
+    watch: Option<Watch>,
 }
 
 /// one task per reusable transport. a queued wake can arrive after checkout.
-struct Watch {
+struct Monitor {
     /// only a socket in the idle index may be read by this task.
     key: Cell<Option<(Instant, usize)>>,
     /// resume the task when the next exchange returns the socket.
     parked: Cell<Option<Waker>>,
+}
+
+/// only the socket owns the task handle. the task shares just its monitor state.
+struct Watch {
+    monitor: Rc<Monitor>,
     /// eviction cancels the monitor without holding the transport alive.
     _task: runtime::Task<()>,
 }
 
 impl Watch {
     /// the task owns neither the connection nor its endpoint generation.
-    fn new(endpoint: Weak<Endpoint>) -> Rc<Self> {
-        Rc::new_cyclic(|weak: &Weak<Self>| {
-            let weak = weak.clone();
-            let task = runtime::spawn(poll_fn(move |cx| {
-                let Some(watch) = weak.upgrade() else { return Poll::Ready(()) };
-                watch.parked.set(Some(cx.waker().clone()));
-                let Some(key) = watch.key.get() else { return Poll::Pending };
-                let Some(endpoint) = endpoint.upgrade() else { return Poll::Ready(()) };
-                // EOF, unsolicited data and errors all invalidate an idle socket.
-                let ready = endpoint.idle.borrow()[&key].socket.poll_prefetch(cx);
-                if ready.is_pending() {
-                    return Poll::Pending;
-                }
-                endpoint.idle.borrow_mut().remove(&key);
-                endpoint.refresh();
-                Poll::Ready(())
-            }));
-            Self {
-                key: Cell::default(),
-                parked: Cell::default(),
-                _task: task,
+    fn new(endpoint: Weak<Endpoint>) -> Self {
+        let monitor = Rc::new(Monitor { key: Cell::default(), parked: Cell::default() });
+        let watch = monitor.clone();
+        let task = runtime::spawn(poll_fn(move |cx| {
+            watch.parked.set(Some(cx.waker().clone()));
+            let Some(key) = watch.key.get() else { return Poll::Pending };
+            let Some(endpoint) = endpoint.upgrade() else { return Poll::Ready(()) };
+            // EOF, unsolicited data and errors all invalidate an idle socket.
+            let ready = endpoint.idle.borrow()[&key].socket.poll_prefetch(cx);
+            if ready.is_pending() {
+                return Poll::Pending;
             }
-        })
+            endpoint.idle.borrow_mut().remove(&key);
+            endpoint.refresh();
+            Poll::Ready(())
+        }));
+        Self { monitor, _task: task }
     }
 }
 
 impl Endpoint {
     /// rearm the same monitor and receive across consecutive exchanges.
-    fn put(&self, mut connection: Connection) {
+    fn put(self: &Rc<Self>, mut connection: Connection) {
         if self.retired.is_set() || !connection.socket.finished() {
             return;
         }
         let id = self.serial.get().wrapping_add(1);
         self.serial.set(id);
         let key = (Instant::now(), id);
-        let watch = connection.watch.get_or_insert_with(|| Watch::new(self.weak.clone()));
-        watch.key.set(Some(key));
-        let wake = watch.parked.take();
+        let watch = connection
+            .watch
+            .get_or_insert_with(|| Watch::new(Rc::downgrade(self)));
+        watch.monitor.key.set(Some(key));
+        let wake = watch.monitor.parked.take();
         self.idle.borrow_mut().insert(key, connection);
         if let Some(wake) = wake {
             wake.wake();
@@ -93,7 +94,7 @@ impl ConnectionPool {
             let idle = if reuse { endpoint.idle.borrow_mut().pop_last() } else { None };
             if let Some(((since, _), connection)) = idle {
                 // disarm before polling so a queued watcher cannot steal a response.
-                connection.watch.as_ref().unwrap().key.set(None);
+                connection.watch.as_ref().unwrap().monitor.key.set(None);
                 endpoint.refresh();
                 // the CQE can beat the scheduled watcher. claim the same receive
                 // before sending anything on a potentially closed transport.

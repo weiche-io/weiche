@@ -4,6 +4,7 @@ use super::{
     pool::{ConnectionPool, Endpoint},
 };
 use futures::TryFutureExt;
+use std::rc::Rc;
 use stellio as runtime;
 
 /// request sender paired with its worker-local connection driver.
@@ -16,9 +17,12 @@ pub struct Connected {
 
 impl ConnectionPool {
     /// keep the first request out of the codec until the peer advertises capacity.
-    pub async fn connect_http2(&self, endpoint: &Endpoint) -> anyhow::Result<Connected> {
+    pub async fn connect_http2(
+        &self,
+        endpoint: &Rc<Endpoint>,
+    ) -> anyhow::Result<Connected> {
         let io = (endpoint.origin.open)().await?;
-        let owner = endpoint.weak.clone();
+        let owner = Rc::downgrade(endpoint);
         let address = endpoint.origin.address;
         let (sender, driver) = h2::connect(io, self.max_buffer, move || {
             if let Some(endpoint) = owner.upgrade() {
