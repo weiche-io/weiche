@@ -192,9 +192,10 @@ controller, RBAC, proxy settings and monitoring resources.
 Use a Gateway name valid for a Kubernetes Service. Reserve it in the Gateway
 namespace for the #link("../architecture/#control-plane")[owned resources].
 `spec.infrastructure.labels` and `spec.infrastructure.annotations` propagate to
-these resources and the proxy pod template. Gateway metadata takes precedence
-over platform defaults for shared keys. Weiche reserves its ownership labels and
-the proxy configuration annotation. Omit `spec.infrastructure.parametersRef`.
+the Deployment, Service and proxy pod template. Gateway metadata takes
+precedence over platform defaults for shared keys. Weiche reserves its ownership
+labels and the proxy configuration annotation. Omit
+`spec.infrastructure.parametersRef`.
 
 Leave `spec.addresses` empty for automatic assignment. For a static request, use
 IP literals with type `IPAddress`. The Service type determines how Weiche
@@ -261,15 +262,12 @@ panels.
 The `weiche` binary accepts one subcommand with no positional arguments.
 
 - `weiche controller` — starts the Kubernetes Gateway API controller. Reads
-  platform installation settings from `/etc/weiche/proxy.json` and requires
-  `POD_UID` for leader election identity.
-- `weiche proxy` — reads Gateway identity, bind address, Service address policy,
-  provisioner binding, HTTP/3 settings and metrics port from
+  platform installation settings from `/etc/weiche/proxy.json`.
+- `weiche proxy` — reads the Gateway UID, HTTP/3 settings and metrics port from
   `/etc/weiche/proxy.json`. The Downward API supplies this file and
-  `/etc/weiche/pod-uid`. The proxy watches Kubernetes and compiles its Gateway
-  locally.
-- `weiche ready` — prints the local revision from `/run/weiche/ready`. The
-  kubelet probe exits nonzero when this file is absent.
+  `/etc/weiche/pod-uid`.
+- `weiche ready` — prints the configuration version from `/run/weiche/ready`.
+  The kubelet probe exits nonzero when this file is absent.
 - `weiche trace` — decodes complete `.wct` #link("../traffic/#timing")[timing
     records] from the traffic capture directory and prints v1 JSON lines.
 - `weiche research` — prints complete `.wcr` #link(
@@ -301,9 +299,9 @@ The `weiche` binary accepts one subcommand with no positional arguments.
   [Controller metrics socket. Unset or empty disables the listener. The proxy
     reads its port from the projected settings.],
 
-  [`POD_UID`],
+  [`POD_IP`, `POD_UID`],
   [Required for controller],
-  [Controller pod UID used as the leader election identity.],
+  [Controller pod IP address and UID.],
 )
 
 = HTTP access logs <logs>
@@ -336,8 +334,8 @@ name and null endpoint fields. A local redirect or an unmatched route has null
 target fields.
 
 `RequestPath` contains the original path and excludes the query string.
-`Duration` measures nanoseconds from request headers to response selection. A
-request cancelled before response selection has a null `DownstreamStatus`.
+`Duration` is measured in nanoseconds. A cancelled request has a null
+`DownstreamStatus`.
 
 Controller and proxy operational logs also use JSON. Access events are enabled
 at the default `info` level. Set `RUST_LOG=info,weiche::access=off` to keep
@@ -415,8 +413,7 @@ following `supportedFeatures` on `GatewayClass.status.supportedFeatures`:
 
   [Gateway `Programmed`],
   [`Programmed`, `Pending`, `NoResources`, `AddressNotUsable`],
-  [An accepted Gateway needs a Service address and a ready, non-terminating
-    proxy endpoint acknowledging the current listener configuration.],
+  [See #link("../architecture/#readiness")[readiness and status].],
 
   [Listener `Accepted`],
   [`Accepted`, `Conflicted`, `ProtocolConflict`, `UnsupportedProtocol`,

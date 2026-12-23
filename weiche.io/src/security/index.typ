@@ -8,20 +8,11 @@
 
 Choose platform-controlled namespaces for `gatewayNamespaces`. This list limits
 where the controller can create proxy workloads. The chart gives the controller
-and provisioned proxy ServiceAccounts cluster-wide `list` and `watch` access to
-Gateway API inputs, namespaces, Services, EndpointSlices, ConfigMaps and
-Secrets.
+cluster-wide `list` and `watch` access to Gateway API inputs, namespaces,
+Services, EndpointSlices, ConfigMaps and Secrets.
 
-The watch for Secrets filters on `type=kubernetes.io/tls`. That filter is part
-of the application. The Kubernetes reader role allows listing Secrets of any
-type. Restrict who can create pods, use proxy ServiceAccounts, or modify proxy
-workloads in these namespaces. Treat access to these accounts as access to
-cluster-wide Secret data.
-
-Each Gateway's Role also lets its proxy patch the same-name readiness ConfigMap
-and read the installation's provisioner RoleBinding. The proxy checks that
-binding at startup and every 15 seconds. A missing binding, a mismatched role or
-a forbidden read causes it to stop serving.
+The Kubernetes reader role allows listing Secrets of any type. Restrict who can
+create pods or modify proxy workloads in Gateway namespaces.
 
 = Route and client trust <trust>
 

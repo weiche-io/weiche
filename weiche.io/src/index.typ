@@ -210,9 +210,7 @@
   html.h2(id: "operate")[Run Weiche on your cluster]
   html.ul(class: "resources", {
     html.li[Choose #link("reference/#addresses")[Service addresses] and review
-      #link("security/#permissions")[proxy permissions].]
-    html.li[See how each proxy #link("architecture/#configuration")[compiles
-        routes] and reloads certificates across its workers.]
+      #link("security/#permissions")[controller permissions].]
     html.li[#link("operations/#diagnose")[Diagnose failed requests], #link(
         "operations/#metrics",
       )[monitor metrics in Prometheus] and #link("traffic/")[capture downstream

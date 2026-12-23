@@ -7,17 +7,15 @@
 #show: article.with(meta)
 
 #let dataplane-diagram = diagram(
-  "Each worker binds TCP and UDP sockets, receives updated routes from the local compiler and forwards traffic through its own connection pool or relay.",
+  "Each worker binds TCP and UDP sockets and forwards traffic through its own connection pool or relay.",
   scene(width: 18, height: 10.6, {
     import "@preview/cetz:0.5.2"
     import cetz.draw: content, rect
 
-    // each pod compiles its own configuration.
     group-box(
       (0.3, 8.75),
       (17.7, 10.35),
       [Proxy configuration],
-      sub: [local to each pod],
     )
     node-card(
       (0.55, 9.0),
@@ -28,14 +26,14 @@
     node-card(
       (5.4, 9.0),
       (10.0, 9.75),
-      [Compile this Gateway],
+      [Controller],
       role: "panel",
     )
     node-card(
       (10.8, 9.0),
       (17.45, 9.75),
-      [`config::channel` · `watch`],
-      sub: [`Arc<PublishedSnapshot>`],
+      [Proxy],
+      sub: [Gateway configuration],
       role: "panel",
     )
 
@@ -129,7 +127,6 @@
     flow-arrow((4.1, 3.3), (5.65, 3.3), kind: "data")
     flow-arrow((4.1, 1.25), (5.4, 1.25), kind: "ref")
 
-    // --- Hot-reload watch arrow: config::channel directly into Worker 0 HTTP Router ---
     flow-arrow(
       (12.4, 9.0),
       (12.4, 8.45),
@@ -153,23 +150,20 @@
   }),
 )
 
-One Rust binary runs in two roles. The controller manages Kubernetes objects and
-reports status. Each proxy pod watches Kubernetes independently and builds the
-routing table for one Gateway.
+The controller manages Kubernetes resources and compiles routes. Each proxy
+serves one Gateway.
 
 = From class to workload <control-plane>
 
-Controller replicas keep local caches. The holder of the release's `Lease`
-writes status and reconciles workloads. It follows every live `GatewayClass`
-with `controllerName: weiche.io/gateway-controller` and no `parametersRef`.
-Classes share the same installation settings.
+The holder of the release's `Lease` writes status and reconciles workloads. It
+follows every live `GatewayClass` with
+`controllerName: weiche.io/gateway-controller` and no `parametersRef`. Classes
+share the same installation settings.
 
-For an eligible Gateway, the controller creates a `Deployment`,
-`ServiceAccount`, `Role`, `RoleBinding` and reporting `ConfigMap` in its
-namespace. A `Service` exposes supported listener ports. Each object takes the
-Gateway's name and carries its owner reference. The Service selects pods by
-`weiche.io/gateway-uid`. A same-name object with another owner blocks
-provisioning.
+For an eligible Gateway, the controller creates a `Deployment` in its namespace.
+A `Service` exposes supported listener ports. Both take the Gateway's name and
+carry its owner reference. The Service selects pods by `weiche.io/gateway-uid`.
+A same-name object with another owner blocks provisioning.
 
 An eligible Gateway with no usable listeners keeps its Deployment at zero
 replicas. For example, a Gateway whose only HTTPS listener lacks its certificate
@@ -183,36 +177,21 @@ places each proxy's startup settings in the pod template annotation
 `weiche.io/proxy-config`. The Downward API mounts that annotation at
 `/etc/weiche/proxy.json` and the pod UID at `/etc/weiche/pod-uid`.
 
-The proxy watches its Gateway by namespace and name and checks its UID. A
-replacement Gateway with the same name cannot inherit the old pod's listeners.
-Both process roles also watch classes, routes, namespaces, grants, policies,
-Services, EndpointSlices, ConfigMaps and TLS Secrets. See the #link(
-  "../security/#permissions",
-)[RBAC model] for the scope of these reads.
-
-The controller and proxy run the same compiler against their respective caches.
-The proxy resolves listener certificates, backend trust and ready endpoints into
-an in-memory `GatewaySnapshot`. A changed snapshot gets a local revision and
-reaches every worker through a watch channel. Route and endpoint changes take
-effect without a pod rollout. New TLS handshakes use the updated certificate.
+The controller sends the Gateway configuration to each proxy, which applies it
+to all workers. Route and endpoint changes take effect without a pod rollout.
+New TLS handshakes use the updated certificate after a rotation.
 
 = Readiness and status <readiness>
 
-+ Each worker reports its local revision and bound TCP and UDP sockets.
-+ When every worker matches the desired revision and socket set, the proxy
-  writes the revision to `/run/weiche/ready`. The kubelet runs `weiche ready` to
-  read it. During a reload the pod can keep its previous acknowledgement while
-  every worker still has bound sockets.
-+ The proxy records a listener digest under its pod UID in the Gateway's
-  ConfigMap. This digest covers listener bindings, hostnames and certificates.
-  Route rules and backend endpoints can change independently.
-+ The controller marks an accepted Gateway `Programmed` once the Service has an
-  address and at least one ready, non-terminating EndpointSlice member reports
-  the expected listener digest.
+Once all workers have applied the configuration, the proxy writes its version to
+`/run/weiche/ready`. The kubelet runs `weiche ready` to read it.
+
+An accepted Gateway needs a Service address and at least one routable proxy
+endpoint. The controller reports `Programmed` when all routable proxy pods
+acknowledge the current configuration.
 
 Use #link("../operations/#diagnose")[route status and a request] to check a
-specific backend. Local revision numbers are meaningful only within a single
-proxy process.
+specific backend.
 
 = Thread-per-core `io_uring` data plane <workers>
 
@@ -258,13 +237,12 @@ readiness when buffer registration fails or the kernel rejects multishot
 buffer per peer.
 
 A routed TCP or TLS passthrough connection holds a global admission permit
-through physical release. After route selection, the accepting worker first
-tries to reserve a local relay slot. If that fails, a remote worker needs both a
-free inbox entry and a relay permit before connecting upstream. When no worker
-can take the connection, `weiche_relay_capacity_rejected_total` increases.
-Existing relays remain on their owning worker through both half-closes. See
-#link("../traffic/#relay")[relay lifecycle] to inspect reservations, handoffs
-and backpressure.
+through physical release. A remote worker needs both a free inbox entry and a
+relay permit before connecting upstream. When no worker can take the connection,
+`weiche_relay_capacity_rejected_total` increases. Existing relays remain on
+their owning worker through both half-closes. See #link(
+  "../traffic/#relay",
+)[relay lifecycle] to inspect reservations, handoffs and backpressure.
 
 == HTTP/3 and cBPF Connection ID steering <steering>
 

@@ -18,9 +18,8 @@ metadata:
     weiche.io/traffic-trace-sample-every: "100"
 ```
 
-All replicas of the Gateway watch its metadata and apply changes independently
-without a pod rollout. No Helm setting is required, and Gateway annotations
-cannot choose file paths or attach volumes.
+Gateway replicas apply changes without a pod rollout. No Helm setting is
+required, and Gateway annotations cannot choose file paths or attach volumes.
 
 The commands below use the `public` Gateway in `edge-gateways` from the #link(
   "../guide/",
@@ -209,12 +208,10 @@ client. `up_eof` and `down_eof` mark observed stream half-closes when available.
 
 = Research windows <research>
 
-While timing events remain v1, `weiche research` emits v2 JSON lines with
-`policy` set to `"capacity"`. Each v2 record sets `kind` to `"window"`,
-`"relay"` or `"release"` and shares `run`, `start_us` and `t_ns` with the timing
-stream. Only `window` records include `runtime` (set to `"stellio"`). The
-exporter streams complete JSON lines directly from `.wcr` files, so earlier v1
-lines in retained files pass through unchanged.
+`weiche research` emits v2 JSON lines with `policy` set to `"capacity"`. Each v2
+record sets `kind` to `"window"`, `"relay"` or `"release"` and shares `run`,
+`start_us` and `t_ns` with the timing stream. Only `window` records include
+`runtime` (set to `"stellio"`).
 
 A `window` record covers about one second of events drained by the writer.
 
@@ -305,10 +302,6 @@ records by `(run, flow)`. Check for missing `open`, `close` and `seq` gaps
 before interpreting a flow as complete. Missing rows can indicate capture policy
 changes, queue overflow or incomplete live exports.
 
-An external archive can store both v1 and v2 records. Its `reservations` view
-joins release and terminal relay records by `(run, flow)`. The Weiche CLI only
-exports the records.
-
 == Relay observations <relay-observations>
 
 Active checkpoints arrive roughly once a second during transfer, followed by a
@@ -320,8 +313,8 @@ terminal observation when the relay completes, fails or is cancelled.
   [`elapsed_ns`, `relay_elapsed_ns`, `period_ms`],
   [`elapsed_ns` starts at reservation. `relay_elapsed_ns` starts when the
     executing worker admits the relay to its ring, excluding handoff, connect
-    and prefix replay (`null` before admission and absent in older v2 records).
-    `period_ms` is the relay polling period (`10`).],
+    and prefix replay (`null` before admission). `period_ms` is the relay
+    polling period (`10`).],
 
   [`steering`],
   [`steering.accept_ns` measures accept to reservation including protocol setup.

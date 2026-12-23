@@ -12,7 +12,7 @@ The commands below use the `public` Gateway and `echo` route from the #link(
 ```sh
 kubectl describe gatewayclass weiche
 kubectl -n edge-gateways describe gateway public
-kubectl -n edge-gateways get deployment/public service/public configmap/public
+kubectl -n edge-gateways get deployment/public service/public
 kubectl -n default describe httproute echo
 kubectl -n default get endpointslices -l kubernetes.io/service-name=echo -o yaml
 ```
@@ -36,8 +36,9 @@ kubectl -n default get endpointslices -l kubernetes.io/service-name=echo -o yaml
   [`Programmed=False`],
   [Check the Service address, proxy readiness and the #link(
       "../architecture/#readiness",
-    )[listener acknowledgement]. For `AddressNotUsable`, compare the requested
-    IPs with the #link("../reference/#addresses")[Service address policy].],
+    )[configuration acknowledgement]. For `AddressNotUsable`, compare the
+    requested IPs with the #link("../reference/#addresses")[Service address
+      policy].],
 
   [`NoResources`],
   [Read the controller logs. A same-name object owned by another workload can
@@ -53,14 +54,9 @@ kubectl -n default get endpointslices -l kubernetes.io/service-name=echo -o yaml
     for rejected rule indexes.],
 )
 
-For a running proxy, compare the pod UID with the keys under `data` in the
-report ConfigMap. Its values identify listener configurations. The readiness
-command prints a pod-local revision, so the two values have different meanings.
+Check readiness on a running proxy with the kubelet's probe command.
 
 ```sh
-kubectl -n edge-gateways get pods -l gateway.networking.k8s.io/gateway-name=public \
-  -o custom-columns=NAME:.metadata.name,UID:.metadata.uid
-kubectl -n edge-gateways get configmap public -o yaml
 kubectl -n edge-gateways exec deployment/public -- /usr/local/bin/weiche ready
 ```
 
@@ -141,9 +137,8 @@ sum by (protocol, status) (
 
 The counter groups HTTP/1, HTTP/2 and HTTP/3 requests by status class and counts
 cancellations separately as `cancelled`. The duration histogram includes
-completed requests through downstream response encoding. Access log `Duration`
-ends earlier, at response selection. For the 95th percentile in seconds by
-Gateway, use the histogram buckets.
+completed requests through downstream response encoding. For the 95th percentile
+in seconds by Gateway, use the histogram buckets.
 
 ```promql
 histogram_quantile(0.95,
