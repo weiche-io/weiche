@@ -1,17 +1,14 @@
 //! exclusive HTTP/1 leases and idle connection reuse.
 use super::{
-    super::h1::{Incoming, Socket, Upload},
+    super::h1::{Socket, Upload},
+    deadline::ResponseLease,
     pool::{ConnectionPool, Endpoint, Slot},
 };
-use bytes::Bytes;
-use http::Response;
-use http_body::{Body, Frame, SizeHint};
 use std::{
     cell::Cell,
     future::poll_fn,
-    pin::Pin,
     rc::{Rc, Weak},
-    task::{Context, Poll, Waker},
+    task::{Poll, Waker},
     time::Instant,
 };
 use stellio as runtime;
@@ -108,12 +105,7 @@ impl ConnectionPool {
                         .await
                 {
                     drop(changed);
-                    return Ok(Lease {
-                        connection,
-                        endpoint,
-                        reused: true,
-                        upload: None,
-                    });
+                    return Ok(Lease { connection, endpoint, reused: true });
                 }
                 continue;
             }
@@ -123,7 +115,7 @@ impl ConnectionPool {
                     endpoint.dial(self.connect_timeout, (endpoint.origin.open)()).await?;
                 let socket = Socket::new(io, self.http1.clone());
                 let connection = Connection { socket, _slot: slot, watch: None };
-                return Ok(Lease { connection, endpoint, reused: false, upload: None });
+                return Ok(Lease { connection, endpoint, reused: false });
             }
             self.wait_slot(changed).await;
         }
@@ -138,8 +130,6 @@ pub struct Lease {
     endpoint: Rc<Endpoint>,
     /// whether this request acquired an idle socket.
     pub reused: bool,
-    /// cancel a concurrent upload when the response is abandoned.
-    pub upload: Option<Rc<Upload>>,
 }
 
 impl Lease {
@@ -150,85 +140,20 @@ impl Lease {
 
     /// only a complete exchange can release its transport for another request.
     pub fn recycle(self) {
-        if self.upload.is_none() {
-            self.endpoint.put(self.connection);
-        }
+        self.endpoint.put(self.connection);
     }
 }
 
-/// upstream body retaining capacity until framing completes.
-pub struct PooledBody {
-    /// incoming body carrying data and trailers.
-    body: Incoming,
-    /// live transport guard until EOF or error.
-    lease: Option<Lease>,
-    /// both sides agreed to keep this connection open.
-    reusable: bool,
+/// a response either returns a reusable socket or closes it with any pending upload.
+pub enum ResponseSlot {
+    Reuse(Lease),
+    Close { _lease: Lease, _upload: Option<Rc<Upload>> },
 }
 
-impl PooledBody {
-    /// upgraded transports hand their connection lease to the tunnel.
-    pub fn upgraded(body: Incoming) -> Self {
-        Self { body, lease: None, reusable: false }
-    }
-
-    /// attach the lease and release it immediately for empty bodies.
-    pub fn attach(
-        response: Response<Incoming>,
-        lease: Lease,
-        reusable: bool,
-    ) -> Response<Self> {
-        let (head, body) = response.into_parts();
-        let mut body = Self { body, lease: Some(lease), reusable };
-        // responses to HEAD, status 204 and empty bodies may never be polled by the downstream.
-        if body.body.is_end_stream() {
-            body.complete();
-        }
-        Response::from_parts(head, body)
-    }
-
-    /// return capacity after the final data or trailer frame.
-    fn complete(&mut self) {
-        if let Some(lease) = self.lease.take()
-            && self.reusable
-        {
+impl ResponseLease for ResponseSlot {
+    fn complete(self) {
+        if let Self::Reuse(lease) = self {
             lease.recycle();
         }
-    }
-}
-
-impl Body for PooledBody {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    /// release the response lease on completion or failure.
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let frame = Pin::new(&mut self.body).poll_frame(cx);
-        match &frame {
-            Poll::Ready(Some(Err(_))) => {
-                self.lease.take();
-            }
-            Poll::Ready(None) => self.complete(),
-            Poll::Ready(Some(Ok(frame)))
-                if frame.is_trailers() || self.body.is_end_stream() =>
-            {
-                self.complete()
-            }
-            _ => {}
-        }
-        frame
-    }
-
-    /// report whether the upstream body has finished.
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    /// forward the size estimate of the upstream response.
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
     }
 }

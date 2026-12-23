@@ -7,7 +7,7 @@ use super::super::{
 use super::{
     super::Protocol,
     deadline::TimedBody,
-    http1::{Lease, PooledBody},
+    http1::{Lease, ResponseSlot},
     http2::Http2Lease,
     pool::{ConnectionPool, Endpoint},
     upgrade::{Tunnel, Upgrade},
@@ -245,31 +245,33 @@ impl Sender<'_> {
 impl Lease {
     /// a successful upgrade transfers the socket to the tunnel instead of the body.
     fn response(
-        mut self,
+        self,
         Reply { response, keep_alive, upload }: Reply,
         upgrade: &mut Option<Upgrade>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
-        let writer = upload.as_ref().map(|writer| Upload::Http1(Rc::downgrade(writer)));
-        self.upload = upload;
-        let (response, pending) = if response.status() == StatusCode::SWITCHING_PROTOCOLS
-        {
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let offer = upgrade
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("unexpected backend upgrade"))?;
             let tunnel = offer.accept(&response, self)?;
-            (response.map(PooledBody::upgraded), Pending::Tunnel(Box::new(tunnel)))
+            // all bytes after a 101 belong to the tunnel.
+            return Ok(Exchange {
+                response: response
+                    .map(|_| ResponseBody(ResponseKind::Full(Full::default()))),
+                pending: Pending::Tunnel(Box::new(tunnel)),
+                deadline: end,
+            });
+        }
+        let writer = upload.as_ref().map(|writer| Upload::Http1(Rc::downgrade(writer)));
+        let slot = if keep_alive && upload.is_none() {
+            ResponseSlot::Reuse(self)
         } else {
-            (
-                PooledBody::attach(response, self, keep_alive),
-                writer.map_or(Pending::None, Pending::Upload),
-            )
+            ResponseSlot::Close { _lease: self, _upload: upload }
         };
-        Ok(Exchange {
-            response: response
-                .map(|body| ResponseBody(ResponseKind::Http1(TimedBody::new(body, end)))),
-            pending,
-            deadline: end,
-        })
+        let response = response.map(|body| {
+            ResponseBody(ResponseKind::Http1(TimedBody::new(body, slot, end)))
+        });
+        Ok(Exchange::upstream(response, writer, end))
     }
 }

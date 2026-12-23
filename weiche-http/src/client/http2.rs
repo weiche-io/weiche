@@ -2,7 +2,7 @@
 use super::{
     super::{RequestBody, ResponseBody, body::ResponseKind, h2},
     connector::Connected,
-    deadline::TimedBody,
+    deadline::{ResponseLease, TimedBody},
     pool::{ConnectionPool, Endpoint, Slot},
     upstream::{Exchange, Upload},
 };
@@ -150,6 +150,11 @@ pub struct Http2Lease {
     connection: Rc<Http2Connection>,
 }
 
+impl ResponseLease for Rc<Http2Lease> {
+    // the upload may still own the other half of this stream.
+    fn complete(self) {}
+}
+
 impl Drop for Http2Lease {
     fn drop(&mut self) {
         let connection = &self.connection;
@@ -202,7 +207,7 @@ impl Http2Lease {
             }
         };
         let (head, body) = response.into_parts();
-        let body = ResponseBody(ResponseKind::Http2(TimedBody::guarded(body, self, end)));
+        let body = ResponseBody(ResponseKind::Http2(TimedBody::new(body, self, end)));
         Ok(Exchange::upstream(Response::from_parts(head, body), writer, end))
     }
 }

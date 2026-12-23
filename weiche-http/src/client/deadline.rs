@@ -75,34 +75,39 @@ impl Deadlines {
     }
 }
 
+/// only a successful message boundary permits HTTP/1 connection reuse.
+/// failures and cancellation simply drop the lease.
+pub trait ResponseLease {
+    fn complete(self);
+}
+
 /// the exchange timer covers the entire downstream write, including periods
 /// when flow control prevents polling the body. check the same deadline here
 /// before yielding a frame because timeout_at polls the write first.
-pub struct TimedBody<B, G = ()> {
+pub struct TimedBody<B, G> {
     /// release both the reader and its lease on completion or cancellation.
     active: Option<(B, G)>,
     /// absolute request or backend deadline, if configured.
     end: Option<Instant>,
 }
 
-impl<B: Body> TimedBody<B> {
-    /// wrap an HTTP/1 body that owns its connection lease.
-    pub fn new(body: B, deadline: Option<Instant>) -> Self {
-        Self::guarded(body, (), deadline)
+impl<B: Body, G: ResponseLease> TimedBody<B, G> {
+    /// an empty body may never be polled by the downstream codec.
+    pub fn new(body: B, lease: G, end: Option<Instant>) -> Self {
+        let active = if body.is_end_stream() {
+            lease.complete();
+            None
+        } else {
+            Some((body, lease))
+        };
+        Self { active, end }
     }
 }
 
-impl<B: Body, G> TimedBody<B, G> {
-    /// HTTP/2 retains a separate stream lease until the final frame.
-    pub fn guarded(body: B, guard: G, deadline: Option<Instant>) -> Self {
-        let end = deadline.filter(|_| !body.is_end_stream());
-        Self { active: Some((body, guard)), end }
-    }
-}
-
-impl<B, G: Unpin> Body for TimedBody<B, G>
+impl<B, G> Body for TimedBody<B, G>
 where
     B: Body + Unpin,
+    G: ResponseLease + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     type Data = B::Data;
@@ -120,9 +125,14 @@ where
             return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
         }
         let frame = std::task::ready!(Pin::new(&mut *body).poll_frame(cx));
-        // trailers, EOF and errors are terminal even without another body poll.
-        if !matches!(&frame, Some(Ok(f)) if !f.is_trailers() && !body.is_end_stream()) {
-            this.active = None;
+        // the final data frame or trailers can be the last poll of this body.
+        match &frame {
+            Some(Err(_)) => this.active = None,
+            Some(Ok(f)) if !f.is_trailers() && !body.is_end_stream() => {}
+            _ => {
+                let (_, lease) = this.active.take().expect("active response");
+                lease.complete();
+            }
         }
         Poll::Ready(frame.map(|r| r.map_err(io::Error::other)))
     }

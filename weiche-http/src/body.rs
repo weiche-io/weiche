@@ -1,6 +1,6 @@
 //! adapt worker-local transport bodies for proxy dispatch.
 use super::{
-    client::{Http2Lease, PooledBody, TimedBody},
+    client::{Http2Lease, ResponseSlot, TimedBody},
     h1::Incoming,
     h2::{Incoming as Http2Body, Receive},
     h3,
@@ -71,7 +71,7 @@ pub enum ResponseKind {
     /// HTTP/1 response with an exclusive lease.
     Http1(
         /// leased body with its attempt deadline.
-        TimedBody<PooledBody>,
+        TimedBody<Incoming, ResponseSlot>,
     ),
 }
 
