@@ -1,10 +1,10 @@
 //! drive the HTTP/2 state machine on the socket's owning Stellio worker.
 use super::super::io::Io;
-use super::{super::batch::Batch, Connection};
+use super::{super::batch::Batch, Connection, Side};
 use bytes::BytesMut;
 use http_kit_h2::{
     Error,
-    proto::{ProtoConn, ProtoEvent, Side},
+    proto::{ProtoConn, ProtoEvent},
 };
 use std::{
     future::{pending, poll_fn},
@@ -14,9 +14,9 @@ use std::{
 use stellio::time::sleep_until;
 
 /// keep partial reads and writes across polls of individual requests.
-pub struct Driver<S: Side, L = ()> {
+pub struct Driver<S: Side> {
     /// protocol state shared with the live streams.
-    pub connection: Rc<Connection<S, L>>,
+    pub connection: Rc<Connection<S>>,
     /// one connection drives both directions and all TLS record output.
     io: Io,
     /// unconsumed frame bytes.
@@ -27,7 +27,7 @@ pub struct Driver<S: Side, L = ()> {
     terminal: Option<Result<(), Error>>,
 }
 
-impl<S: Side, L> Driver<S, L> {
+impl<S: Side> Driver<S> {
     /// attach the codec to the transport on this worker.
     pub fn new(io: Io, proto: ProtoConn<S>, limit: usize) -> Self {
         Self {
@@ -105,7 +105,7 @@ impl<S: Side, L> Driver<S, L> {
     }
 }
 
-impl<S: Side, L> Drop for Driver<S, L> {
+impl<S: Side> Drop for Driver<S> {
     fn drop(&mut self) {
         self.connection.close();
     }

@@ -17,7 +17,7 @@ use std::{
 use stellio as runtime;
 
 /// the stream owns the reservation for both directions of the exchange.
-pub type Http2Body = TimedBody<h2::Incoming<Http2Lease>, ()>;
+pub type Http2Body = TimedBody<h2::Incoming, ()>;
 
 enum Admission {
     Reuse(Http2Lease),
@@ -132,7 +132,7 @@ impl ConnectionPool {
 /// shared HTTP/2 upstream connection and its active stream counter.
 pub struct Http2Connection {
     /// multiplexed sender and its worker driver.
-    sender: h2::Client<Http2Lease>,
+    sender: h2::Client,
     _driver: runtime::Task<()>,
     /// reservation for the underlying connection.
     _slot: Slot,

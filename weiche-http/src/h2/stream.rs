@@ -1,13 +1,10 @@
 //! independent HTTP/2 halves share the stream lifetime and reset signal.
-use super::{super::wire::strip_hop_headers, Connection, inbox::Inbox};
+use super::{super::wire::strip_hop_headers, Connection, Side, inbox::Inbox};
 use bytes::Bytes;
 use http::{HeaderMap, Response, header, response::Parts};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
-use http_kit_h2::{
-    Error, Reason, StreamId,
-    proto::{ClientSide, Side},
-};
+use http_kit_h2::{Error, Reason, StreamId, proto::ClientSide};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     future::poll_fn,
@@ -42,39 +39,37 @@ impl Input {
 }
 
 /// both halves keep the protocol stream alive. the driver holds a weak index.
-pub struct Stream<S: Side, L = ()> {
-    pub conn: Rc<Connection<S, L>>,
+pub struct Stream<S: Side> {
+    pub conn: Rc<Connection<S>>,
     pub id: StreamId,
-    pub replied: Cell<bool>,
+    /// the client's reservation or the server's reset reason, never both.
+    pub state: S::State,
     /// a writer cannot retain an abandoned response or request body.
     input: RefCell<Option<Box<Input>>>,
     /// only a completed response permits the peer to stop just the upload.
     stopped: OnceCell<Result<(), Error>>,
     /// only the writer can be waiting for reset while sending or routing.
     writer: Cell<Option<Waker>>,
-    /// release admission after the last half unregisters the stream and queues its reset.
-    _lease: L,
 }
 
 /// unique owner of the outgoing message.
-pub struct Writer<S: Side, L = ()>(pub Rc<Stream<S, L>>);
+pub struct Writer<S: Side>(pub Rc<Stream<S>>);
 
-impl<S: Side, L> Stream<S, L> {
+impl<S: Side> Stream<S> {
     /// an END_STREAM request needs no receive allocation or frame queue.
     pub fn open(
-        conn: &Rc<Connection<S, L>>,
+        conn: &Rc<Connection<S>>,
         id: StreamId,
         ended: bool,
-        lease: L,
-    ) -> (Writer<S, L>, Receive<S, L>) {
+        state: S::State,
+    ) -> (Writer<S>, Receive<S>) {
         let stream = Rc::new(Self {
             conn: conn.clone(),
             id,
-            replied: Cell::default(),
+            state,
             input: RefCell::new((!ended).then(Box::default)),
             stopped: OnceCell::new(),
             writer: Cell::default(),
-            _lease: lease,
         });
         conn.streams.borrow_mut().insert(id, Rc::downgrade(&stream));
         let receive = Receive { stream: stream.clone(), remaining: None };
@@ -105,27 +100,25 @@ impl<S: Side, L> Stream<S, L> {
         }
     }
 
-    /// classify the reset when it arrives, before either half runs again.
-    pub fn reset(&self, reason: Reason) {
-        // RFC 9113 §8.1 preserves a complete reply when the server stops the upload.
-        if S::IS_CLIENT
-            && reason == Reason::NO_ERROR
-            && self.input.borrow().as_ref().is_some_and(|input| input.ended)
+    /// resolve the first terminal event before either half runs again.
+    pub fn stop(&self, error: Error) {
+        let mut slot = self.input.borrow_mut();
+        // a completed response survives NO_ERROR (RFC 9113 §8.1). a dropped
+        // incomplete reader already cancelled the upload and recorded that error.
+        let outcome = if S::IS_CLIENT
+            && matches!(error, Error::StreamReset(Reason::NO_ERROR))
+            && slot.as_ref().is_none_or(|input| input.ended)
         {
-            let _ = self.stopped.set(Ok(()));
-            self.wake_writer();
+            Ok(())
         } else {
-            self.fail(Error::StreamReset(reason));
+            Err(error)
+        };
+        if self.stopped.set(outcome).is_ok() {
+            if let Some(input) = slot.as_mut() {
+                input.wake(input.ended);
+            }
+            self.wake_writer();
         }
-    }
-
-    /// a terminal error wakes both halves, including a reader waiting for headers.
-    pub fn fail(&self, error: Error) {
-        let _ = self.stopped.set(Err(error));
-        if let Some(input) = self.input.borrow_mut().as_mut() {
-            input.wake(input.ended);
-        }
-        self.wake_writer();
     }
 
     /// the only writer waits for both stream credit and cancellation.
@@ -137,12 +130,15 @@ impl<S: Side, L> Stream<S, L> {
 
     /// an upload can fail after the other half already delivered headers.
     fn cancel(&self) {
-        self.conn.update(|proto| proto.send_reset(self.id, Reason::CANCEL));
-        self.fail(Error::StreamReset(Reason::CANCEL));
+        // a peer reset or a previous cancellation already closed this stream.
+        if self.stopped.get().is_none() {
+            self.conn.update(|proto| proto.send_reset(self.id, Reason::CANCEL));
+            self.stop(Error::StreamReset(Reason::CANCEL));
+        }
     }
 }
 
-impl<S: Side, L> Writer<S, L> {
+impl<S: Side> Writer<S> {
     /// observe failure during routing or a blocked body upload.
     pub async fn stopped(&self) -> Result<(), Error> {
         poll_fn(|cx| {
@@ -199,37 +195,33 @@ impl<S: Side, L> Writer<S, L> {
     }
 }
 
-impl<S: Side, L> Drop for Writer<S, L> {
+impl<S: Side> Drop for Writer<S> {
     fn drop(&mut self) {
         self.0.writer.take();
     }
 }
 
-impl<S: Side, L> Drop for Stream<S, L> {
+impl<S: Side> Drop for Stream<S> {
     fn drop(&mut self) {
         self.conn.streams.borrow_mut().remove(&self.id);
-        // the protocol machine ignores resets for completed streams. a
-        // server may decline the rest of an upload after its final reply.
-        let reason = if S::IS_CLIENT {
-            Reason::CANCEL
-        } else if self.replied.get() {
-            Reason::NO_ERROR
-        } else {
-            Reason::INTERNAL_ERROR
-        };
-        self.conn.update(|proto| proto.send_reset(self.id, reason));
+        // the codec ignores resets for completed streams. release the client's
+        // reservation only after unregistering and queuing any necessary reset.
+        if self.stopped.get().is_none() {
+            let reason = S::reset_reason(&self.state);
+            self.conn.update(|proto| proto.send_reset(self.id, reason));
+        }
     }
 }
 
 /// the reader alone owns the response head and unconsumed frames.
-pub struct Receive<S: Side, L = ()> {
+pub struct Receive<S: Side> {
     /// release credit or cancel the stream even if the writer has finished.
-    stream: Rc<Stream<S, L>>,
+    stream: Rc<Stream<S>>,
     /// Content-Length is a size hint. only END_STREAM finishes a message.
     remaining: Option<u64>,
 }
 
-impl<L> Receive<ClientSide, L> {
+impl Receive<ClientSide> {
     /// transfer the existing input to the body after the final response head.
     pub async fn response(self) -> Result<Response<Self>, Error> {
         let (mut head, length) = poll_fn(|cx| {
@@ -250,7 +242,7 @@ impl<L> Receive<ClientSide, L> {
     }
 }
 
-impl<S: Side, L> Receive<S, L> {
+impl<S: Side> Receive<S> {
     /// the decoder checks duplicate lengths for equality. pass on one field.
     pub fn with_headers(
         mut self,
@@ -266,7 +258,7 @@ impl<S: Side, L> Receive<S, L> {
     }
 }
 
-impl<S: Side, L> Drop for Receive<S, L> {
+impl<S: Side> Drop for Receive<S> {
     fn drop(&mut self) {
         let Some(input) = self.stream.input.take() else { return };
         let ended = input.ended;
@@ -280,7 +272,7 @@ impl<S: Side, L> Drop for Receive<S, L> {
     }
 }
 
-impl<S: Side, L> Body for Receive<S, L> {
+impl<S: Side> Body for Receive<S> {
     type Data = Bytes;
     type Error = Error;
 

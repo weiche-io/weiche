@@ -1,10 +1,10 @@
 //! a worker-local HTTP/2 connection shared by its active streams.
-use super::{Stream, output::Output};
+use super::{Side, Stream, output::Output};
 use bytes::Bytes;
 use http_body::Frame;
 use http_kit_h2::{
     Error, StreamId,
-    proto::{ProtoConn, ProtoEvent, Side},
+    proto::{ProtoConn, ProtoEvent},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -17,16 +17,16 @@ use tokio::sync::Notify;
 
 /// stream operations run synchronously on the same worker as the driver.
 /// only the protocol machine owns HTTP/2 stream state and window counters.
-pub struct Connection<S: Side, L = ()> {
+pub struct Connection<S: Side> {
     pub proto: RefCell<ProtoConn<S>>,
     pub dirty: Notify,
     writable: Notify,
     pub closed: Cell<bool>,
-    pub streams: RefCell<HashMap<StreamId, Weak<Stream<S, L>>>>,
+    pub streams: RefCell<HashMap<StreamId, Weak<Stream<S>>>>,
     pub output: RefCell<Output>,
 }
 
-impl<S: Side, L> Connection<S, L> {
+impl<S: Side> Connection<S> {
     pub fn new(proto: ProtoConn<S>, limit: usize) -> Self {
         Self {
             proto: RefCell::new(proto),
@@ -122,11 +122,11 @@ impl<S: Side, L> Connection<S, L> {
             return;
         }
         for stream in self.streams.borrow().values().filter_map(Weak::upgrade) {
-            stream.fail(Error::ConnectionClosed);
+            stream.stop(Error::ConnectionClosed);
         }
     }
 
-    fn stream(&self, id: StreamId) -> Option<Rc<Stream<S, L>>> {
+    fn stream(&self, id: StreamId) -> Option<Rc<Stream<S>>> {
         self.streams.borrow().get(&id)?.upgrade()
     }
 
@@ -155,12 +155,12 @@ impl<S: Side, L> Connection<S, L> {
             }
             StreamReset { stream_id, reason } => {
                 if let Some(stream) = self.stream(stream_id) {
-                    stream.reset(reason);
+                    stream.stop(Error::StreamReset(reason));
                 }
             }
             StreamError { stream_id, error } => {
                 if let Some(stream) = self.stream(stream_id) {
-                    stream.fail(error);
+                    stream.stop(error);
                 }
             }
             SendWindowAvailable { stream_id: Some(id) } => {
@@ -172,7 +172,7 @@ impl<S: Side, L> Connection<S, L> {
             GoAway { rejected_streams, .. } => {
                 for id in rejected_streams {
                     if let Some(stream) = self.stream(id) {
-                        stream.fail(Error::RequestRejected);
+                        stream.stop(Error::RequestRejected);
                     }
                 }
             }
