@@ -2,7 +2,10 @@
 //!
 //! give [Server] a negotiated TCP connection and a [Service]. for QUIC, pass
 //! the same service to [h3::Session]. each connection drives its streams and
-//! cancels outstanding handlers on close.
+//! cancels outstanding handlers on close. the service can inspect the status
+//! and edit response headers. after it returns, the server applies the original
+//! request method and protocol version and restores any negotiated upgrade.
+//! only a successful HTTP/1 switching response transfers the socket to a tunnel.
 //!
 //! use one [Client] per worker. [Client::reconcile] associates caller-defined
 //! keys with transport factories. include protocol and TLS identity in the key

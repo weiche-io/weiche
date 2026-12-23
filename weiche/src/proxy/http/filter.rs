@@ -151,7 +151,6 @@ pub fn response(exchange: &mut Exchange, selection: Selection) {
         modify(headers, &selection.rule.response_headers);
         strip_hop_headers(headers);
     }
-    exchange.restore_upgrade();
     if let Some(cors) = selection.cors {
         cors.apply(exchange.headers_mut());
     }

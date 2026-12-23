@@ -105,10 +105,7 @@ impl Exchange {
     /// use the original downstream method and version after routing.
     pub(crate) fn prepare(&mut self, version: Version, head: bool) {
         super::super::wire::prepare_response(&mut self.response, version, head);
-    }
-
-    /// reapply the negotiated fields after the caller has filtered the response.
-    pub fn restore_upgrade(&mut self) {
+        // filters may have stripped the negotiated hop-by-hop fields.
         if let Pending::Tunnel(tunnel) = &self.pending {
             tunnel.restore(self.response.headers_mut());
         }

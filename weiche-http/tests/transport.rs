@@ -15,7 +15,7 @@ use stellio::{
 };
 use weiche_http::{
     Client, Deadlines, Dispatch, Exchange, Origin, PoolConfig, Protocol, RequestBody,
-    Server, Service, io::Io,
+    Server, Service, Upgrade, io::Io,
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -170,13 +170,97 @@ async fn pending_upload() -> (TcpStream, Request<RequestBody>) {
 /// wait until the upstream has received all headers and can reply early.
 async fn accept_head(listener: &TcpListener) -> TcpStream {
     let (socket, _) = listener.accept().await.unwrap();
+    read_head(&socket).await;
+    socket
+}
+
+/// leave any bytes following the header section in the socket.
+async fn read_head(socket: &TcpStream) -> String {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
         socket.read_exact(&mut byte).await.unwrap();
         head.push(byte[0]);
     }
-    socket
+    String::from_utf8(head).unwrap().to_ascii_lowercase()
+}
+
+#[test]
+fn http1_head_preserves_the_length_without_corrupting_the_next_reply() {
+    run(async {
+        let listener = listen();
+        let requests = async {
+            let socket =
+                TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            socket.write_all(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            // HEAD advertises the GET length but the next byte starts a new reply.
+            let first = read_head(&socket).await;
+            assert!(first.starts_with("http/1.1 413 "));
+            assert!(first.contains("\r\ncontent-length: 7\r\n"));
+            assert!(read_head(&socket).await.starts_with("http/1.1 413 "));
+            let mut body = [0; 7];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"too big");
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http1, &Refuse) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+struct Forward(Client<()>);
+
+impl Service for Forward {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        request: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        let offer = Upgrade::request(&request, Protocol::Http1).unwrap();
+        let dispatch = self.0.dispatch(request, offer, false);
+        let (result, _) = self.0.send(&(), dispatch, budget(), false).await;
+        let mut exchange = result.unwrap();
+        // simulate a gateway filter stripping hop-by-hop fields.
+        exchange.headers_mut().remove(header::CONNECTION);
+        exchange.headers_mut().remove(header::UPGRADE);
+        Ok((exchange, || {}))
+    }
+}
+
+#[test]
+fn http1_upgrade_preserves_negotiation_and_read_ahead_in_both_directions() {
+    run(async {
+        let backend = listen();
+        let proxy = listen();
+        let service = Forward(client());
+        connect(&service.0, backend.local_addr().unwrap(), Protocol::Http1);
+        // both peers send payload with their headers so either codec can read ahead.
+        let upstream = async {
+            let socket = accept_head(&backend).await;
+            socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: chat\r\n\r\npong").await.unwrap();
+            let mut bytes = [0; 4];
+            socket.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"ping");
+            socket
+        };
+        let downstream = async {
+            let socket = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
+            socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: chat\r\n\r\nping").await.unwrap();
+            let head = read_head(&socket).await;
+            assert!(head.starts_with("http/1.1 101 "));
+            assert!(head.contains("\r\nconnection: upgrade\r\n"));
+            assert!(head.contains("\r\nupgrade: chat\r\n"));
+            let mut bytes = [0; 4];
+            socket.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"pong");
+            socket
+        };
+        tokio::select! {
+            _ = serve_one(&proxy, Protocol::Http1, &service) => panic!("unexpected close"),
+            _ = async { futures::join!(downstream, upstream) } => {}
+        }
+    });
 }
 
 #[test]
