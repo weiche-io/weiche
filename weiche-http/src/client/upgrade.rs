@@ -60,7 +60,7 @@ impl Upgrade {
     }
 
     /// the 101 response may switch only to protocols offered by the downstream client.
-    pub fn accept<B>(
+    pub(super) fn accept<B>(
         self,
         response: &Response<B>,
         lease: Lease,

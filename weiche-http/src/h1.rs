@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
-pub use client::{Reply, Upload};
+pub(crate) use client::{Reply, Upload};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, header};
 use http_body::Body;
 use http_body_util::BodyExt;
@@ -26,7 +26,7 @@ use std::{
 };
 
 /// apply the worker's header limits on both sides of the proxy.
-pub fn limits(max_headers: usize, max_buffer: usize) -> Limits {
+pub(crate) fn limits(max_headers: usize, max_buffer: usize) -> Limits {
     let mut limits = Limits::default();
     limits.max_headers = max_headers;
     limits.max_head_size = max_buffer;
@@ -105,7 +105,7 @@ impl Socket {
     }
 
     /// an idle watcher and the next exchange resume the same receive.
-    pub fn poll_prefetch(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+    pub(crate) fn poll_prefetch(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         let mut input = self.input.borrow_mut();
         if !input.buf.is_empty() {
             return Poll::Ready(Ok(true));
@@ -210,7 +210,7 @@ impl Socket {
     }
 
     /// forward read-ahead first and propagate the source FIN in this direction.
-    pub async fn forward(&self, destination: &Self) -> io::Result<()> {
+    pub(crate) async fn forward(&self, destination: &Self) -> io::Result<()> {
         while self.prefetch().await? {
             let bytes = self.input.borrow_mut().buf.split().freeze();
             destination.writer.write_bytes(bytes).await?;

@@ -27,8 +27,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use weiche_http::RequestBody;
-use weiche_http::{Client, Exchange, PoolConfig, Upgrade};
+use weiche_http::{Client, Exchange, PoolConfig, RequestBody, Upgrade};
 use wire::{
     ProxyError, is_grpc, join_cookies, normalize_authority, prepare_request,
     strip_hop_headers,

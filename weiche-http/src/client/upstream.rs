@@ -1,6 +1,7 @@
 //! request dispatch and conservative retry over the worker's connection pool.
 use super::super::{
     RequestBody, ResponseBody,
+    body::ResponseKind,
     h1::{self, Reply},
 };
 use super::{
@@ -67,17 +68,32 @@ pub struct Exchange {
     /// downstream response with its local payload or leased backend body.
     pub response: Response<ResponseBody>,
     /// dedicated connection after a validated switching response.
-    pub tunnel: Option<Tunnel>,
+    pub(crate) tunnel: Option<Tunnel>,
     /// an early response can still have a live request writer.
-    pub(crate) upload: Option<Upload>,
+    pub(super) upload: Option<Upload>,
     /// absolute cutoff for streaming and flushing the response.
-    pub(crate) deadline: Option<Instant>,
+    pub(super) deadline: Option<Instant>,
 }
 
 impl Exchange {
+    /// reapply the negotiated fields after the caller has filtered the response.
+    pub fn restore_upgrade(&mut self) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.restore(self.response.headers_mut());
+        }
+    }
+
+    /// an informational response can still be blocked when the upstream replies.
+    pub(crate) async fn interim<T>(
+        &mut self,
+        write: impl Future<Output = T>,
+    ) -> io::Result<T> {
+        Self::write(write, &mut self.upload, self.deadline).await
+    }
+
     /// poll the request writer even while a downstream write stalls. a late
     /// upload error cannot replace the response already selected for delivery.
-    pub(crate) async fn write<T>(
+    async fn write<T>(
         write: impl Future<Output = T>,
         upload: &mut Option<Upload>,
         end: Option<Instant>,
@@ -98,10 +114,25 @@ impl Exchange {
         }
     }
 
+    /// complete accounting when the downstream codec accepts the final frame.
+    pub async fn deliver<T>(
+        mut self,
+        complete: impl FnOnce(),
+        send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let write = send(self.response);
+        let result = Self::write(write, &mut self.upload, self.deadline).await??;
+        complete();
+        if let Some(upload) = self.upload {
+            upload.finish(self.deadline).await;
+        }
+        Ok(result)
+    }
+
     /// complete a local response without an upstream transport or attempt deadline.
     pub fn local(status: StatusCode, content: impl Into<Bytes>) -> Self {
         let body = Full::new(content.into());
-        let mut response = Response::new(ResponseBody::Full(body));
+        let mut response = Response::new(ResponseBody(ResponseKind::Full(body)));
         *response.status_mut() = status;
         Self {
             response,
@@ -195,26 +226,11 @@ impl Lease {
             (PooledBody::attach(response, self, keep_alive), None)
         };
         Ok(Exchange {
-            response: response.map(|body| ResponseBody::Http1(TimedBody::new(body, end))),
+            response: response
+                .map(|body| ResponseBody(ResponseKind::Http1(TimedBody::new(body, end)))),
             tunnel,
             upload: writer,
             deadline: end,
         })
-    }
-}
-impl Exchange {
-    /// complete accounting when the downstream codec accepts the final frame.
-    pub async fn deliver<T>(
-        mut self,
-        complete: impl FnOnce(),
-        send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let write = send(self.response);
-        let result = Self::write(write, &mut self.upload, self.deadline).await??;
-        complete();
-        if let Some(upload) = self.upload {
-            upload.finish(self.deadline).await;
-        }
-        Ok(result)
     }
 }

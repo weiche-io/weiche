@@ -93,7 +93,7 @@ impl Server {
             let mut active = std::pin::pin!(async {
                 let (mut exchange, complete) = {
                     let mut route = std::pin::pin!(
-                        service.call(peer, request.map(RequestBody::Incoming))
+                        service.call(peer, request.map(RequestBody::from))
                     );
                     // only look ahead when the upload no longer owns the reader.
                     tokio::select! {

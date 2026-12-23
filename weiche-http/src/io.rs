@@ -20,7 +20,7 @@ use stellio::net::{self, BufResult, Recv, TcpStream};
 
 /// outstanding receive retained across protocol events, timeouts and writer wakes.
 #[derive(Default)]
-pub struct Receiver(Option<Recv>);
+pub(crate) struct Receiver(Option<Recv>);
 
 impl Receiver {
     /// move an empty window directly into the receive. when the codec still
@@ -51,19 +51,19 @@ impl Receiver {
 /// only encrypted directions share mutable state, since a read can emit records.
 pub struct Io {
     /// receive window and any pending operation.
-    pub reader: Reader,
+    pub(crate) reader: Reader,
     /// one independent output direction.
-    pub writer: Writer,
+    pub(crate) writer: Writer,
 }
 
 /// a codec keeps its receive across idle watches and exchange boundaries.
-pub enum Reader {
+pub(crate) enum Reader {
     Plain(net::Reader, Trace, Receiver),
     Tls(transport::Input, Rc<RefCell<tls::Session>>),
 }
 
 /// each HTTP encoder owns its pending batch separately.
-pub enum Writer {
+pub(crate) enum Writer {
     Plain(net::Writer, Trace),
     Tls(Rc<RefCell<tls::Session>>),
 }

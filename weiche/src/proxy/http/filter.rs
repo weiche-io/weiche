@@ -152,11 +152,9 @@ pub fn response(exchange: &mut Exchange, selection: Selection) {
         modify(headers, &selection.rule.response_headers);
         strip_hop_headers(headers);
     }
-    if let Some(tunnel) = &exchange.tunnel {
-        tunnel.restore(headers);
-    }
+    exchange.restore_upgrade();
     if let Some(cors) = selection.cors {
-        cors.apply(headers);
+        cors.apply(exchange.response.headers_mut());
     }
 }
 

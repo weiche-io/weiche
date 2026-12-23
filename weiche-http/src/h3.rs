@@ -3,7 +3,7 @@ mod fields;
 mod upload;
 use super::{Event, Trace};
 use super::{
-    Exchange, RequestBody, ResponseBody, Service,
+    RequestBody, ResponseBody, Service,
     wire::{continue_response, strip_hop_headers},
 };
 use bytes::Bytes;
@@ -17,7 +17,7 @@ use http_body_util::BodyExt;
 use quinn::Connection;
 use std::{io, net::SocketAddr, time::Duration};
 use stellio::time::timeout;
-pub use upload::Upload;
+pub(crate) use upload::Upload;
 
 /// established HTTP/3 control streams and their underlying QUIC connection.
 pub struct Session {
@@ -116,10 +116,8 @@ async fn request(
                 }
                 mut reply = &mut route => {
                     // a blocked QUIC write must not suspend admission or its timer.
-                    if let Ok((exchange,_)) = &mut reply {
-                        Exchange::write(
-                            write, &mut exchange.upload, exchange.deadline,
-                        ).await??;
+                    if let Ok((exchange, _)) = &mut reply {
+                        exchange.interim(write).await??;
                     }
                     reply
                 }

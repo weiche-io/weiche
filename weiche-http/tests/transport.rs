@@ -156,7 +156,7 @@ async fn pending_upload() -> (TcpStream, Request<RequestBody>) {
     let mut downstream =
         weiche_http::h1::Socket::new(Io::plain(socket), Default::default());
     let (_, request) = downstream.request().await.unwrap().unwrap();
-    (source, request.map(RequestBody::Incoming))
+    (source, request.map(RequestBody::from))
 }
 
 /// wait until the upstream has received all headers and can reply early.

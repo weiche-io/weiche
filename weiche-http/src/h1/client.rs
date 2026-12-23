@@ -28,7 +28,7 @@ pub struct Reply {
 
 impl Socket {
     /// retry a stale connection only after a failed first send.
-    pub async fn send<B>(
+    pub(crate) async fn send<B>(
         &mut self,
         pending: &mut Option<Request<B>>,
     ) -> anyhow::Result<Reply>

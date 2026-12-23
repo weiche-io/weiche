@@ -1,5 +1,5 @@
 //! retain a bounded replay only as the first backend consumes the downstream upload.
-use super::RequestBody;
+use super::{RequestBody, body::RequestKind};
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Request, request::Parts};
 use http_body::{Body, Frame, SizeHint};
@@ -36,12 +36,12 @@ impl Replay {
             finished.set(Buffered::default()).ok();
             body
         } else {
-            RequestBody::Recording(Recording {
+            RequestBody(RequestKind::Recording(Recording {
                 source: Box::new(body),
                 bytes: Some(BytesMut::new()),
                 limit,
                 finished: finished.clone(),
-            })
+            }))
         };
         let replay = Self { head: head.clone(), finished };
         (Request::from_parts(head, body), Some(replay))
@@ -51,7 +51,7 @@ impl Replay {
     pub fn request(&self) -> Option<Request<RequestBody>> {
         Some(Request::from_parts(
             self.head.clone(),
-            RequestBody::Buffered(self.finished.get()?.clone()),
+            RequestBody(RequestKind::Buffered(self.finished.get()?.clone())),
         ))
     }
 }
@@ -165,6 +165,6 @@ impl Body for Recording {
 impl From<Bytes> for RequestBody {
     /// build an already complete upload without requiring a downstream socket.
     fn from(bytes: Bytes) -> Self {
-        Self::Buffered(Buffered { bytes, trailers: None })
+        Self(RequestKind::Buffered(Buffered { bytes, trailers: None }))
     }
 }

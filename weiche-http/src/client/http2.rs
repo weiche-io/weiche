@@ -1,6 +1,6 @@
 //! a shared HTTP/2 connection and its active request and response streams.
 use super::{
-    super::{RequestBody, ResponseBody, h2},
+    super::{RequestBody, ResponseBody, body::ResponseKind, h2},
     connector::Connected,
     deadline::TimedBody,
     pool::{ConnectionPool, Endpoint, Slot},
@@ -199,7 +199,7 @@ impl Http2Lease {
             }
         };
         let (head, body) = response.into_parts();
-        let body = ResponseBody::Http2(TimedBody::guarded(body, self, end));
+        let body = ResponseBody(ResponseKind::Http2(TimedBody::guarded(body, self, end)));
         Ok(Exchange {
             response: Response::from_parts(head, body),
             tunnel: None,

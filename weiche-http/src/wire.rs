@@ -1,5 +1,15 @@
 //! common HTTP field rules.
-use http::{HeaderMap, HeaderName, HeaderValue, header};
+use super::{
+    RequestBody, ResponseBody,
+    body::{RequestKind, ResponseKind},
+};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
+    header,
+};
+use http_body::Body;
+use std::{io, time::SystemTime};
+
 /// retrieve an unambiguous singleton field.
 pub fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
     let mut values = headers.get_all(name).iter();
@@ -50,17 +60,15 @@ pub fn strip_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
-use super::{RequestBody, ResponseBody};
-use http::{Method, Request, Response, StatusCode, Version};
-use http_body::Body;
-use std::{io, time::SystemTime};
 /// choose framing for a new upload or a completed replay.
-pub fn prepare_upload(request: Request<RequestBody>) -> io::Result<Request<RequestBody>> {
+pub(crate) fn prepare_upload(
+    request: Request<RequestBody>,
+) -> io::Result<Request<RequestBody>> {
     let (mut head, mut body) = request.into_parts();
     let http1 = head.version == Version::HTTP_11;
     let headers = &mut head.headers;
     let trailers = headers.contains_key(header::TRAILER);
-    if let RequestBody::Stream(upload) = &mut body {
+    if let RequestKind::Stream(upload) = &mut body.0 {
         upload.start(http1 && !trailers)?;
     }
     if !http1 {
@@ -114,13 +122,13 @@ pub fn prepare_response(
         if no_length {
             response.headers_mut().remove(header::CONTENT_LENGTH);
         } else if head
-            && let ResponseBody::Full(body) = response.body()
+            && let ResponseKind::Full(body) = &response.body().0
             && let Some(len @ 1..) = body.size_hint().exact()
         {
             response.headers_mut().insert(header::CONTENT_LENGTH, len.into());
         }
         // end the stream at the headers even when the codec has no request method.
-        *response.body_mut() = ResponseBody::Full(Default::default());
+        response.body_mut().0 = ResponseKind::Full(Default::default());
     } else if version == Version::HTTP_11
         && response.headers().contains_key(header::TRAILER)
         && !response.body().is_end_stream()
@@ -132,7 +140,7 @@ pub fn prepare_response(
 
 /// multiplexed clients can wait for permission before sending DATA. HTTP/1
 /// handles the expectation when parsing the head (RFC 9110 §10.1.1).
-pub fn continue_response(request: &Request<RequestBody>) -> Option<Response<()>> {
+pub(crate) fn continue_response(request: &Request<RequestBody>) -> Option<Response<()>> {
     if request.body().is_end_stream()
         || !header_tokens(request.headers(), header::EXPECT)
             .any(|expect| expect.eq_ignore_ascii_case("100-continue"))

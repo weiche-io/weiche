@@ -1,8 +1,7 @@
 //! upstream HTTP transports, pooling and request dispatch.
 mod connector;
-mod dispatch;
-pub use dispatch::{Dispatch, Failure, Retry};
 mod deadline;
+mod dispatch;
 mod http1;
 mod http2;
 mod pool;
@@ -10,6 +9,7 @@ mod upgrade;
 mod upstream;
 
 pub use deadline::{Deadlines, TimedBody, Timeouts};
+pub use dispatch::{Dispatch, Failure, Retry};
 pub use http2::Http2Lease;
 pub use pool::{Client, PooledBody};
 pub use upgrade::Upgrade;

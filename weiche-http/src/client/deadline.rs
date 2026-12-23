@@ -41,7 +41,7 @@ impl Deadlines {
     }
 
     /// limit a single attempt by the time remaining in the request.
-    pub fn attempt(self) -> Option<Instant> {
+    pub(super) fn attempt(self) -> Option<Instant> {
         self.request
             .into_iter()
             .chain(self.backend.map(|d| Instant::now() + d))
@@ -58,7 +58,7 @@ impl Deadlines {
     }
 
     /// wait for response headers, giving an expired deadline precedence over a body error.
-    pub async fn dispatch<T>(
+    pub(super) async fn dispatch<T>(
         self,
         attempt: Option<Instant>,
         send: impl Future<Output = anyhow::Result<T>>,
