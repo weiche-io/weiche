@@ -26,3 +26,8 @@ serde = { version = "1", features = ["derive"] }
 stellio.workspace = true
 tokio = { version = "1", features = ["macros", "sync"] }
 tracing = "0.1"
+
+[dev-dependencies]
+quinn = { workspace = true, features = ["runtime-tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt", "time"] }
