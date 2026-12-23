@@ -953,6 +953,126 @@ fn idle_http1_eof_is_observed_without_checkout() {
     });
 }
 
+/// take one complete frame from the peer, including any control payload.
+async fn h2_frame(socket: &TcpStream) -> (u8, u8, u32, Vec<u8>) {
+    let mut head = [0; 9];
+    socket.read_exact(&mut head).await.unwrap();
+    let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+    let mut payload = vec![0; len as usize];
+    socket.read_exact(&mut payload).await.unwrap();
+    (head[3], head[4], u32::from_be_bytes(head[5..].try_into().unwrap()), payload)
+}
+
+/// send specific frame sequences, including malformed ones a codec would reject.
+async fn send_h2(socket: &TcpStream, kind: u8, flags: u8, id: u32, payload: &[u8]) {
+    let mut frame = Vec::from(&(payload.len() as u32).to_be_bytes()[1..]);
+    frame.extend([kind, flags]);
+    frame.extend(id.to_be_bytes());
+    frame.extend(payload);
+    socket.write_all(&frame).await.unwrap();
+}
+
+#[test]
+fn http2_flushes_goaway_before_reporting_a_connection_error() {
+    run(async {
+        let listener = listen();
+        let address = listener.local_addr().unwrap();
+        let server = async {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let (_stop, guard) = shutdown::new();
+            let server = Server::new(64, 16384, 2, LIMIT, LIMIT, LIMIT);
+            let error = server
+                .serve_http2(
+                    Io::plain(socket),
+                    &Echo(None),
+                    peer,
+                    &guard.into_watch(),
+                    Instant::now() + LIMIT,
+                )
+                .await
+                .unwrap_err();
+            // flushing queued control frames must preserve the original protocol error.
+            assert!(matches!(
+                error.downcast_ref::<http_kit_h2::Error>(),
+                Some(http_kit_h2::Error::Protocol {
+                    reason: http_kit_h2::Reason::PROTOCOL_ERROR,
+                    ..
+                })
+            ));
+        };
+        let peer = async {
+            let socket = TcpStream::connect(address).await.unwrap();
+            // a PING with a nonzero stream id after the initial SETTINGS is illegal.
+            socket.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+            send_h2(&socket, 4, 0, 0, &[]).await;
+            send_h2(&socket, 6, 0, 1, &[0; 8]).await;
+            loop {
+                if let (7, _, 0, bytes) = h2_frame(&socket).await {
+                    // the peer must see GOAWAY(PROTOCOL_ERROR) before EOF.
+                    assert_eq!(bytes[4..8], 1u32.to_be_bytes());
+                    break;
+                }
+            }
+        };
+        futures::join!(server, peer);
+    });
+}
+
+#[test]
+fn http2_stream_credit_resumes_one_upload_while_the_other_is_reset() {
+    run(async {
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let peer = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0; 24]).await.unwrap();
+            // SETTINGS_INITIAL_WINDOW_SIZE = 0. connection credit remains available.
+            send_h2(&socket, 4, 0, 0, &[0, 4, 0, 0, 0, 0]).await;
+            let mut ids = Vec::new();
+            while ids.len() < 2 {
+                let (kind, _, id, _) = h2_frame(&socket).await;
+                // neither request has stream credit yet.
+                assert_ne!(kind, 0);
+                if kind == 1 {
+                    ids.push(id);
+                }
+            }
+            // grant only the second stream one byte. no other frame can wake it.
+            send_h2(&socket, 8, 0, ids[1], &1u32.to_be_bytes()).await;
+            // the granted byte finishes exactly the selected upload.
+            assert_eq!(h2_frame(&socket).await, (0, 1, ids[1], b"x".to_vec()));
+            // reply 200 to the second request and cancel the still-blocked first.
+            send_h2(&socket, 1, 5, ids[1], &[0x88]).await;
+            send_h2(&socket, 3, 0, ids[0], &8u32.to_be_bytes()).await;
+            std::future::pending::<()>().await;
+        };
+        let requests = async {
+            use futures::{StreamExt, stream::FuturesUnordered};
+            // give each request its own waker so polling a sibling cannot resume it.
+            let mut sends = FuturesUnordered::new();
+            for _ in 0..2 {
+                let request = post(&client, Protocol::Http2, Bytes::from_static(b"x"));
+                sends.push(client.send(&(), request, budget(), false));
+            }
+            let (a, _) = sends.next().await.unwrap();
+            let (b, _) = sends.next().await.unwrap();
+            // admission order is independent of which caller completes first.
+            let (Ok(reply), Err(weiche_http::Failure::Dispatched(error))) =
+                (if a.is_ok() { (a, b) } else { (b, a) })
+            else {
+                panic!("unexpected stream outcomes")
+            };
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert!(matches!(
+                error.downcast_ref::<http_kit_h2::Error>(),
+                Some(http_kit_h2::Error::StreamReset(http_kit_h2::Reason::CANCEL))
+            ));
+        };
+        tokio::select! { _ = peer => unreachable!(), _ = requests => {} }
+    });
+}
+
 #[test]
 fn http2_no_error_before_headers_fails_the_attempt() {
     incomplete_reply(false);
@@ -975,28 +1095,17 @@ fn incomplete_reply(partial: bool) {
             let (socket, _) = listener.accept().await.unwrap();
             // a fresh connection starts with the client preface and server SETTINGS.
             socket.read_exact(&mut [0; 24]).await.unwrap();
-            socket.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            send_h2(&socket, 4, 0, 0, &[]).await;
             loop {
-                let mut head = [0; 9];
-                socket.read_exact(&mut head).await.unwrap();
-                let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
-                socket.read_exact(&mut vec![0; len as usize]).await.unwrap();
-                if head[3] == 1 {
+                if let (1, _, id, _) = h2_frame(&socket).await {
                     if partial {
                         // indexed :status 200 followed by DATA without END_STREAM.
-                        let mut reply = [
-                            0, 0, 1, 1, 4, 0, 0, 0, 0, 0x88, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-                            b'x',
-                        ];
-                        reply[5..9].copy_from_slice(&head[5..9]);
-                        reply[15..19].copy_from_slice(&head[5..9]);
-                        socket.write_all(&reply).await.unwrap();
+                        send_h2(&socket, 1, 4, id, &[0x88]).await;
+                        send_h2(&socket, 0, 0, id, b"x").await;
                         consumed.notified().await;
                     }
                     // NO_ERROR without response END_STREAM cannot complete the exchange.
-                    let mut reset = [0, 0, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                    reset[5..9].copy_from_slice(&head[5..9]);
-                    socket.write_all(&reset).await.unwrap();
+                    send_h2(&socket, 3, 0, id, &[0; 4]).await;
                     std::future::pending::<()>().await;
                 }
             }
