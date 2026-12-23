@@ -1,11 +1,10 @@
 //! worker-local service composition; keep-alive requests borrow the current view.
 pub mod access;
-pub use weiche_http::{batch, h1};
+pub use weiche_http::{h1, h2};
 mod body;
 pub mod cors;
 pub mod filter;
 
-pub mod h2;
 mod hops;
 mod replay;
 mod retry;

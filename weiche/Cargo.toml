@@ -22,7 +22,6 @@ quinn = { version = "0.11", default-features = false, features = [
 ] }
 http = "1"
 http-kit-h1 = { version = "0.9", default-features = false }
-http-kit-h2 = "0.9"
 httpdate = "1"
 http-serde-ext = "1"
 http-body = "1"

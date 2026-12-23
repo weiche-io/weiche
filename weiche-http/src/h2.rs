@@ -6,7 +6,8 @@ mod inbox;
 mod output;
 mod stream;
 
-use super::{super::io::Io, RequestBody, ResponseBody};
+use super::io::Io;
+use bytes::Bytes;
 use connection::Connection;
 use driver::Driver;
 use http::{Request, Response};
@@ -100,7 +101,10 @@ impl Writer<ServerSide> {
         self.0.conn.update(|proto| proto.send_informational(self.0.id, &head))
     }
 
-    pub async fn respond(self, response: Response<ResponseBody>) -> anyhow::Result<()> {
+    pub async fn respond<B: Body<Data = Bytes, Error = std::io::Error> + Unpin>(
+        self,
+        response: Response<B>,
+    ) -> anyhow::Result<()> {
         let (head, body) = response.into_parts();
         let empty = body.is_end_stream();
         self.0.conn.update(|proto| {
@@ -190,10 +194,10 @@ impl Sender {
         state
     }
 
-    pub fn open(
+    pub fn open<B: Body>(
         &self,
-        pending: &mut Option<Request<RequestBody>>,
-    ) -> Result<(Writer<ClientSide>, Incoming, RequestBody), Error> {
+        pending: &mut Option<Request<B>>,
+    ) -> Result<(Writer<ClientSide>, Incoming, B), Error> {
         let (head, body) = pending.take().expect("pending upload").into_parts();
         let result = self.connection.update(|proto| {
             proto.open_request(&head, body.size_hint().exact(), body.is_end_stream())

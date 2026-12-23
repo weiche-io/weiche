@@ -1,10 +1,10 @@
 //! adapt HTTP/3 request streams to the worker's shared HTTP service.
-mod fields;
-mod upload;
+pub use weiche_http::h3::Upload;
+use weiche_http::{Event, Trace};
 
 use super::super::super::{
     log,
-    traffic::{Event, Flow, Protocol},
+    traffic::{Flow, Protocol},
 };
 use super::super::{
     http::server::Binding,
@@ -25,7 +25,6 @@ use http_body_util::BodyExt;
 use quinn::Connection;
 use std::{io, net::SocketAddr, time::Duration};
 use stellio::time::timeout;
-pub use upload::Upload;
 
 /// established HTTP/3 control streams and their underlying QUIC connection.
 pub struct Session {
@@ -57,7 +56,7 @@ impl Session {
         mut stopping: impl Future<Output = ()> + Unpin,
         drain_timeout: Duration,
     ) {
-        let trace = Flow::open(Protocol::H3);
+        let trace = Flow::http(Protocol::H3);
         let mut requests = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -94,7 +93,7 @@ async fn request(
     binding: &Binding,
     tls_listener: &str,
     peer: SocketAddr,
-    trace: &Flow,
+    trace: &Trace,
 ) -> anyhow::Result<()> {
     let (req, stream) = resolver.resolve_request().await?;
     trace.record(Event::Request, 0);
@@ -177,7 +176,7 @@ async fn request(
 async fn respond<S: h3::quic::SendStream<Bytes>>(
     send: &mut RequestStream<S, Bytes>,
     response: Response<ResponseBody>,
-    trace: &Flow,
+    trace: &Trace,
 ) -> anyhow::Result<()> {
     let (parts, mut body) = response.into_parts();
     send.send_response(Response::from_parts(parts, ())).await?;

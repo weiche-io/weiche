@@ -1,6 +1,6 @@
 //! poll the HTTP/3 receive stream on demand for the upstream request body.
 use super::{
-    Event, Flow,
+    Event, Trace,
     fields::{self, ContentLength},
 };
 use bytes::{Buf, Bytes};
@@ -32,7 +32,7 @@ fn receive_error(error: StreamError) -> io::Error {
 /// receive half of a request that still has frames to deliver.
 struct Receiving {
     /// share the connection id across the independently owned upload and reply.
-    trace: Flow,
+    trace: Trace,
     /// owns the peer's stream until completion or body cancellation.
     stream: RequestStream<RecvStream, Bytes>,
     /// present during DATA, then cleared while waiting for trailers and FIN.
@@ -73,7 +73,7 @@ impl Upload {
     pub fn new(
         mut stream: RequestStream<RecvStream, Bytes>,
         headers: &HeaderMap,
-        trace: Flow,
+        trace: Trace,
     ) -> Result<(Self, oneshot::Receiver<()>), Code> {
         let length = ContentLength::parse(headers)
             .inspect_err(|&code| stream.stop_sending(code))?;
