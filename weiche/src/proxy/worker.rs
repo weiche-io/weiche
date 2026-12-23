@@ -73,6 +73,53 @@ pub struct Worker {
     pub server: Rc<Server>,
 }
 
+/// an address can host several protocols and be rebound before its old task exits.
+#[derive(Clone, Copy)]
+enum Key {
+    Http(SocketAddr),
+    Quic(SocketAddr),
+    Tls(SocketAddr),
+    Stream((Transport, SocketAddr)),
+}
+
+impl Key {
+    /// a datagram slot may still belong to a draining reader.
+    fn warn(self, error: io::Error) {
+        if matches!(self, Self::Quic(_) | Self::Stream(_))
+            && error.kind() == io::ErrorKind::WouldBlock
+        {
+            return;
+        }
+        match self {
+            Self::Http(address) => log!(
+                warn,
+                "listener failed",
+                address = address.to_string(),
+                error = error.to_string()
+            ),
+            Self::Quic(address) => log!(
+                warn,
+                "http/3 listener failed",
+                address = address.to_string(),
+                error = error.to_string()
+            ),
+            Self::Tls(address) => log!(
+                warn,
+                "tls listener failed",
+                address = address.to_string(),
+                error = error.to_string()
+            ),
+            Self::Stream((transport, address)) => log!(
+                warn,
+                "transport listener failed",
+                address = address.to_string(),
+                transport = format!("{transport:?}"),
+                error = error.to_string()
+            ),
+        }
+    }
+}
+
 /// each bind owns its completion, so a late exit cannot retire a replacement.
 struct Active<L> {
     handle: L,
@@ -118,14 +165,7 @@ impl Listeners {
             &gateway.sockets,
             |_, _| {},
             |address, socket| worker.bind_http(address, socket),
-            |address, error| {
-                log!(
-                    warn,
-                    "listener failed",
-                    address = address.to_string(),
-                    error = error.to_string()
-                )
-            },
+            Key::Http,
         );
 
         let changed = self.revision.replace(snapshot.revision) != Some(snapshot.revision);
@@ -148,14 +188,7 @@ impl Listeners {
                 let probe = tcp::PROXY_HEADER_TIMEOUT;
                 Ok((tx, tcp::serve(worker, address, rx, probe, tcp::passthrough)?))
             },
-            |address, error| {
-                log!(
-                    warn,
-                    "tls listener failed",
-                    address = address.to_string(),
-                    error = error.to_string()
-                )
-            },
+            Key::Tls,
         );
         let retry_streams = bind_listeners(
             &self.serving,
@@ -184,17 +217,7 @@ impl Listeners {
                     task,
                 ))
             },
-            |(transport, address), error| {
-                if error.kind() != io::ErrorKind::WouldBlock {
-                    log!(
-                        warn,
-                        "transport listener failed",
-                        address = address.to_string(),
-                        transport = format!("{transport:?}"),
-                        error = error.to_string()
-                    );
-                }
-            },
+            Key::Stream,
         );
         // only the binding paths know which listeners are required, including
         // explicit udp routes that take precedence over http/3.
@@ -237,16 +260,7 @@ impl Listeners {
             desired,
             |_, _| {},
             |address, http| quic::Listener::bind(worker, address, &http.handle),
-            |address, error| {
-                if error.kind() != io::ErrorKind::WouldBlock {
-                    log!(
-                        warn,
-                        "http/3 listener failed",
-                        address = address.to_string(),
-                        error = error.to_string()
-                    );
-                }
-            },
+            Key::Quic,
         )
     }
 
@@ -288,7 +302,7 @@ fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
     desired: impl IntoIterator<Item = (&'a K, &'a D)>,
     update: impl Fn(&L, &D),
     bind: impl Fn(K, &D) -> io::Result<(L, Task)>,
-    warn: impl Fn(K, io::Error),
+    identify: fn(K) -> Key,
 ) -> bool {
     let mut retry = false;
     for (&key, next) in desired {
@@ -302,7 +316,7 @@ fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
                         .unwrap_or_else(|| io::Error::other("listener stopped"));
                     entry.remove();
                     retry = true;
-                    warn(key, error);
+                    identify(key).warn(error);
                 } else {
                     update(&entry.get().handle, next);
                 }
@@ -321,7 +335,7 @@ fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
                 }
                 Err(error) => {
                     retry = true;
-                    warn(key, error);
+                    identify(key).warn(error);
                 }
             },
         }
