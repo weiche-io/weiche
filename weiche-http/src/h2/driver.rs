@@ -23,8 +23,6 @@ pub struct Driver<S: Side> {
     input: BytesMut,
     /// current write, independent of newly staged frames.
     output: Batch,
-    /// result to publish after flushing final control frames.
-    terminal: Option<Result<(), Error>>,
 }
 
 impl<S: Side> Driver<S> {
@@ -35,7 +33,6 @@ impl<S: Side> Driver<S> {
             io,
             input: BytesMut::new(),
             output: Batch::default(),
-            terminal: None,
         }
     }
 
@@ -46,7 +43,8 @@ impl<S: Side> Driver<S> {
     ) -> Result<Option<ProtoEvent>, Error> {
         let conn = &self.connection;
         loop {
-            if self.terminal.is_none() && !conn.output.borrow().full() {
+            let full = conn.output.borrow().full();
+            if conn.terminal.get().is_none() && !full {
                 let result =
                     conn.update(|proto| proto.poll_recv(&mut self.input, Instant::now()));
                 match result {
@@ -57,22 +55,25 @@ impl<S: Side> Driver<S> {
                             || (proto.is_peer_goaway()
                                 && proto.active_stream_count() == 0)
                         {
-                            self.terminal = Some(Ok(()));
+                            conn.close(Ok(()));
                         }
                     }
-                    Err(error) => self.terminal = Some(Err(error)),
+                    Err(error) => conn.close(Err(error)),
                 }
             }
-            if self.terminal.is_some() {
-                conn.close();
-            }
             conn.output.borrow_mut().begin(&mut self.output);
+            let terminal = conn.terminal.get();
             if self.output.is_empty()
-                && let Some(result) = self.terminal.take()
+                && let Some(result) = terminal
             {
-                return result.map(|()| None);
+                return result.clone().map(|()| None);
             }
-            let read = self.terminal.is_none() && !conn.output.borrow().full();
+            let read = terminal.is_none() && !conn.output.borrow().full();
+            // taking a full batch can expose buffered frames. process those
+            // before waiting for any new socket activity.
+            if full && read {
+                continue;
+            }
             let deadline = conn.proto.borrow().next_deadline();
             // TLS flush and TCP writes can stall while the peer awaits a read.
             // keep both directions live, including the protocol clock.
@@ -83,9 +84,9 @@ impl<S: Side> Driver<S> {
                         Some(end) => sleep_until(end).await,
                         None => pending().await,
                     }
-                }, if self.terminal.is_none() => {
+                }, if terminal.is_none() => {
                     if let Err(error) = conn.update(|proto| proto.poll_timeout(Instant::now())) {
-                        self.terminal = Some(Err(error));
+                        conn.close(Err(error));
                     }
                 }
                 result = poll_fn(|cx| self.output.poll_write(cx, &self.io.writer)),
@@ -96,7 +97,8 @@ impl<S: Side> Driver<S> {
                 result = poll_fn(|cx| self.io.reader.receive(cx, &mut self.input, 16 * 1024)),
                     if read => {
                     if result? == 0 {
-                        self.terminal = Some(conn.proto.borrow_mut().on_eof(self.input.is_empty()));
+                        let result = conn.proto.borrow_mut().on_eof(self.input.is_empty());
+                        conn.close(result);
                     }
                 }
                 _ = conn.dirty.notified() => {}
@@ -107,6 +109,6 @@ impl<S: Side> Driver<S> {
 
 impl<S: Side> Drop for Driver<S> {
     fn drop(&mut self) {
-        self.connection.close();
+        self.connection.close(Err(Error::ConnectionClosed));
     }
 }

@@ -189,7 +189,7 @@ pub async fn connect(
 
 impl Connection<ClientSide> {
     pub fn closing(&self) -> bool {
-        self.closed.get() || self.proto.borrow().is_closing()
+        self.terminal.get().is_some() || self.proto.borrow().is_closing()
     }
 
     fn state(&self) -> Capacity {
@@ -198,7 +198,7 @@ impl Connection<ClientSide> {
             Capacity::Blocked
         } else if proto.is_handshake_complete()
             && proto.can_open_stream()
-            && !self.closed.get()
+            && self.terminal.get().is_none()
         {
             Capacity::Ready
         } else {

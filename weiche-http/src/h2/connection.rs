@@ -7,7 +7,7 @@ use http_kit_h2::{
     proto::{ProtoConn, ProtoEvent},
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     rc::{Rc, Weak},
 };
@@ -19,7 +19,8 @@ pub struct Connection<S: Side> {
     pub proto: RefCell<ProtoConn<S>>,
     pub dirty: Notify,
     pub writable: Notify,
-    pub closed: Cell<bool>,
+    /// stop streams at once and retain the result until the driver flushes GOAWAY.
+    pub terminal: OnceCell<Result<(), Error>>,
     /// capacity seen by the upstream pool on its last unsuccessful lookup.
     pub waiting: Cell<Option<Capacity>>,
     pub streams: RefCell<HashMap<StreamId, Weak<Stream<S>>>>,
@@ -32,7 +33,7 @@ impl<S: Side> Connection<S> {
             proto: RefCell::new(proto),
             dirty: Notify::new(),
             writable: Notify::new(),
-            closed: Cell::new(false),
+            terminal: OnceCell::new(),
             waiting: Cell::new(None),
             streams: RefCell::default(),
             output: RefCell::new(Output::new(limit)),
@@ -45,8 +46,9 @@ impl<S: Side> Connection<S> {
         let mut proto = self.proto.borrow_mut();
         let result = f(&mut proto);
         if proto.has_pending_send() {
-            self.output.borrow_mut().encode(|out| proto.drain_control(out));
-            self.dirty.notify_one();
+            self.output
+                .borrow_mut()
+                .encode(&self.dirty, |out| proto.drain_control(out));
         }
         result
     }
@@ -77,8 +79,7 @@ impl<S: Side> Connection<S> {
                 return Ok(false);
             }
             let mut chunk = data.split_to(len);
-            self.dirty.notify_one();
-            output.encode(|out| {
+            output.encode(&self.dirty, |out| {
                 proto.encode_data(id, &mut chunk, end && data.is_empty(), out)
             })?;
             if data.is_empty() {
@@ -104,8 +105,8 @@ impl<S: Side> Connection<S> {
         self.writable.notify_waiters();
     }
 
-    pub fn close(&self) {
-        if self.closed.replace(true) {
+    pub fn close(&self, result: Result<(), Error>) {
+        if self.terminal.set(result).is_err() {
             return;
         }
         for stream in self.streams.borrow().values().filter_map(Weak::upgrade) {

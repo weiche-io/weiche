@@ -2,6 +2,7 @@
 use super::super::batch::Batch;
 use bytes::Bytes;
 use std::mem;
+use tokio::sync::Notify;
 
 /// one batch being written and one staging area for control traffic.
 /// only a flushed transport accepts new requests and payloads.
@@ -27,10 +28,19 @@ impl Output {
 
     /// charge everything emitted by the codec, including frame headers
     /// and any control bytes drained implicitly by encode_data.
-    pub fn encode<T>(&mut self, encode: impl FnOnce(&mut Vec<Bytes>) -> T) -> T {
+    pub fn encode<T>(
+        &mut self,
+        dirty: &Notify,
+        encode: impl FnOnce(&mut Vec<Bytes>) -> T,
+    ) -> T {
         let start = self.pending.len();
         let result = encode(&mut self.pending);
         self.bytes += self.pending[start..].iter().map(Bytes::len).sum::<usize>();
+        // the driver always inspects the queue before sleeping. only wake an
+        // existing wait when the first frame arrives, never queue a self-wake.
+        if start == 0 && !self.pending.is_empty() {
+            dirty.notify_waiters();
+        }
         result
     }
 
