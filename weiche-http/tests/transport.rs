@@ -15,7 +15,7 @@ use stellio::{
 };
 use weiche_http::{
     Client, Deadlines, Dispatch, Exchange, Origin, PoolConfig, Protocol, RequestBody,
-    Server, Service, Upgrade, io::Io,
+    Server, Service, Timeouts, Upgrade, io::Io,
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -659,6 +659,48 @@ fn http2_reset_after_headers_cancels_delivery_and_preserves_the_next_stream() {
         };
         tokio::select! {
             _ = serve_one(&listener, Protocol::Http2, &service) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+#[test]
+fn expired_http2_body_cannot_win_the_write_race_or_hold_the_only_slot() {
+    run(async {
+        let listener = listen();
+        let client = limited_client(1, 1);
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let requests = async {
+            let request = post(&client, Protocol::Http2, Bytes::from_static(b"late"));
+            let start = Instant::now();
+            let limit = Duration::from_millis(500);
+            let deadline = Deadlines::new(
+                start,
+                Timeouts { request: Some(limit), ..Default::default() },
+            );
+            let (reply, _) = client.send(&(), request, deadline, false).await;
+            let reply = reply.unwrap();
+            // both the timer and the buffered frame are ready on the first write poll.
+            stellio::time::sleep_until(start + limit).await;
+            let error = reply
+                .deliver(
+                    || panic!("expired response reported as complete"),
+                    async |response| {
+                        response.into_body().collect().await?;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            // timeout must release the lease without retiring the multiplexed socket.
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+            echo(&client, Protocol::Http2, Bytes::from_static(b"next")).await;
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &Echo(None)) => panic!("unexpected close"),
             _ = requests => {}
         }
     });
