@@ -38,9 +38,13 @@ fn endpoints() -> anyhow::Result<(Endpoint, Endpoint)> {
     let server =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server)?));
     let mut endpoint = Endpoint::client(address)?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(client)?,
-    )));
+    // force a large response through multiple rounds of QUIC stream credit.
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(16384u32.into());
+    let mut client =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client)?));
+    client.transport_config(Arc::new(transport));
+    endpoint.set_default_client_config(client);
     Ok((Endpoint::server(server, address)?, endpoint))
 }
 
@@ -183,6 +187,61 @@ async fn http3_stop_sending_cancels_routing_after_request_fin() -> anyhow::Resul
         assert_eq!(other.recv_response().await?.status(), StatusCode::OK);
         // the session timeout bounds this wait while the connection stays open.
         service.cancelled.notified().await;
+        Ok(())
+    })
+    .await
+}
+
+/// the completion callback also witnesses cancellation when it is dropped unused.
+#[derive(Default)]
+struct Large {
+    cancelled: tokio::sync::Notify,
+    delivered: Cell<usize>,
+}
+
+impl Service for Large {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        _: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        let guard = std::mem::DropGuard::new(&self.cancelled, |event| event.notify_one());
+        let data = (0..512 * 1024).map(|n| n as u8).collect::<Vec<_>>();
+        Ok((Exchange::local(StatusCode::OK, data), move || {
+            std::mem::DropGuard::dismiss(guard);
+            self.delivered.set(self.delivered.get() + 1);
+        }))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http3_cancels_a_blocked_write_and_delivers_the_next_stream() -> anyhow::Result<()>
+{
+    let service = Large::default();
+    session(&service, async |mut sender| {
+        let mut blocked = sender
+            .send_request(Request::get("https://localhost/blocked").body(())?)
+            .await?;
+        blocked.finish().await?;
+        // the body cannot fit the peer's stream window until the client reads.
+        assert_eq!(blocked.recv_response().await?.status(), StatusCode::OK);
+        blocked.stop_sending(Code::H3_REQUEST_CANCELLED);
+        service.cancelled.notified().await;
+        assert_eq!(service.delivered.get(), 0);
+
+        let mut next = sender
+            .send_request(Request::get("https://localhost/next").body(())?)
+            .await?;
+        next.finish().await?;
+        assert_eq!(next.recv_response().await?.status(), StatusCode::OK);
+        let mut received = Vec::new();
+        while let Some(mut data) = next.recv_data().await? {
+            received.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+        }
+        // a short write must preserve the frame cursor across credit updates.
+        assert_eq!(received.len(), 512 * 1024);
+        assert!(received.iter().enumerate().all(|(i, &byte)| byte == i as u8));
+        assert_eq!(service.delivered.get(), 1);
         Ok(())
     })
     .await
