@@ -14,25 +14,6 @@ enum Next {
     Returned(Request<RequestBody>),
 }
 
-impl Next {
-    /// only the original stream carries a capture budget.
-    fn prepare(
-        self,
-        replay: &mut Option<Rc<Replay>>,
-    ) -> io::Result<Request<RequestBody>> {
-        match self {
-            Self::Returned(request) => Ok(request),
-            Self::New(request, limit) => {
-                let request = prepare_upload(request)?;
-                let Some(limit) = limit else { return Ok(request) };
-                let (request, recording) = Replay::track(request, limit);
-                *replay = recording;
-                Ok(request)
-            }
-        }
-    }
-}
-
 /// an attempt owns either the original upload or a complete replay.
 pub struct Dispatch {
     next: Next,
@@ -45,6 +26,29 @@ pub struct Retry {
     unsent: Option<Next>,
     replay: Option<Rc<Replay>>,
     upgrade: Option<Upgrade>,
+}
+
+impl Dispatch {
+    /// admission never takes ownership of the downstream body.
+    fn unsent(self) -> Retry {
+        Retry {
+            unsent: Some(self.next),
+            replay: self.replay,
+            upgrade: self.upgrade,
+        }
+    }
+
+    /// a failed first write returns a prepared upload with its recorder intact.
+    fn prepare(self) -> io::Result<(Request<RequestBody>, Retry)> {
+        let (request, replay) = match self.next {
+            Next::Returned(request) => (request, self.replay),
+            Next::New(request, None) => (prepare_upload(request)?, self.replay),
+            Next::New(request, Some(limit)) => {
+                Replay::track(prepare_upload(request)?, limit)
+            }
+        };
+        Ok((request, Retry { unsent: None, replay, upgrade: self.upgrade }))
+    }
 }
 
 impl Retry {
@@ -99,41 +103,34 @@ impl<K: Eq + Hash + Clone> Client<K> {
         budget: Deadlines,
         replace_stale: bool,
     ) -> (Result<Exchange, Failure>, Retry) {
-        let Dispatch { next, mut replay, mut upgrade } = dispatch;
         let end = budget.attempt();
         let Some(endpoint) = self.endpoint(key) else {
-            return (
-                Err(Failure::Unavailable),
-                Retry { unsent: Some(next), replay, upgrade },
-            );
+            return (Err(Failure::Unavailable), dispatch.unsent());
         };
-        let admission = self.pool.admit(&endpoint, upgrade.is_none());
-        let (result, unsent) = match budget.dispatch(end, admission).await {
-            Err(error) => (Err(Failure::Unsent(error)), Some(next)),
-            Ok(sender) => {
-                let request = match next.prepare(&mut replay) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        return (
-                            Err(Failure::Upload(error)),
-                            Retry { unsent: None, replay: None, upgrade: None },
-                        );
-                    }
-                };
-                let mut pending = Some(request);
-                let send = sender.send(&mut pending, &mut upgrade, end, replace_stale);
-                let result = budget.dispatch(end, send).await.map_err(|error| {
-                    if pending.is_some() {
-                        Failure::Unsent(error)
-                    } else if h2::rejected(&error) {
-                        Failure::Rejected(error)
-                    } else {
-                        Failure::Dispatched(error)
-                    }
-                });
-                (result, pending.map(Next::Returned))
+        let admission = self.pool.admit(&endpoint, dispatch.upgrade.is_none());
+        let sender = match budget.dispatch(end, admission).await {
+            Ok(sender) => sender,
+            Err(error) => return (Err(Failure::Unsent(error)), dispatch.unsent()),
+        };
+        let (request, mut retry) = match dispatch.prepare() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let empty = Retry { unsent: None, replay: None, upgrade: None };
+                return (Err(Failure::Upload(error)), empty);
             }
         };
-        (result, Retry { unsent, replay, upgrade })
+        let mut pending = Some(request);
+        let send = sender.send(&mut pending, &mut retry.upgrade, end, replace_stale);
+        let result = budget.dispatch(end, send).await.map_err(|error| {
+            if pending.is_some() {
+                Failure::Unsent(error)
+            } else if h2::rejected(&error) {
+                Failure::Rejected(error)
+            } else {
+                Failure::Dispatched(error)
+            }
+        });
+        retry.unsent = pending.map(Next::Returned);
+        (result, retry)
     }
 }
