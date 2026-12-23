@@ -516,6 +516,10 @@ fn http2_preserves_a_complete_reply_when_the_peer_stops_the_upload() {
             assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
             let bytes = collect(reply).await;
             assert_eq!(bytes, b"too big"[..]);
+            // serve_one accepts only once. the reset must leave the connection usable.
+            let next = post(&client, Protocol::Http2, Bytes::new());
+            let (reply, _) = client.send(&(), next, budget(), false).await;
+            assert_eq!(collect(reply.unwrap()).await, b"too big"[..]);
         };
         tokio::select! {
             _ = serve_one(&listener, Protocol::Http2, &Refuse) => panic!("unexpected close"),
@@ -567,7 +571,18 @@ fn idle_http1_eof_is_observed_without_checkout() {
 
 #[test]
 fn http2_no_error_before_headers_fails_the_attempt() {
+    incomplete_reply(false);
+}
+
+#[test]
+fn http2_no_error_after_partial_data_fails_the_body() {
+    incomplete_reply(true);
+}
+
+/// control which half has already observed headers when the peer resets.
+fn incomplete_reply(partial: bool) {
     run(async {
+        let consumed = tokio::sync::Notify::new();
         let (_source, request) = pending_upload().await;
         let request = Request::post("http://localhost/")
             .version(Version::HTTP_2)
@@ -587,7 +602,18 @@ fn http2_no_error_before_headers_fails_the_attempt() {
                 let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
                 socket.read_exact(&mut vec![0; len as usize]).await.unwrap();
                 if head[3] == 1 {
-                    // NO_ERROR before response HEADERS cannot complete the exchange.
+                    if partial {
+                        // indexed :status 200 followed by DATA without END_STREAM.
+                        let mut reply = [
+                            0, 0, 1, 1, 4, 0, 0, 0, 0, 0x88, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+                            b'x',
+                        ];
+                        reply[5..9].copy_from_slice(&head[5..9]);
+                        reply[15..19].copy_from_slice(&head[5..9]);
+                        socket.write_all(&reply).await.unwrap();
+                        consumed.notified().await;
+                    }
+                    // NO_ERROR without response END_STREAM cannot complete the exchange.
                     let mut reset = [0, 0, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
                     reset[5..9].copy_from_slice(&head[5..9]);
                     socket.write_all(&reset).await.unwrap();
@@ -598,6 +624,30 @@ fn http2_no_error_before_headers_fails_the_attempt() {
         let attempt = async {
             let dispatch = client.dispatch(request, None, false);
             let (reply, _) = client.send(&(), dispatch, budget(), false).await;
+            if partial {
+                let exchange = reply.unwrap();
+                let result = exchange
+                    .deliver(
+                        || panic!("incomplete response counted as delivered"),
+                        async |reply| {
+                            let mut body = reply.into_body();
+                            let data = body.frame().await.unwrap()?.into_data().unwrap();
+                            assert_eq!(data, b"x"[..]);
+                            consumed.notify_one();
+                            body.collect().await?;
+                            Ok(())
+                        },
+                    )
+                    .await;
+                // the selected response must end in an error, never a clean EOF.
+                let error = result.unwrap_err();
+                let cause = error.downcast_ref::<io::Error>().unwrap().get_ref().unwrap();
+                assert!(matches!(
+                    cause.downcast_ref::<http_kit_h2::Error>(),
+                    Some(http_kit_h2::Error::StreamReset(http_kit_h2::Reason::NO_ERROR))
+                ));
+                return;
+            }
             let Err(weiche_http::Failure::Dispatched(error)) = reply else {
                 panic!("expected a failed attempt")
             };
