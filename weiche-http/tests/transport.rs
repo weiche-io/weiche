@@ -262,17 +262,73 @@ fn http2_multiplexes_bodies_larger_than_the_flow_control_window() {
 
 /// supply just the downstream head. the caller controls when the body becomes readable.
 async fn pending_upload() -> (TcpStream, Request<RequestBody>) {
+    downstream_upload(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
+        .await
+}
+
+/// leave body frames under the control of a real downstream writer.
+async fn downstream_upload(head: &[u8]) -> (TcpStream, Request<RequestBody>) {
     let listener = listen();
     let source = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (socket, _) = listener.accept().await.unwrap();
-    source
-        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
-        .await
-        .unwrap();
+    source.write_all(head).await.unwrap();
     let mut downstream =
         weiche_http::h1::Socket::new(Io::plain(socket), Default::default());
     let (_, request) = downstream.request().await.unwrap().unwrap();
     (source, request.map(RequestBody::from))
+}
+
+struct CheckTrailers;
+
+impl Service for CheckTrailers {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        request: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        let body = request.into_body().collect().await?;
+        // retries must preserve the trailing section as well as the payload.
+        assert_eq!(body.trailers().unwrap()["checksum"], "ok");
+        Ok((Exchange::local(StatusCode::OK, body.to_bytes()), || {}))
+    }
+}
+
+#[test]
+fn streamed_replays_preserve_trailers_and_never_publish_a_prefix() {
+    run(async {
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http1);
+        let requests = async {
+            // chunked framing hides the length until the recorder sees DATA.
+            for size in [16384, 16385] {
+                let (source, request) = downstream_upload(
+                    b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTrailer: checksum\r\n\r\n",
+                ).await;
+                let bytes = Bytes::from(vec![b'x'; size]);
+                let mut wire = format!("{size:x}\r\n").into_bytes();
+                wire.extend_from_slice(&bytes);
+                wire.extend_from_slice(b"\r\n0\r\nchecksum: ok\r\n\r\n");
+                source.write_all(&wire).await.unwrap();
+                let mut dispatch = client.dispatch(request, None, true);
+                for _ in 0..3 {
+                    let (reply, retry) =
+                        client.send(&(), dispatch, budget(), false).await;
+                    // crossing the capture limit must not truncate the live request.
+                    assert_eq!(collect(reply.unwrap()).await, bytes);
+                    if size > 16384 {
+                        assert!(retry.request().is_none());
+                        break;
+                    }
+                    dispatch = retry.request().expect("complete bounded capture");
+                }
+            }
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http1, &CheckTrailers) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
 }
 
 /// wait until the upstream has received all headers and can reply early.
