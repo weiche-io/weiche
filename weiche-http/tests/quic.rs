@@ -67,7 +67,7 @@ impl Service for Echo {
 }
 
 async fn session(
-    service: &Echo,
+    service: &impl Service,
     transfer: impl AsyncFnOnce(
         h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     ) -> anyhow::Result<()>,
@@ -137,6 +137,52 @@ async fn malformed_http3_length_resets_only_its_stream() -> anyhow::Result<()> {
         let mut stream = sender.send_request(request).await?;
         stream.finish().await?;
         assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Default)]
+struct Stall {
+    started: tokio::sync::Notify,
+    cancelled: tokio::sync::Notify,
+}
+
+impl Service for Stall {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        request: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        let stall = request.uri().path() == "/stall";
+        request.into_body().collect().await?;
+        if stall {
+            let _guard =
+                std::mem::DropGuard::new(&self.cancelled, |notify| notify.notify_one());
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok((Exchange::local(StatusCode::OK, "fine"), || {}))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http3_stop_sending_cancels_routing_after_request_fin() -> anyhow::Result<()> {
+    let service = Stall::default();
+    session(&service, async |mut sender| {
+        let mut first = sender
+            .send_request(Request::get("https://localhost/stall").body(())?)
+            .await?;
+        first.finish().await?;
+        service.started.notified().await;
+        first.stop_sending(Code::H3_REQUEST_CANCELLED);
+        let mut other = sender
+            .send_request(Request::get("https://localhost/").body(())?)
+            .await?;
+        other.finish().await?;
+        assert_eq!(other.recv_response().await?.status(), StatusCode::OK);
+        // the session timeout bounds this wait while the connection stays open.
+        service.cancelled.notified().await;
         Ok(())
     })
     .await

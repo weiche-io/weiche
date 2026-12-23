@@ -392,3 +392,135 @@ fn early_http2_reply_drains_the_upload_after_response_delivery() {
         }
     });
 }
+
+struct Refuse;
+
+impl Service for Refuse {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        request: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        drop(request);
+        Ok((Exchange::local(StatusCode::PAYLOAD_TOO_LARGE, "too big"), || {}))
+    }
+}
+
+#[test]
+fn http2_preserves_a_complete_reply_when_the_peer_stops_the_upload() {
+    run(async {
+        let (_source, request) = pending_upload().await;
+        let request = Request::post("http://localhost/")
+            .version(Version::HTTP_2)
+            .body(request.into_body())
+            .unwrap();
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let attempt = async {
+            let dispatch = client.dispatch(request, None, false);
+            let (reply, _) = client.send(&(), dispatch, budget(), false).await;
+            // RFC 9113 §8.1 preserves the complete response after NO_ERROR.
+            let reply = reply.unwrap();
+            assert_eq!(reply.response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let bytes = reply
+                .deliver(
+                    || {},
+                    async |res| Ok(res.into_body().collect().await?.to_bytes()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bytes, b"too big"[..]);
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &Refuse) => panic!("unexpected close"),
+            _ = attempt => {}
+        }
+    });
+}
+
+#[test]
+fn idle_http1_eof_is_observed_without_checkout() {
+    run(async {
+        let listener = listen();
+        let address = listener.local_addr().unwrap();
+        let client = client();
+        let eof = std::rc::Rc::new(tokio::sync::Notify::new());
+        client.reconcile(&[()].into(), |_| {
+            let eof = eof.clone();
+            Origin::new(address, Protocol::Http1, move || {
+                let eof = eof.clone();
+                async move {
+                    let trace = weiche_http::Trace::new(move |event, _| {
+                        if matches!(event, weiche_http::Event::UpEof) {
+                            eof.notify_one();
+                        }
+                    });
+                    Ok(Io::downstream(TcpStream::connect(address).await?, trace))
+                }
+            })
+        });
+        let idle = tokio::sync::Notify::new();
+        let server = async {
+            let socket = accept_head(&listener).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            idle.notified().await;
+            drop(socket);
+        };
+        let request = async {
+            echo(&client, Protocol::Http1, Bytes::new()).await;
+            idle.notify_one();
+            // checkout cannot help when no further request arrives.
+            eof.notified().await;
+        };
+        futures::join!(server, request);
+    });
+}
+
+#[test]
+fn http2_no_error_before_headers_fails_the_attempt() {
+    run(async {
+        let (_source, request) = pending_upload().await;
+        let request = Request::post("http://localhost/")
+            .version(Version::HTTP_2)
+            .body(request.into_body())
+            .unwrap();
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let peer = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            // a fresh connection starts with the client preface and server SETTINGS.
+            socket.read_exact(&mut [0; 24]).await.unwrap();
+            socket.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            loop {
+                let mut head = [0; 9];
+                socket.read_exact(&mut head).await.unwrap();
+                let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                socket.read_exact(&mut vec![0; len as usize]).await.unwrap();
+                if head[3] == 1 {
+                    // NO_ERROR before response HEADERS cannot complete the exchange.
+                    let mut reset = [0, 0, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                    reset[5..9].copy_from_slice(&head[5..9]);
+                    socket.write_all(&reset).await.unwrap();
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let attempt = async {
+            let dispatch = client.dispatch(request, None, false);
+            let (reply, _) = client.send(&(), dispatch, budget(), false).await;
+            let Err(weiche_http::Failure::Dispatched(error)) = reply else {
+                panic!("expected a failed attempt")
+            };
+            assert!(matches!(
+                error.downcast_ref::<http_kit_h2::Error>(),
+                Some(http_kit_h2::Error::StreamReset(http_kit_h2::Reason::NO_ERROR))
+            ));
+        };
+        tokio::select! { _ = peer => unreachable!(), _ = attempt => {} }
+    });
+}
