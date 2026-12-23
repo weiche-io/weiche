@@ -143,3 +143,132 @@ fn http2_multiplexes_bodies_larger_than_the_flow_control_window() {
         }
     });
 }
+
+/// supply just the downstream head. the caller controls when the body becomes readable.
+async fn pending_upload() -> (TcpStream, Request<RequestBody>) {
+    let listener = listen();
+    let source = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    source
+        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
+        .await
+        .unwrap();
+    let mut downstream =
+        weiche_http::h1::Socket::new(Io::plain(socket), Default::default());
+    let (_, request) = downstream.request().await.unwrap().unwrap();
+    (source, request.map(RequestBody::Incoming))
+}
+
+/// wait until the upstream has received all headers and can reply early.
+async fn accept_head(listener: &TcpListener) -> TcpStream {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    socket
+}
+
+#[test]
+fn early_http1_reply_keeps_the_upload_running_during_delivery() {
+    run(async {
+        let (source, request) = pending_upload().await;
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http1);
+        let upstream = async {
+            let socket = accept_head(&listener).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            // a response that depends on the remaining upload must not deadlock.
+            let mut bytes = [0; 4];
+            socket.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"body");
+            socket.write_all(b"done").await.unwrap();
+        };
+        let proxy = async {
+            let dispatch = client.dispatch(request, None, true);
+            let (result, retry) = client.send(&(), dispatch, budget(), false).await;
+            let exchange = result.unwrap();
+            // the backend responded before the first byte was recorded.
+            assert!(retry.request().is_none());
+            source.write_all(b"body").await.unwrap();
+            let completed = std::cell::Cell::new(false);
+            let bytes = exchange
+                .deliver(
+                    || completed.set(true),
+                    async |response| Ok(response.into_body().collect().await?.to_bytes()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], b"done");
+            assert!(completed.get());
+        };
+        futures::join!(upstream, proxy);
+    });
+}
+
+#[test]
+fn abandoning_an_http1_response_releases_the_slot_but_discards_the_socket() {
+    run(async {
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http1);
+        let upstream = async {
+            let socket = accept_head(&listener).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+                .await
+                .unwrap();
+            // an abandoned body cannot be confused with the next response.
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+            serve_one(&listener, Protocol::Http1, &Echo(None)).await;
+        };
+        let requests = async {
+            let first = post(&client, Protocol::Http1, Bytes::new());
+            let (result, _) = client.send(&(), first, budget(), false).await;
+            drop(result.unwrap());
+            echo(&client, Protocol::Http1, Bytes::from_static(b"new socket")).await;
+        };
+        tokio::select! {
+            _ = upstream => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+#[test]
+fn retirement_cancels_a_pending_dial_and_preserves_the_unsent_request() {
+    run(async {
+        let client = client();
+        let listener = listen();
+        let address = listener.local_addr().unwrap();
+        let dispatch = post(&client, Protocol::Http1, Bytes::from_static(b"unsent"));
+        client.reconcile(&[()].into(), |_| {
+            Origin::new(address, Protocol::Http1, std::future::pending)
+        });
+        let send = client.send(&(), dispatch, budget(), false);
+        let mut send = std::pin::pin!(send);
+        // poll through reservation before removing this generation.
+        assert!(futures::poll!(&mut send).is_pending());
+        client.reconcile(&Default::default(), |_| unreachable!());
+        let (result, retry) = send.await;
+        assert!(matches!(result, Err(weiche_http::Failure::Unsent(_))));
+        connect(&client, address, Protocol::Http1);
+        let service = Echo(None);
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http1, &service) => panic!("unexpected close"),
+            _ = async {
+                let next = retry.request().unwrap();
+                let (result, _) = client.send(&(), next, budget(), false).await;
+                let body = result.unwrap().response.into_body();
+                let bytes = body.collect().await.unwrap().to_bytes();
+                assert_eq!(&bytes[..], b"unsent");
+            } => {}
+        }
+    });
+}
