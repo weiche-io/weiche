@@ -12,15 +12,10 @@ use super::super::{
     worker::{HttpListener, Task, Worker},
 };
 use super::router::{Hosts, Router};
-use super::{ProxyService, RequestBody, access::Access, h1, h2, wire::continue_response};
+use super::{ProxyService, RequestBody, access::Access};
 use asyncband::shutdown::{self, ShutdownWatch};
-use futures::{
-    FutureExt, StreamExt, TryFutureExt,
-    future::{Fuse, FusedFuture},
-    stream,
-};
+use futures::{FutureExt, stream};
 use http::Request;
-use http_kit_h1::Limits;
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -30,11 +25,11 @@ use std::{
     time::{Duration, Instant},
 };
 use stellio::{
-    self as runtime,
     net::TcpStream,
-    time::{sleep_until, timeout, timeout_at},
+    time::{timeout, timeout_at},
 };
 use tokio::sync::watch;
+use weiche_http::{Exchange, Service};
 
 /// identity shared by the socket, its live connections and the active router.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,33 +72,27 @@ pub struct Server {
     nodelay: bool,
     /// bound incomplete TLS handshakes.
     handshake: Duration,
-    /// allow active exchanges to finish after shutdown.
-    drain: Duration,
-    /// HTTP/1 server with upgrade support.
-    http1: Limits,
+    engine: weiche_http::Server,
     /// time allowed to finish each request head.
     header: Duration,
-    /// time allowed between requests.
-    idle: Duration,
-    /// HTTP/2 server with per-stream informational responses.
-    http2: h2::Server,
 }
 
 impl Server {
     /// configure protocol limits on cleartext and ALPN-selected servers.
     pub fn new(service: ProxyService, config: &RuntimeConfig) -> Self {
-        let http2 =
-            h2::Server::new(config.http2_max_concurrent_streams, config.http_max_buffer);
-        let http1 = h1::limits(config.http_max_headers, config.http_max_buffer);
         Self {
-            http1,
+            engine: weiche_http::Server::new(
+                config.http_max_headers,
+                config.http_max_buffer,
+                config.http2_max_concurrent_streams,
+                config.http_header_timeout,
+                config.downstream_idle_timeout,
+                config.connection_drain_timeout,
+            ),
             service: Rc::new(service),
             nodelay: config.tcp.nodelay,
             handshake: config.tls_handshake_timeout,
-            drain: config.connection_drain_timeout,
-            http2,
             header: config.http_header_timeout,
-            idle: config.downstream_idle_timeout,
         }
     }
 }
@@ -227,13 +216,18 @@ impl Server {
         };
         let Some((peer, stream, h2, tls_listener, first)) = negotiated else { return };
         drop(certs);
-        let drain = self.drain;
-        let owner = Owner { _permit: permit, tls_listener, drain, guard, first };
-        let result = if h2 {
-            self.serve_http2(stream, &listener, peer, &owner).await
-        } else {
-            self.serve_http1(stream, &listener, peer, &owner).await
+        let handler = Handler {
+            service: &self.service,
+            listener: &listener,
+            tls_listener: tls_listener.as_deref(),
         };
+        let result = if h2 {
+            self.engine.serve_http2(stream, &handler, peer, &guard, first).await
+        } else {
+            self.engine.serve_http1(stream, &handler, peer, &guard, first).await
+        };
+        // a switched HTTP/1 connection keeps its admission slot through tunnel EOF.
+        drop(permit);
         if let Err(error) = result {
             log!(
                 debug,
@@ -243,189 +237,33 @@ impl Server {
             );
         }
     }
+}
 
-    /// process pipelined requests in order, draining only the active exchange.
-    async fn serve_http1(
-        &self,
-        io: Io,
-        listener: &Binding,
-        peer: SocketAddr,
-        owner: &Owner,
-    ) -> anyhow::Result<()> {
-        let mut socket = h1::Socket::new(io, self.http1.clone());
-        let mut stopping = std::pin::pin!(owner.guard.shutdown_requested());
-        let mut first = Some(owner.first);
-        let mut close_by = None;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = &mut stopping => break,
-                request = async {
-                    let end = match first.take() {
-                        Some(end) => end,
-                        None => {
-                            // idle expiry follows the same bounded FIN path as peer EOF.
-                            match timeout(self.idle, socket.prefetch()).await {
-                                Ok(Ok(true)) => {}
-                                Ok(Err(error)) => return Err(error),
-                                _ => return Ok(None),
-                            }
-                            Instant::now() + self.header
-                        }
-                    };
-                    timeout_at(end, socket.request()).await?
-                } => request?,
-            };
-            let Some((mut info, request)) = next else { break };
-            let mut active = std::pin::pin!(async {
-                let metric = self.service.measure(info.version);
-                let mut access = Access::start(peer, &request);
-                let mut exchange = {
-                    let mut route = std::pin::pin!(self.service.call(
-                        listener,
-                        owner.tls_listener.as_deref(),
-                        peer,
-                        request.map(RequestBody::Incoming),
-                        access.as_mut(),
-                    ));
-                    // only look ahead when the upload no longer owns the reader.
-                    tokio::select! {
-                        biased;
-                        result = &mut route => result?,
-                        more = socket.prefetch(), if socket.finished() => {
-                            // FIN ends the request side only. the peer can still
-                            // read the current response (RFC 9112 §9.6).
-                            info.keep_alive &= more?;
-                            route.await?
-                        }
-                    }
-                };
-                let tunnel = exchange.tunnel.take();
-                let close = owner.guard.is_shutdown_requested();
-                let status = exchange.response.status();
-                if let Some(access) = access {
-                    access.responded(status);
-                }
-                let keep_alive = exchange
-                    .deliver(
-                        || metric.finish(status),
-                        async |response| socket.respond(&info, response, close).await,
-                    )
-                    .await?;
-                if let Some(tunnel) = tunnel {
-                    tunnel.relay(&mut socket).await?;
-                }
-                Ok::<_, anyhow::Error>(keep_alive)
-            });
-            tokio::select! {
-                result = &mut active => if !result? { break },
-                _ = &mut stopping => {
-                    let end = Instant::now() + owner.drain;
-                    close_by = Some(end);
-                    let _ = timeout_at(end, active).await;
-                    break;
-                }
-            }
-        }
-        let end = close_by.unwrap_or_else(|| Instant::now() + owner.drain);
-        timeout_at(end, socket.close()).await??;
-        Ok(())
-    }
+/// bind the routing context to one negotiated TCP or QUIC connection.
+pub struct Handler<'a> {
+    pub service: &'a ProxyService,
+    pub listener: &'a Binding,
+    pub tls_listener: Option<&'a str>,
+}
 
-    /// keep polling the connection while individual streams wait for capacity.
-    async fn serve_http2(
+impl Service for Handler<'_> {
+    async fn call(
         &self,
-        io: Io,
-        listener: &Binding,
         peer: SocketAddr,
-        owner: &Owner,
-    ) -> anyhow::Result<()> {
-        let mut connection = self.http2.serve(io);
-        let mut stopping = std::pin::pin!(owner.guard.shutdown_requested());
-        let mut streams = stream::FuturesUnordered::new();
-        let mut idle = std::pin::pin!(sleep_until(owner.first).fuse());
-        let mut cutoff = std::pin::pin!(Fuse::terminated());
-        loop {
-            // process available DATA and trailers before a newly accepted
-            // request chooses framing. never wait for another socket read.
-            tokio::select! {
-                biased;
-                _ = &mut stopping, if cutoff.is_terminated() => {
-                    connection.shutdown();
-                    cutoff.as_mut().set(runtime::time::sleep(owner.drain).fuse());
-                }
-                _ = &mut cutoff => return Ok(()),
-                _ = &mut idle => return Ok(()),
-                next = connection.accept() => {
-                    let Some((request, respond)) = next? else { return Ok(()) };
-                    idle.as_mut().set(Fuse::terminated());
-                    streams.push(self.request_http2(listener, peer, owner, request, respond).unwrap_or_else(move |error| {
-                        log!(debug, "http/2 stream ended", peer = peer.to_string(), error = error.to_string());
-                    }));
-                }
-                Some(()) = streams.next(), if !streams.is_empty() => {
-                    if streams.is_empty() {
-                        idle.as_mut().set(sleep_until(Instant::now() + self.idle).fuse());
-                    }
-                },
-            }
-        }
-    }
-
-    /// cancel routing on peer reset and keep the stream budget through delivery.
-    async fn request_http2(
-        &self,
-        listener: &Binding,
-        peer: SocketAddr,
-        owner: &Owner,
-        request: Request<h2::Receive>,
-        stream: h2::Respond,
-    ) -> anyhow::Result<()> {
+        request: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
         let metric = self.service.measure(request.version());
         let mut access = Access::start(peer, &request);
-        let request = request.map(RequestBody::http2);
-        let mut interim = continue_response(&request);
-        let exchange = {
-            let mut route = std::pin::pin!(self.service.call(
-                listener,
-                owner.tls_listener.as_deref(),
-                peer,
-                request,
-                access.as_mut()
-            ));
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stream.failed() => return Ok(()),
-                    result = &mut route => break result?,
-                    Some(response) = std::future::ready(interim.take()), if interim.is_some() => {
-                        stream.inform(response)?;
-                    }
-                }
-            }
-        };
+        let exchange = self
+            .service
+            .call(self.listener, self.tls_listener, peer, request, access.as_mut())
+            .await?;
         let status = exchange.response.status();
         if let Some(access) = access {
             access.responded(status);
         }
-        exchange
-            .deliver(|| metric.finish(status), |response| stream.respond(response))
-            .await
+        Ok((exchange, move || metric.finish(status)))
     }
-}
-
-/// admission and listener shutdown state shared with an upgraded connection.
-struct Owner {
-    /// hostname pattern selected during TLS negotiation, including the empty catch-all.
-    tls_listener: Option<String>,
-    /// keep the downstream capacity reserved through tunnel EOF.
-    _permit: Permit,
-    /// observe shutdown while the listener owns the connection task.
-    guard: ShutdownWatch,
-    /// grace period for a tunnel that is still transferring bytes.
-    drain: Duration,
-    /// protocol detection and initial request share this deadline.
-    first: Instant,
 }
 
 /// a listener without a hostname also accepts clients that omit SNI.

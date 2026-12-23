@@ -2,7 +2,6 @@
 mod cid;
 pub mod datagram;
 mod group;
-pub mod h3;
 pub mod quic;
 pub mod route;
 pub mod steering;

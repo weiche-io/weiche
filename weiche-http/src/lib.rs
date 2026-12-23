@@ -1,7 +1,9 @@
 //! HTTP protocol execution on a single Stellio worker.
 mod batch;
 pub mod h1;
-pub mod h2;
+mod h2;
+mod server;
+pub use server::{Server, Service};
 pub mod h3;
 pub mod io;
 pub mod wire;
@@ -28,7 +30,7 @@ impl Trace {
         Self(Some(Rc::new(record)))
     }
 
-    pub fn record(&self, event: Event, bytes: usize) {
+    fn record(&self, event: Event, bytes: usize) {
         if let Some(record) = &self.0 {
             record(event, bytes);
         }

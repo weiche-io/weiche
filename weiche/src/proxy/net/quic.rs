@@ -3,13 +3,17 @@
 use super::super::super::log;
 use super::super::driver::{Driver, datagrams};
 use super::super::{
+    super::traffic::{Flow, Protocol},
+    http::server::Handler,
+};
+use super::super::{
     admission::{Admission, Permit},
     http::ProxyService,
     http::server::Binding,
     tls::ServerTls,
     worker::{HttpListener, Task, Worker},
 };
-use super::{cid, h3};
+use super::cid;
 use asyncband::event::ManualResetEvent;
 use futures::{FutureExt, StreamExt, channel::mpsc, stream::FuturesUnordered};
 use quinn::{
@@ -30,6 +34,7 @@ use std::{
 };
 use stellio::time::{timeout, timeout_at};
 use tokio::sync::watch;
+use weiche_http::h3;
 
 /// immutable listener table used to resolve both the certificate and the HTTP/3 listener.
 #[derive(Debug)]
@@ -263,7 +268,16 @@ impl Sessions {
             }
         };
         session
-            .serve(&self.service, &self.binding, &selected, stopping, self.drain)
+            .serve(
+                &Handler {
+                    service: &self.service,
+                    listener: &self.binding,
+                    tls_listener: Some(&selected),
+                },
+                Flow::http(Protocol::H3),
+                stopping,
+                self.drain,
+            )
             .await;
     }
 }

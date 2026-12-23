@@ -1,8 +1,5 @@
 //! serve Prometheus scrapes over a dual-stack HTTP/1.1 listener.
-use super::super::{
-    affinity, log,
-    proxy::{Io, http::h1},
-};
+use super::super::{affinity, log};
 use anyhow::Context as _;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
@@ -24,6 +21,7 @@ use stellio::{
     time::{sleep, timeout},
 };
 use tokio::sync::oneshot;
+use weiche_http::{h1, io::Io};
 
 /// Prometheus text exposition content type.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";

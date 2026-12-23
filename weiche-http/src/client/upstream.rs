@@ -69,15 +69,15 @@ pub struct Exchange {
     /// dedicated connection after a validated switching response.
     pub tunnel: Option<Tunnel>,
     /// an early response can still have a live request writer.
-    pub upload: Option<Upload>,
+    pub(crate) upload: Option<Upload>,
     /// absolute cutoff for streaming and flushing the response.
-    pub deadline: Option<Instant>,
+    pub(crate) deadline: Option<Instant>,
 }
 
 impl Exchange {
     /// poll the request writer even while a downstream write stalls. a late
     /// upload error cannot replace the response already selected for delivery.
-    pub async fn write<T>(
+    pub(crate) async fn write<T>(
         write: impl Future<Output = T>,
         upload: &mut Option<Upload>,
         end: Option<Instant>,

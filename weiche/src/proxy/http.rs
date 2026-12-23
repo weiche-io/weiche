@@ -1,16 +1,12 @@
 //! worker-local service composition; keep-alive requests borrow the current view.
 pub mod access;
-pub use weiche_http::{h1, h2};
 mod connector;
 pub mod cors;
 pub mod filter;
-
 mod hops;
-
 mod retry;
 pub mod router;
 pub mod server;
-
 pub mod wire;
 
 use super::{
@@ -31,8 +27,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+use weiche_http::RequestBody;
 use weiche_http::{Client, Exchange, PoolConfig, Upgrade};
-pub use weiche_http::{RequestBody, ResponseBody};
 use wire::{
     ProxyError, is_grpc, join_cookies, normalize_authority, prepare_request,
     strip_hop_headers,

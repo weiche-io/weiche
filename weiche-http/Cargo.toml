@@ -8,6 +8,9 @@ license = "MIT"
 publish = false
 
 [dependencies]
+quinn = { version = "0.11", default-features = false, features = [
+    "rustls-aws-lc-rs",
+] }
 asyncband = { version = "0.8.1", features = ["event", "shutdown"] }
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"

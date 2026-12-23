@@ -1,13 +1,11 @@
 //! translate HTTP wire formats and produce local HTTP and gRPC responses.
 use super::super::super::log;
 use super::super::admission::{ClusterSpec, Protocol};
-use super::RequestBody;
 use http::{
-    HeaderMap, HeaderValue, Request, Response, StatusCode, Uri, Version, header,
+    HeaderMap, HeaderValue, Request, StatusCode, Uri, Version, header,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
-use http_body::Body;
 use std::{io, net::SocketAddr};
 use weiche_http::Exchange;
 pub use weiche_http::wire::prepare_response;
@@ -71,12 +69,8 @@ impl ProxyError {
     pub fn backend(address: SocketAddr, error: anyhow::Error) -> Self {
         // HTTP/1 upload errors travel through the body as I/O errors. a malformed
         // upstream head comes directly from the client codec and remains a 502.
-        if let Some(parse) = error
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::get_ref)
-            .and_then(|cause| cause.downcast_ref::<http_kit_h1::ParseError>())
-        {
-            Self::InvalidBody(parse.status().unwrap_or(StatusCode::BAD_REQUEST))
+        if let Some(status) = weiche_http::wire::upload_status(&error) {
+            Self::InvalidBody(status)
         } else if timed_out(&error) {
             Self::Timeout
         } else {
@@ -144,21 +138,6 @@ impl ProxyError {
 }
 
 pub use weiche_http::wire::{decoded, header_tokens, single, strip_hop_headers};
-
-/// multiplexed clients can wait for permission before sending DATA. HTTP/1
-/// handles the expectation when parsing the head (RFC 9110 §10.1.1).
-pub fn continue_response(request: &Request<RequestBody>) -> Option<Response<()>> {
-    if request.body().is_end_stream()
-        || !header_tokens(request.headers(), header::EXPECT)
-            .any(|expect| expect.eq_ignore_ascii_case("100-continue"))
-    {
-        return None;
-    }
-    let mut response = Response::new(());
-    *response.status_mut() = StatusCode::CONTINUE;
-    *response.version_mut() = request.version();
-    Some(response)
-}
 
 /// undo cookie splitting before routing or forwarding (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
 pub fn join_cookies(headers: &mut HeaderMap) {

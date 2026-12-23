@@ -18,7 +18,6 @@ use admission::Admission;
 use anyhow::Context;
 use asyncband::shutdown::{self, Shutdown, ShutdownGuard, ShutdownWatch};
 use config::{GatewaySnapshot, RuntimeConfig};
-pub use io::Io;
 use net::ListenerGroup;
 use std::{mem::DropGuard, num::NonZeroUsize, sync::Arc, thread};
 use stellio::{MAX_RELAYS, Runtime};

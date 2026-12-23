@@ -129,3 +129,27 @@ pub fn prepare_response(
         set_chunked(response.headers_mut());
     }
 }
+
+/// multiplexed clients can wait for permission before sending DATA. HTTP/1
+/// handles the expectation when parsing the head (RFC 9110 §10.1.1).
+pub fn continue_response(request: &Request<RequestBody>) -> Option<Response<()>> {
+    if request.body().is_end_stream()
+        || !header_tokens(request.headers(), header::EXPECT)
+            .any(|expect| expect.eq_ignore_ascii_case("100-continue"))
+    {
+        return None;
+    }
+    let mut response = Response::new(());
+    *response.status_mut() = StatusCode::CONTINUE;
+    *response.version_mut() = request.version();
+    Some(response)
+}
+
+/// only a downstream body decoder wraps a parse error in an I/O error.
+pub fn upload_status(error: &anyhow::Error) -> Option<StatusCode> {
+    error
+        .downcast_ref::<io::Error>()?
+        .get_ref()?
+        .downcast_ref::<http_kit_h1::ParseError>()
+        .map(|parse| parse.status().unwrap_or(StatusCode::BAD_REQUEST))
+}
