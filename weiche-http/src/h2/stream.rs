@@ -6,14 +6,15 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use http_kit_h2::{Error, Reason, StreamId, proto::ClientSide};
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{OnceCell, RefCell},
     future::poll_fn,
     io,
     mem::DropGuard,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Waker, ready},
 };
+use tokio::sync::Notify;
 
 /// the receive half takes this storage when it leaves the stream.
 #[derive(Default)]
@@ -48,8 +49,8 @@ pub struct Stream<S: Side> {
     input: RefCell<Option<Box<Input>>>,
     /// only a completed response permits the peer to stop just the upload.
     stopped: OnceCell<Result<(), Error>>,
-    /// only the writer can be waiting for reset while sending or routing.
-    writer: Cell<Option<Waker>>,
+    /// a reset interrupts routing or upload. stream credit unblocks DATA only.
+    pub writable: Notify,
 }
 
 /// unique owner of the outgoing message.
@@ -69,11 +70,33 @@ impl<S: Side> Stream<S> {
             state,
             input: RefCell::new((!ended).then(Box::default)),
             stopped: OnceCell::new(),
-            writer: Cell::default(),
+            writable: Notify::new(),
         });
         conn.streams.borrow_mut().insert(id, Rc::downgrade(&stream));
         let receive = Receive { stream: stream.clone(), remaining: None };
         (Writer(stream), receive)
+    }
+
+    /// one reader takes the final headers, then frames. deliver queued input
+    /// and a complete message boundary before considering a later reset.
+    fn poll_read<T>(
+        &self,
+        cx: &mut Context<'_>,
+        take: impl FnOnce(&mut Input) -> Option<T>,
+    ) -> Poll<Result<Option<T>, Error>> {
+        let mut slot = self.input.borrow_mut();
+        let Some(input) = slot.as_mut() else { return Poll::Ready(Ok(None)) };
+        if let Some(item) = take(input) {
+            return Poll::Ready(Ok(Some(item)));
+        }
+        if input.ended {
+            return Poll::Ready(Ok(None));
+        }
+        if let Some(Err(error)) = self.stopped.get() {
+            return Poll::Ready(Err(error.clone()));
+        }
+        input.reader = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     /// deliver headers only while the response is still wanted.
@@ -117,14 +140,7 @@ impl<S: Side> Stream<S> {
             if let Some(input) = slot.as_mut() {
                 input.wake(input.ended);
             }
-            self.wake_writer();
-        }
-    }
-
-    /// the only writer waits for both stream credit and cancellation.
-    pub fn wake_writer(&self) {
-        if let Some(writer) = self.writer.take() {
-            writer.wake();
+            self.writable.notify_waiters();
         }
     }
 
@@ -141,14 +157,12 @@ impl<S: Side> Stream<S> {
 impl<S: Side> Writer<S> {
     /// observe failure during routing or a blocked body upload.
     pub async fn stopped(&self) -> Result<(), Error> {
-        poll_fn(|cx| {
+        loop {
             if let Some(result) = self.0.stopped.get() {
-                return Poll::Ready(result.clone());
+                return result.clone();
             }
-            self.0.writer.set(Some(cx.waker().clone()));
-            Poll::Pending
-        })
-        .await
+            self.0.writable.notified().await;
+        }
     }
 
     /// reset on cancellation, timeout or source error, including while
@@ -174,7 +188,14 @@ impl<S: Side> Writer<S> {
                         }
                     },
                 };
-                self.0.conn.data(self.0.id, &mut data, end).await?;
+                // either window can block DATA. a stream update must not wake
+                // unrelated writers, and a batch flush can free space for all.
+                while !self.0.conn.try_data(self.0.id, &mut data, end)? {
+                    tokio::select! {
+                        _ = self.0.writable.notified() => {}
+                        _ = self.0.conn.writable.notified() => {}
+                    }
+                }
                 if end {
                     break;
                 }
@@ -192,12 +213,6 @@ impl<S: Side> Writer<S> {
         }
         DropGuard::dismiss(guard);
         Ok(())
-    }
-}
-
-impl<S: Side> Drop for Writer<S> {
-    fn drop(&mut self) {
-        self.0.writer.take();
     }
 }
 
@@ -224,19 +239,10 @@ pub struct Receive<S: Side> {
 impl Receive<ClientSide> {
     /// transfer the existing input to the body after the final response head.
     pub async fn response(self) -> Result<Response<Self>, Error> {
-        let (mut head, length) = poll_fn(|cx| {
-            let mut slot = self.stream.input.borrow_mut();
-            let input = slot.as_mut().expect("pending response");
-            if let Some(head) = input.head.take() {
-                return Poll::Ready(Ok(head));
-            }
-            if let Some(Err(error)) = self.stream.stopped.get().cloned() {
-                return Poll::Ready(Err(error));
-            }
-            input.reader = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await?;
+        let (mut head, length) =
+            poll_fn(|cx| self.stream.poll_read(cx, |i| i.head.take()))
+                .await?
+                .ok_or(Error::ConnectionClosed)?;
         let body = self.with_headers(&mut head.headers, length);
         Ok(Response::from_parts(head, body))
     }
@@ -281,26 +287,14 @@ impl<S: Side> Body for Receive<S> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
         let this = self.get_mut();
-        let stream = &this.stream;
-        let mut slot = stream.input.borrow_mut();
-        let Some(input) = slot.as_mut() else { return Poll::Ready(None) };
-        if let Some(frame) = input.inbox.pop() {
-            if let Some(data) = frame.data_ref() {
-                stream.release(data.len());
-                if let Some(left) = &mut this.remaining {
-                    *left = left.saturating_sub(data.len() as u64);
-                }
+        let frame = ready!(this.stream.poll_read(cx, |i| i.inbox.pop()))?;
+        if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
+            this.stream.release(data.len());
+            if let Some(left) = &mut this.remaining {
+                *left = left.saturating_sub(data.len() as u64);
             }
-            return Poll::Ready(Some(Ok(frame)));
         }
-        if input.ended {
-            return Poll::Ready(None);
-        }
-        if let Some(Err(error)) = stream.stopped.get().cloned() {
-            return Poll::Ready(Some(Err(error)));
-        }
-        input.reader = Some(cx.waker().clone());
-        Poll::Pending
+        Poll::Ready(frame.map(Ok))
     }
 
     fn is_end_stream(&self) -> bool {
