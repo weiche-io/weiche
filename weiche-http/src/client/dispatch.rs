@@ -77,7 +77,8 @@ impl<K: Eq + Hash + Clone> Client<K> {
         upgrade: Option<Upgrade>,
         record: bool,
     ) -> Dispatch {
-        let capture = (record && upgrade.is_none()).then_some(self.pool.max_buffer);
+        let capture =
+            (record && upgrade.is_none()).then_some(self.pool.config.max_buffer);
         Dispatch {
             next: Next::New(request, capture),
             replay: None,

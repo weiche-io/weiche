@@ -100,7 +100,7 @@ impl ConnectionPool {
                 // the CQE can beat the scheduled watcher. claim the same receive
                 // before sending anything on a potentially closed transport.
                 let socket = &connection.socket;
-                if since.elapsed() < self.idle_timeout
+                if since.elapsed() < self.config.idle_timeout
                     && poll_fn(|cx| Poll::Ready(socket.poll_prefetch(cx).is_pending()))
                         .await
                 {
@@ -111,8 +111,9 @@ impl ConnectionPool {
             }
             if let Some(slot) = self.try_reserve() {
                 drop(changed);
-                let io =
-                    endpoint.dial(self.connect_timeout, (endpoint.origin.open)()).await?;
+                let io = endpoint
+                    .dial(self.config.connect_timeout, (endpoint.origin.open)())
+                    .await?;
                 let socket = Socket::new(io, self.http1.clone());
                 let connection = Connection { socket, _slot: slot, watch: None };
                 return Ok(Lease { connection, endpoint, reused: false });

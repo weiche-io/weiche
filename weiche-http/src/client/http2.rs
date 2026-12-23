@@ -1,12 +1,12 @@
 //! a shared HTTP/2 connection and its active request and response streams.
 use super::{
     super::{RequestBody, ResponseBody, body::ResponseKind, h2},
-    connector::Connected,
     deadline::{ResponseLease, TimedBody},
     pool::{ConnectionPool, Endpoint, Slot},
     upstream::{Exchange, Upload},
 };
-use http::{Request, Response};
+use futures::TryFutureExt;
+use http::Request;
 use http_body::Body;
 use std::{
     cell::Cell,
@@ -14,6 +14,7 @@ use std::{
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
+use stellio as runtime;
 
 enum Admission {
     Reuse(Rc<Http2Lease>),
@@ -45,24 +46,48 @@ impl ConnectionPool {
                 });
                 // an existing connection can regain capacity while a
                 // new socket is still waiting on TCP, TLS or SETTINGS.
-                let transport = tokio::select! {
+                let dial = self.connect_http2(endpoint, slot);
+                let connection = tokio::select! {
                     biased;
                     lease = self.wait_http2(endpoint) => return lease,
-                    result = endpoint.dial(self.connect_timeout, self.connect_http2(endpoint)) => result?,
+                    result = endpoint.dial(self.config.connect_timeout, dial) => result?,
                 };
-                let connection = Rc::new(Http2Connection {
-                    transport,
-                    _slot: slot,
-                    endpoint: Rc::downgrade(endpoint),
-                    upload_drain: self.upload_drain,
-                    active: Cell::new(0),
-                    idle_since: Cell::new(Instant::now()),
-                });
                 endpoint.http2.borrow_mut().push(connection.clone());
                 return Ok(connection.lease());
             }
             self.wait_slot(changed).await;
         }
+    }
+
+    /// the socket reservation follows the handshake into the live connection.
+    async fn connect_http2(
+        &self,
+        endpoint: &Rc<Endpoint>,
+        slot: Slot,
+    ) -> anyhow::Result<Rc<Http2Connection>> {
+        let io = (endpoint.origin.open)().await?;
+        let owner = Rc::downgrade(endpoint);
+        let address = endpoint.origin.address;
+        let (sender, driver) = h2::connect(io, self.config.max_buffer, move || {
+            if let Some(endpoint) = owner.upgrade() {
+                endpoint.http2.borrow_mut().retain(|c| !c.sender.closing());
+                endpoint.refresh();
+                endpoint.changed.notify_waiters();
+            }
+        })
+        .await?;
+        let driver = driver.unwrap_or_else(move |error| {
+            tracing::debug!(%address, %error, "upstream HTTP/2 connection ended");
+        });
+        Ok(Rc::new(Http2Connection {
+            sender,
+            _driver: runtime::spawn(driver),
+            _slot: slot,
+            endpoint: Rc::downgrade(endpoint),
+            upload_drain: self.config.upload_drain,
+            active: Cell::new(0),
+            idle_since: Cell::new(Instant::now()),
+        }))
     }
 
     async fn wait_http2(
@@ -79,14 +104,19 @@ impl ConnectionPool {
 
     fn http2_admission(&self, endpoint: &Rc<Endpoint>) -> Admission {
         let before = endpoint.http2.borrow().len();
-        endpoint.http2.borrow_mut().retain(|c| !c.expired(self.idle_timeout));
+        endpoint
+            .http2
+            .borrow_mut()
+            .retain(|c| !c.expired(self.config.idle_timeout));
         if endpoint.http2.borrow().len() != before {
             endpoint.refresh();
         }
         let mut admission = Admission::Dial;
         for connection in endpoint.http2.borrow().iter() {
-            match connection.transport.sender.capacity() {
-                h2::Capacity::Ready if connection.active.get() < self.max_streams => {
+            match connection.sender.capacity() {
+                h2::Capacity::Ready
+                    if connection.active.get() < self.config.max_streams as usize =>
+                {
                     return Admission::Reuse(connection.lease());
                 }
                 // use another ready connection if possible, but do not bypass
@@ -102,7 +132,8 @@ impl ConnectionPool {
 /// shared HTTP/2 upstream connection and its active stream counter.
 pub struct Http2Connection {
     /// multiplexed sender and its worker driver.
-    transport: Connected,
+    sender: h2::Client,
+    _driver: runtime::Task<()>,
     /// reservation for the underlying connection.
     _slot: Slot,
     /// notify only the generation that owns this transport.
@@ -116,14 +147,10 @@ pub struct Http2Connection {
 }
 
 impl Http2Connection {
-    /// a closing driver can no longer admit new streams.
-    pub fn closed(&self) -> bool {
-        self.transport.sender.closing()
-    }
-
     /// check whether the connection closed or sat idle past timeout.
     pub fn expired(&self, timeout: Duration) -> bool {
-        self.closed() || self.idle_since().is_some_and(|since| since.elapsed() >= timeout)
+        self.sender.closing()
+            || self.idle_since().is_some_and(|since| since.elapsed() >= timeout)
     }
 
     /// return when the last active stream finished, or None while streams are active.
@@ -179,7 +206,7 @@ impl Http2Lease {
         pending: &mut Option<Request<RequestBody>>,
         end: Option<Instant>,
     ) -> anyhow::Result<Exchange> {
-        let (sender, reader, body) = self.connection.transport.sender.open(pending)?;
+        let (sender, reader, body) = self.connection.sender.open(pending)?;
         let mut response = std::pin::pin!(reader.response());
         let mut writer = None;
         let response = if body.is_end_stream() {
@@ -206,8 +233,9 @@ impl Http2Lease {
                 }
             }
         };
-        let (head, body) = response.into_parts();
-        let body = ResponseBody(ResponseKind::Http2(TimedBody::new(body, self, end)));
-        Ok(Exchange::upstream(Response::from_parts(head, body), writer, end))
+        let response = response.map(|body| {
+            ResponseBody(ResponseKind::Http2(TimedBody::new(body, self, end)))
+        });
+        Ok(Exchange::upstream(response, writer, end))
     }
 }

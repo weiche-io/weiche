@@ -1,5 +1,4 @@
 //! upstream HTTP transports, pooling and request dispatch.
-mod connector;
 mod deadline;
 mod dispatch;
 mod http1;

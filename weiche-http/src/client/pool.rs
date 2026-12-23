@@ -193,18 +193,8 @@ pub struct Client<K> {
 }
 
 pub struct ConnectionPool {
-    /// maximum simultaneous socket reservations.
-    limit: usize,
-    /// connection settings for new backend sockets.
-    pub connect_timeout: Duration,
-    /// maximum active streams per HTTP/2 connection.
-    pub max_streams: usize,
-    /// maximum idle age before a connection expires.
-    pub idle_timeout: Duration,
-    /// maximum time for the last upload bytes after an early response.
-    pub upload_drain: Duration,
-    /// maximum HTTP connection buffer size for fresh handshakes.
-    pub max_buffer: usize,
+    /// immutable transport policy shared by all endpoint generations.
+    pub config: PoolConfig,
     /// HTTP/1 response head and trailer limits.
     pub http1: Limits,
     /// shared socket capacity on this worker.
@@ -220,17 +210,11 @@ impl<K: Eq + std::hash::Hash + Clone> Client<K> {
     pub fn new(config: PoolConfig) -> Self {
         let budget = Rc::new(Budget::default());
         let expiry = budget.clone();
-        let reaper = runtime::spawn(async move {
-            expiry.expire(config.idle_timeout).await;
-        });
+        let idle_timeout = config.idle_timeout;
+        let reaper = runtime::spawn(async move { expiry.expire(idle_timeout).await });
         let pool = ConnectionPool {
-            limit: config.max_connections.get(),
-            connect_timeout: config.connect_timeout,
-            max_streams: config.max_streams as usize,
-            idle_timeout: config.idle_timeout,
-            upload_drain: config.upload_drain,
-            max_buffer: config.max_buffer,
             http1: h1::limits(config.max_headers, config.max_buffer),
+            config,
             budget,
             closed: Cell::new(false),
             reaper: Cell::new(Some(reaper)),
@@ -310,11 +294,12 @@ impl ConnectionPool {
 
     /// reserve a free slot after evicting an idle socket if necessary.
     pub fn try_reserve(&self) -> Option<Slot> {
-        if self.budget.live.get() == self.limit {
+        let limit = self.config.max_connections.get();
+        if self.budget.live.get() == limit {
             self.budget.evict();
         }
         let live = self.budget.live.get();
-        if live >= self.limit {
+        if live >= limit {
             return None;
         }
         self.budget.live.set(live + 1);
