@@ -6,7 +6,6 @@ use super::super::{
 };
 use super::{
     super::Protocol,
-    deadline::TimedBody,
     http1::{Lease, ResponseSlot},
     http2::Http2Lease,
     pool::{ConnectionPool, Endpoint},
@@ -72,20 +71,18 @@ enum Pending {
 pub struct Exchange {
     response: Response<ResponseBody>,
     pending: Pending,
-    deadline: Option<Instant>,
 }
 
 impl Exchange {
     /// retain the upload until the response is delivered or abandoned.
     pub(super) fn upstream(
-        response: Response<ResponseBody>,
+        response: Response<ResponseKind>,
         upload: Option<Upload>,
         deadline: Option<Instant>,
     ) -> Self {
         Self {
-            response,
+            response: response.map(|body| ResponseBody::new(body, deadline)),
             pending: upload.map_or(Pending::None, Pending::Upload),
-            deadline,
         }
     }
 
@@ -113,7 +110,7 @@ impl Exchange {
         &mut self,
         write: Pin<&mut impl Future<Output = T>>,
     ) -> io::Result<T> {
-        Self::write(write, &mut self.pending, self.deadline).await
+        Self::write(write, &mut self.pending, self.response.body().deadline).await
     }
 
     /// poll the request writer even while a downstream write stalls. a late
@@ -156,13 +153,13 @@ impl Exchange {
         complete: impl FnOnce(),
         send: impl AsyncFnOnce(Response<ResponseBody>) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Option<Box<Tunnel>>)> {
+        let deadline = self.response.body().deadline;
         let result =
-            Self::write(pin!(send(self.response)), &mut self.pending, self.deadline)
-                .await??;
+            Self::write(pin!(send(self.response)), &mut self.pending, deadline).await??;
         complete();
         match self.pending {
             Pending::Tunnel(tunnel) => return Ok((result, Some(tunnel))),
-            Pending::Upload(upload) => upload.finish(self.deadline).await,
+            Pending::Upload(upload) => upload.finish(deadline).await,
             Pending::None => {}
         }
         Ok((result, None))
@@ -171,9 +168,10 @@ impl Exchange {
     /// complete a local response without an upstream transport or attempt deadline.
     pub fn local(status: StatusCode, content: impl Into<Bytes>) -> Self {
         let body = Full::new(content.into());
-        let mut response = Response::new(ResponseBody(ResponseKind::Full(body)));
+        let mut response =
+            Response::new(ResponseBody::new(ResponseKind::Full(body), None));
         *response.status_mut() = status;
-        Self { response, pending: Pending::None, deadline: None }
+        Self { response, pending: Pending::None }
     }
 }
 
@@ -255,10 +253,8 @@ impl Lease {
             let tunnel = offer.accept(&response, self)?;
             // all bytes after a 101 belong to the tunnel.
             return Ok(Exchange {
-                response: response
-                    .map(|_| ResponseBody(ResponseKind::Full(Full::default()))),
+                response: response.map(|_| ResponseBody { source: None, deadline: end }),
                 pending: Pending::Tunnel(Box::new(tunnel)),
-                deadline: end,
             });
         }
         let writer = upload.as_ref().map(|writer| Upload::Http1(Rc::downgrade(writer)));
@@ -267,9 +263,7 @@ impl Lease {
         } else {
             ResponseSlot::Close { _lease: self, _upload: upload }
         };
-        let response = response.map(|body| {
-            ResponseBody(ResponseKind::Http1(TimedBody::new(body, slot, end)))
-        });
+        let response = response.map(|body| ResponseKind::Http1(body, slot));
         Ok(Exchange::upstream(response, writer, end))
     }
 }

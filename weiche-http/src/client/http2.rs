@@ -1,7 +1,6 @@
 //! a shared HTTP/2 connection and its active request and response streams.
 use super::{
-    super::{RequestBody, ResponseBody, body::ResponseKind, h2},
-    deadline::TimedBody,
+    super::{RequestBody, body::ResponseKind, h2},
     pool::{ConnectionPool, Endpoint, Slot},
     upstream::{Exchange, Upload},
 };
@@ -15,9 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 use stellio as runtime;
-
-/// the stream owns the reservation for both directions of the exchange.
-pub type Http2Body = TimedBody<h2::Incoming, ()>;
 
 enum Admission {
     Reuse(Http2Lease),
@@ -227,8 +223,6 @@ impl Http2Lease {
                 }
             }
         };
-        let response = response
-            .map(|body| ResponseBody(ResponseKind::Http2(TimedBody::new(body, (), end))));
-        Ok(Exchange::upstream(response, writer, end))
+        Ok(Exchange::upstream(response.map(ResponseKind::Http2), writer, end))
     }
 }

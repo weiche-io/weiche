@@ -1,7 +1,6 @@
 //! exclusive HTTP/1 leases and idle connection reuse.
 use super::{
     super::h1::{Socket, Upload},
-    deadline::ResponseLease,
     pool::{ConnectionPool, Endpoint, Slot},
 };
 use std::{
@@ -149,12 +148,4 @@ impl Lease {
 pub enum ResponseSlot {
     Reuse(Lease),
     Close { _lease: Lease, _upload: Option<Rc<Upload>> },
-}
-
-impl ResponseLease for ResponseSlot {
-    fn complete(self) {
-        if let Self::Reuse(lease) = self {
-            lease.recycle();
-        }
-    }
 }

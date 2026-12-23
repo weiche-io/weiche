@@ -1,8 +1,8 @@
 //! adapt worker-local transport bodies for proxy dispatch.
 use super::{
-    client::{Http2Body, ResponseSlot, TimedBody},
+    client::ResponseSlot,
     h1::Incoming,
-    h2::Receive,
+    h2::{self, Receive},
     h3,
     replay::{Buffered, Recording},
     upload::Upload,
@@ -14,6 +14,7 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Instant,
 };
 
 /// upload received from the downstream transport.
@@ -89,28 +90,81 @@ impl Body for RequestBody {
     }
 }
 
-/// downstream response with either a complete local payload or a leased upstream body.
-pub struct ResponseBody(pub(crate) ResponseKind);
+/// an absent source has already released its stream or connection.
+pub struct ResponseBody {
+    pub(crate) source: Option<ResponseKind>,
+    /// one deadline covers interim writes, delivery and any trailing upload.
+    pub(crate) deadline: Option<Instant>,
+}
 
 pub enum ResponseKind {
     /// local response with a known length.
-    Full(
-        /// buffered bytes for the response.
-        Full<Bytes>,
-    ),
-    /// one stream whose upload may still be in progress.
-    Http2(Http2Body),
-    /// HTTP/1 response with an exclusive lease.
-    Http1(
-        /// leased body with its attempt deadline.
-        TimedBody<Incoming, ResponseSlot>,
-    ),
+    Full(Full<Bytes>),
+    /// the stream already holds its lease across both directions.
+    Http2(h2::Incoming),
+    /// only a complete response can return this socket to the pool.
+    Http1(Incoming, ResponseSlot),
+}
+
+impl ResponseBody {
+    /// an empty response may never be polled by the downstream codec.
+    pub(crate) fn new(source: ResponseKind, deadline: Option<Instant>) -> Self {
+        let mut body = Self { source: Some(source), deadline };
+        if body.is_end_stream() {
+            body.complete();
+        }
+        body
+    }
+
+    fn complete(&mut self) {
+        if let Some(ResponseKind::Http1(_, ResponseSlot::Reuse(lease))) =
+            self.source.take()
+        {
+            lease.recycle();
+        }
+    }
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        let this = self.get_mut();
+        let Some(body) = &mut this.source else { return Poll::Ready(None) };
+        // timeout_at polls the write first. never yield a frame past its deadline.
+        if this.deadline.is_some_and(|end| Instant::now() >= end) {
+            this.source = None;
+            return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
+        }
+        let frame = ready!(Pin::new(&mut *body).poll_frame(cx));
+        // trailers and final DATA may be the last poll before downstream delivery.
+        match &frame {
+            Some(Err(_)) => this.source = None,
+            Some(Ok(f)) if !f.is_trailers() && !body.is_end_stream() => {}
+            _ => this.complete(),
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.source.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.source
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), Body::size_hint)
+    }
 }
 
 /// preserve I/O errors and convert only bodies with a foreign error type.
 macro_rules! forward_body {
-    ($name:ident $(.$field:tt)? as $kind:ident, $($variant:ident $(=> $convert:path)?),+) => {
-        impl Body for $name {
+    ($kind:ident, $($variant:ident $(=> $convert:path)?),+) => {
+        impl Body for $kind {
             type Data = Bytes;
             type Error = io::Error;
 
@@ -119,28 +173,28 @@ macro_rules! forward_body {
                 self: Pin<&mut Self>,
                 cx: &mut Context<'_>,
             ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-                match &mut self.get_mut()$(.$field)? {
-                    $($kind::$variant(body) => Pin::new(body).poll_frame(cx)$(.map_err($convert))?,)+
+                match self.get_mut() {
+                    $(Self::$variant(body, ..) => Pin::new(body).poll_frame(cx)$(.map_err($convert))?,)+
                 }
             }
 
             /// report whether the active body has finished.
             fn is_end_stream(&self) -> bool {
-                match &self$(.$field)? {
-                    $($kind::$variant(body) => body.is_end_stream(),)+
+                match self {
+                    $(Self::$variant(body, ..) => body.is_end_stream(),)+
                 }
             }
 
             /// preserve the active body's framing estimate.
             fn size_hint(&self) -> SizeHint {
-                match &self$(.$field)? {
-                    $($kind::$variant(body) => body.size_hint(),)+
+                match self {
+                    $(Self::$variant(body, ..) => body.size_hint(),)+
                 }
             }
         }
     };
 }
 
-forward_body!(Source as Source, Http2 => io::Error::other, Http3);
-forward_body!(RequestKind as RequestKind, Incoming, Stream, Buffered);
-forward_body!(ResponseBody.0 as ResponseKind, Full => io::Error::other, Http1, Http2);
+forward_body!(Source, Http2 => io::Error::other, Http3);
+forward_body!(RequestKind, Incoming, Stream, Buffered);
+forward_body!(ResponseKind, Full => io::Error::other, Http1, Http2 => io::Error::other);

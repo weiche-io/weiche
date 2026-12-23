@@ -122,13 +122,13 @@ pub(crate) fn prepare_response(
         if no_length {
             response.headers_mut().remove(header::CONTENT_LENGTH);
         } else if head
-            && let ResponseKind::Full(body) = &response.body().0
+            && let Some(ResponseKind::Full(body)) = &response.body().source
             && let Some(len @ 1..) = body.size_hint().exact()
         {
             response.headers_mut().insert(header::CONTENT_LENGTH, len.into());
         }
         // end the stream at the headers even when the codec has no request method.
-        response.body_mut().0 = ResponseKind::Full(Default::default());
+        response.body_mut().source = None;
     } else if version == Version::HTTP_11
         && response.headers().contains_key(header::TRAILER)
         && !response.body().is_end_stream()
