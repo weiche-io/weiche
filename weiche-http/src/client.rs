@@ -10,8 +10,9 @@ mod upstream;
 
 pub use deadline::{Deadlines, TimedBody, Timeouts};
 pub use dispatch::{Dispatch, Failure, Retry};
+pub use http1::PooledBody;
 pub use http2::Http2Lease;
-pub use pool::{Client, PooledBody};
+pub use pool::Client;
 pub use upgrade::{InvalidUpgrade, Upgrade};
 pub use upstream::Exchange;
 

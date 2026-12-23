@@ -1,25 +1,17 @@
-//! worker-local connection capacity, endpoint generations and response leases.
+//! worker-local connection capacity, endpoint generations and idle eviction.
 
 use super::{
-    super::{
-        Protocol,
-        h1::{self, Incoming},
-    },
+    super::{Protocol, h1},
     Origin, PoolConfig,
-    http1::{Connection, Lease},
+    http1::Connection,
     http2::Http2Connection,
 };
 use asyncband::event::ManualResetEvent;
-use bytes::Bytes;
-use http::Response;
-use http_body::{Body, Frame, SizeHint};
 use http_kit_h1::Limits;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
-    pin::Pin,
     rc::{Rc, Weak},
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use stellio as runtime;
@@ -334,82 +326,5 @@ impl<K> Drop for Client<K> {
     /// retire endpoint generations when the worker releases its pool.
     fn drop(&mut self) {
         self.close();
-    }
-}
-
-/// upstream body retaining capacity until framing completes.
-pub struct PooledBody {
-    /// incoming body carrying data and trailers.
-    body: Incoming,
-    /// live transport guard until EOF or error.
-    lease: Option<Lease>,
-    /// both sides agreed to keep this connection open.
-    reusable: bool,
-}
-
-impl PooledBody {
-    /// upgraded transports hand their connection lease to the tunnel.
-    pub fn upgraded(body: Incoming) -> Self {
-        Self { body, lease: None, reusable: false }
-    }
-
-    /// attach the lease and release it immediately for empty bodies.
-    pub fn attach(
-        response: Response<Incoming>,
-        lease: Lease,
-        reusable: bool,
-    ) -> Response<Self> {
-        let (head, body) = response.into_parts();
-        let mut body = Self { body, lease: Some(lease), reusable };
-        // responses to HEAD, status 204 and empty bodies may never be polled by the downstream.
-        if body.body.is_end_stream() {
-            body.complete();
-        }
-        Response::from_parts(head, body)
-    }
-
-    /// return capacity after the final data or trailer frame.
-    fn complete(&mut self) {
-        if let Some(lease) = self.lease.take()
-            && self.reusable
-        {
-            lease.recycle();
-        }
-    }
-}
-
-impl Body for PooledBody {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    /// release the response lease on completion or failure.
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let frame = Pin::new(&mut self.body).poll_frame(cx);
-        match &frame {
-            Poll::Ready(Some(Err(_))) => {
-                self.lease.take();
-            }
-            Poll::Ready(None) => self.complete(),
-            Poll::Ready(Some(Ok(frame)))
-                if frame.is_trailers() || self.body.is_end_stream() =>
-            {
-                self.complete()
-            }
-            _ => {}
-        }
-        frame
-    }
-
-    /// report whether the upstream body has finished.
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    /// forward the size estimate of the upstream response.
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
     }
 }

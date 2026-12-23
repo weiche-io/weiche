@@ -18,7 +18,7 @@ pub struct Incoming {
 }
 
 impl Socket {
-    pub fn incoming(&self, kind: BodyKind) -> Incoming {
+    pub(super) fn incoming(&self, kind: BodyKind) -> Incoming {
         let decoder = BodyDecoder::new(kind);
         let input = (!decoder.is_done()).then(|| self.input.clone());
         self.input.borrow_mut().decoder = decoder;

@@ -7,9 +7,9 @@ use super::super::{
 use super::{
     super::Protocol,
     deadline::TimedBody,
-    http1::Lease,
+    http1::{Lease, PooledBody},
     http2::Http2Lease,
-    pool::{ConnectionPool, Endpoint, PooledBody},
+    pool::{ConnectionPool, Endpoint},
     upgrade::{Tunnel, Upgrade},
 };
 use bytes::Bytes;
