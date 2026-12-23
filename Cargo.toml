@@ -2,6 +2,16 @@
 members = ["weiche", "weiche-http", "weiche-gtwapi"]
 resolver = "3"
 
+[workspace.dependencies]
+asyncband = { version = "0.8.1", features = ["event", "shutdown"] }
+bytes = "1"
+http = "1"
+quinn = { version = "0.11", default-features = false, features = [
+    "rustls-aws-lc-rs",
+] }
+rustls = "0.23.46"
+stellio = { git = "https://github.com/weiche-io/stellio.git", rev = "1e7b37f7f35c2b31b2f3914f9f3a3ca71a45dfde" }
+
 [patch.crates-io]
 # h3 0.0.9 treats empty DATA as EOF. drop once hyperium/h3#373 ships.
 h3 = { git = "https://github.com/cfal/h3.git", rev = "3c474874e5d472d6ff94e46b82f47d0bcf81b843" }

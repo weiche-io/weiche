@@ -163,7 +163,7 @@ impl Server {
                     let Some((request, respond)) = next? else { return Ok(()) };
                     idle.as_mut().set(Fuse::terminated());
                     streams.push(Self::request_http2(service, peer, request, respond).unwrap_or_else(move |error| {
-                        tracing::debug!(%peer,%error,"http/2 stream ended");
+                        tracing::debug!(%peer, %error, "http/2 stream ended");
                     }));
                 }
                 Some(()) = streams.next(), if !streams.is_empty() => {

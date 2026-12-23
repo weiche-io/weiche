@@ -12,7 +12,7 @@ pub use deadline::{Deadlines, TimedBody, Timeouts};
 pub use dispatch::{Dispatch, Failure, Retry};
 pub use http2::Http2Lease;
 pub use pool::{Client, PooledBody};
-pub use upgrade::Upgrade;
+pub use upgrade::{InvalidUpgrade, Upgrade};
 pub use upstream::Exchange;
 
 use super::{Protocol, io::Io};
@@ -43,11 +43,18 @@ impl Origin {
 
 /// limits shared by all upstream origins on one worker.
 pub struct PoolConfig {
+    /// total socket budget across all origins.
     pub max_connections: NonZeroUsize,
+    /// local ceiling on concurrent streams per HTTP/2 connection.
     pub max_streams: u32,
+    /// maximum HTTP/1 field count.
     pub max_headers: usize,
+    /// head size, output watermark and optional replay limit in bytes.
     pub max_buffer: usize,
+    /// TCP, TLS and protocol negotiation share this timeout.
     pub connect_timeout: Duration,
+    /// maximum idle age of a reusable connection.
     pub idle_timeout: Duration,
+    /// grace period for a pending HTTP/2 upload after delivery.
     pub upload_drain: Duration,
 }

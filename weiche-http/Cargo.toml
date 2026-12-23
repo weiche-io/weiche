@@ -8,23 +8,21 @@ license = "MIT"
 publish = false
 
 [dependencies]
-quinn = { version = "0.11", default-features = false, features = [
-    "rustls-aws-lc-rs",
-] }
-asyncband = { version = "0.8.1", features = ["event", "shutdown"] }
-serde = { version = "1", features = ["derive"] }
-tracing = "0.1"
-httpdate = "1"
+anyhow = "1"
+asyncband.workspace = true
+bytes.workspace = true
+futures = "0.3"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
-http-kit-h2 = "0.9"
-anyhow = "1"
-bytes = "1"
-futures = "0.3"
-http = "1"
-http-kit-h1 = { version = "0.9", default-features = false }
+http.workspace = true
 http-body = "1"
 http-body-util = "0.1"
-rustls = "0.23.46"
-stellio = { git = "https://github.com/weiche-io/stellio.git", rev = "1e7b37f7f35c2b31b2f3914f9f3a3ca71a45dfde" }
+http-kit-h1 = { version = "0.9", default-features = false }
+http-kit-h2 = "0.9"
+httpdate = "1"
+quinn.workspace = true
+rustls.workspace = true
+serde = { version = "1", features = ["derive"] }
+stellio.workspace = true
 tokio = { version = "1", features = ["macros", "sync"] }
+tracing = "0.1"

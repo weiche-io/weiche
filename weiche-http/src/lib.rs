@@ -1,13 +1,38 @@
-//! HTTP protocol execution on a single Stellio worker.
+//! worker-local HTTP execution on Stellio.
+//!
+//! give [Server] a negotiated TCP connection and a [Service]. for QUIC, pass
+//! the same service to [h3::Session]. each connection drives its streams and
+//! cancels outstanding handlers on close.
+//!
+//! use one [Client] per worker. [Client::reconcile] associates caller-defined
+//! keys with transport factories. include protocol and TLS identity in the key
+//! so a configuration change cannot recycle a socket across trust boundaries.
+//! [Client::send] performs one attempt and returns the outcome separately from
+//! the ability to replay the body. the caller chooses whether to retry.
+//!
+//! return the entire [Exchange] to the server or call [Exchange::deliver] so
+//! an early response can make progress alongside a pending request upload.
+//! dropping the exchange cancels that work. downstream completion indicates
+//! codec acceptance, which can precede the HTTP/2 driver's socket flush.
 mod batch;
+mod body;
+mod client;
 pub mod h1;
 mod h2;
-mod server;
-pub use server::{Server, Service};
 pub mod h3;
 pub mod io;
+mod replay;
+mod server;
+mod upload;
 pub mod wire;
 
+pub use body::{RequestBody, ResponseBody};
+pub use client::{
+    Client, Deadlines, Dispatch, Exchange, Failure, InvalidUpgrade, Origin, PoolConfig,
+    Retry, Timeouts, Upgrade,
+};
+use serde::{Deserialize, Serialize};
+pub use server::{Server, Service};
 use std::rc::Rc;
 
 /// per-connection events reported to an optional observer.
@@ -40,17 +65,6 @@ impl Trace {
         self.record(if bytes == 0 { Event::UpEof } else { Event::Up }, bytes);
     }
 }
-
-mod body;
-mod client;
-mod replay;
-mod upload;
-pub use body::{RequestBody, ResponseBody};
-pub use client::{
-    Client, Deadlines, Dispatch, Exchange, Failure, Origin, PoolConfig, Retry, Timeouts,
-    Upgrade,
-};
-use serde::{Deserialize, Serialize};
 
 /// supported upstream HTTP wire protocols.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,9 +1,8 @@
 //! HTTP/3 message validation and stream cancellation.
 mod fields;
 mod upload;
-use super::{Event, Trace};
 use super::{
-    RequestBody, ResponseBody, Service,
+    Event, RequestBody, ResponseBody, Service, Trace,
     wire::{continue_response, strip_hop_headers},
 };
 use bytes::Bytes;
@@ -58,11 +57,14 @@ impl Session {
                     Ok(Some(resolver)) => {
                         let peer = self.transport.remote_address();
                         requests.push(request(resolver, service, peer, &trace).unwrap_or_else(move |error| {
-                            tracing::debug!(%peer,%error,"http/3 stream ended");
+                            tracing::debug!(%peer, %error, "http/3 stream ended");
                         }));
                     }
                     Ok(None) => return,
-                    Err(error) => { tracing::debug!(%error,"http/3 connection ended"); return; }
+                    Err(error) => {
+                        tracing::debug!(%error, "http/3 connection ended");
+                        return;
+                    }
                 }
             }
         }

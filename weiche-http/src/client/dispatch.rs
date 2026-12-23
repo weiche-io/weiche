@@ -57,10 +57,15 @@ impl Retry {
 /// a transport failure after dispatch is ambiguous unless the peer explicitly refused it.
 #[derive(Debug)]
 pub enum Failure {
+    /// the selected key has no active generation.
     Unavailable,
+    /// reading the downstream body failed during framing.
     Upload(io::Error),
+    /// the original request never entered the upstream transport.
     Unsent(anyhow::Error),
+    /// the peer explicitly refused this stream without processing it.
     Rejected(anyhow::Error),
+    /// the backend may have processed the request.
     Dispatched(anyhow::Error),
 }
 
@@ -81,6 +86,8 @@ impl<K: Eq + Hash + Clone> Client<K> {
     }
 
     /// admit before touching the body. one absolute deadline covers both stages.
+    /// `replace_stale` permits one fresh dial after an idle HTTP/1 socket
+    /// rejects the first write without accepting any bytes.
     pub async fn send(
         &self,
         key: &K,

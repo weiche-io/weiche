@@ -11,6 +11,7 @@ use weiche_http::{
     io::{Io, TlsIo},
 };
 
+/// retain the full endpoint identity for future dials in this generation.
 pub fn origin(key: &EndpointKey, tcp: TcpConfig) -> Origin {
     let key = key.clone();
     Origin::new(key.address, key.protocol, move || {
