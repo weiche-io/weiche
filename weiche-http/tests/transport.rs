@@ -297,6 +297,16 @@ async fn pending_upload() -> (TcpStream, Request<RequestBody>) {
         .await
 }
 
+/// relay the same pending downstream body over an HTTP/2 stream.
+async fn pending_http2_upload() -> (TcpStream, Request<RequestBody>) {
+    let (source, request) = pending_upload().await;
+    let request = Request::post("http://localhost/")
+        .version(Version::HTTP_2)
+        .body(request.into_body())
+        .unwrap();
+    (source, request)
+}
+
 /// leave body frames under the control of a real downstream writer.
 async fn downstream_upload(head: &[u8]) -> (TcpStream, Request<RequestBody>) {
     let listener = listen();
@@ -586,7 +596,7 @@ impl Service for Stalled {
 fn cancelling_one_http2_stream_resets_its_handler_and_keeps_the_connection() {
     run(async {
         let listener = listen();
-        let client = client();
+        let client = limited_client(1, 1);
         connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
         let service = Stalled::default();
         let requests = async {
@@ -636,11 +646,7 @@ impl Service for Early {
 #[test]
 fn early_http2_reply_drains_the_upload_after_response_delivery() {
     run(async {
-        let (source, request) = pending_upload().await;
-        let request = Request::post("http://localhost/")
-            .version(Version::HTTP_2)
-            .body(request.into_body())
-            .unwrap();
+        let (source, request) = pending_http2_upload().await;
         let listener = listen();
         let client = client();
         connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
@@ -680,13 +686,47 @@ fn early_http2_reply_drains_the_upload_after_response_delivery() {
 }
 
 #[test]
+fn cancelling_a_draining_http2_upload_releases_the_only_stream() {
+    run(async {
+        let (_source, request) = pending_http2_upload().await;
+        let listener = listen();
+        let client = limited_client(1, 1);
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let service = Early(send);
+        let requests = async {
+            let dispatch = client.dispatch(request, None, false);
+            let (result, _) = client.send(&(), dispatch, budget(), false).await;
+            let delivered = tokio::sync::Notify::new();
+            let reply = result.unwrap().deliver(
+                || delivered.notify_one(),
+                async |reply| {
+                    reply.into_body().collect().await?;
+                    Ok(())
+                },
+            );
+            // discard the exchange while only the pending upload holds the stream.
+            tokio::select! {
+                _ = delivered.notified() => {}
+                _ = reply => panic!("upload ended before its source was ready"),
+            }
+            // the peer must observe cancellation and the same socket must be reusable.
+            assert!(receive.recv().await.unwrap().collect().await.is_err());
+            let next = post(&client, Protocol::Http2, Bytes::new());
+            let (result, _) = client.send(&(), next, budget(), false).await;
+            assert_eq!(collect(result.unwrap()).await, "accepted");
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &service) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+#[test]
 fn retired_http2_connection_drains_the_last_upload_before_replacement() {
     run(async {
-        let (source, request) = pending_upload().await;
-        let request = Request::post("http://localhost/")
-            .version(Version::HTTP_2)
-            .body(request.into_body())
-            .unwrap();
+        let (source, request) = pending_http2_upload().await;
         let old = listen();
         let new = listen();
         let client = limited_client(1, 1);
@@ -758,11 +798,7 @@ impl Service for Refuse {
 #[test]
 fn http2_preserves_a_complete_reply_when_the_peer_stops_the_upload() {
     run(async {
-        let (_source, request) = pending_upload().await;
-        let request = Request::post("http://localhost/")
-            .version(Version::HTTP_2)
-            .body(request.into_body())
-            .unwrap();
+        let (_source, request) = pending_http2_upload().await;
         let listener = listen();
         let client = client();
         connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
@@ -841,11 +877,7 @@ fn http2_no_error_after_partial_data_fails_the_body() {
 fn incomplete_reply(partial: bool) {
     run(async {
         let consumed = tokio::sync::Notify::new();
-        let (_source, request) = pending_upload().await;
-        let request = Request::post("http://localhost/")
-            .version(Version::HTTP_2)
-            .body(request.into_body())
-            .unwrap();
+        let (_source, request) = pending_http2_upload().await;
         let listener = listen();
         let client = client();
         connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
