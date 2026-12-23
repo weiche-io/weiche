@@ -1,36 +1,27 @@
 //! serve Prometheus scrapes over a dual-stack HTTP/1.1 listener.
-use super::super::{
-    affinity, log,
-    proxy::{Alarm, PlainIo},
-};
+use super::super::{affinity, log};
 use anyhow::Context as _;
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode, header};
+use futures::{StreamExt, stream};
+use http::{Method, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::{
-    body::{Body as _, Incoming},
-    rt::{Read, ReadBuf, ReadBufCursor, Write},
-    server::conn::http1,
-    service::service_fn,
-};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    cell::RefCell,
-    convert::Infallible,
     env::{self, VarError},
-    future::{Future, poll_fn, ready},
-    io::{self, IoSlice},
+    io,
     mem::DropGuard,
     net::SocketAddr,
-    pin::{Pin, pin},
-    rc::Rc,
     sync::mpsc,
-    task::{Context, Poll, ready},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-use stellio::{Runtime, net::TcpListener, spawn, time::sleep};
+use stellio::{
+    Runtime,
+    net::TcpListener,
+    time::{sleep, timeout},
+};
 use tokio::sync::oneshot;
+use weiche_http::{h1, io::Io};
 
 /// Prometheus text exposition content type.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -79,7 +70,7 @@ pub fn start(
                     affinity::pin(cpu)?;
                 }
                 // an unavailable io_uring driver disables the optional exporter.
-                // metrics uses readiness only. reserve the minimum relay budget so
+                // metrics needs no relays. reserve the minimum relay budget so
                 // its idle ring cannot consume the gateway's locked descriptor pages.
                 let io = match Runtime::with_capacity(1) {
                     Ok(io) => io,
@@ -138,126 +129,28 @@ pub fn start(
 
 /// accept scrapes on Stellio and reuse the proxy's plain HTTP transport.
 async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
-    let render = Rc::new(render);
-    loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => PlainIo::new(stream),
-            Err(error) => {
-                log!(warn, "metrics accept failed", error = error.to_string());
-                sleep(ACCEPT_RETRY).await;
-                continue;
+    let connections = stream::unfold(listener, |listener| async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => return Some((Io::plain(stream), listener)),
+                Err(error) => {
+                    log!(warn, "metrics accept failed", error = error.to_string());
+                    sleep(ACCEPT_RETRY).await;
+                }
             }
-        };
-        spawn(serve_connection(stream, render.clone())).detach();
-    }
-}
-
-/// track reads on the metrics socket until hyper parses a request header.
-struct ScrapeIo<'a> {
-    stream: PlainIo,
-    reads: &'a RefCell<ReadState>,
-}
-
-struct ReadState {
-    header: HeaderRead,
-    /// last bytes received, including any pipelined bytes read with a header.
-    tail: [u8; 3],
-}
-
-/// distinguish an idle keep-alive read from an in-flight header or response.
-enum HeaderRead {
-    Idle,
-    Reading(Alarm),
-    Responding { bodyless: bool },
-}
-
-impl Read for ScrapeIo<'_> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        // safety: plain reads only initialize bytes in the cursor's unfilled region.
-        let mut read = ReadBuf::uninit(unsafe { buf.as_mut() });
-        ready!(Pin::new(&mut self.stream).poll_read(cx, read.unfilled()))?;
-        let received = read.filled();
-        let mut reads = self.reads.borrow_mut();
-        let tail_len = reads.tail.len();
-        let end = &received[received.len().saturating_sub(tail_len)..];
-        reads.tail.rotate_left(end.len());
-        reads.tail[tail_len - end.len()..].copy_from_slice(end);
-        // idle keep-alive reads wait for input before starting another deadline.
-        if !received.is_empty() && matches!(reads.header, HeaderRead::Idle) {
-            reads.header =
-                HeaderRead::Reading(Alarm::at(Instant::now() + HEADER_READ_TIMEOUT));
         }
-        let len = received.len();
-        // safety: the inner read initialized exactly the prefix reported by `filled`.
-        unsafe { buf.advance(len) };
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl Write for ScrapeIo<'_> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
-        let mut reads = self.reads.borrow_mut();
-        if let HeaderRead::Responding { bodyless } = reads.header {
-            // after a bodyless request, bytes beyond the last header terminator
-            // can already be buffered in hyper as part of the next request.
-            let partial_header =
-                bodyless && reads.tail != *b"\n\r\n" && !reads.tail.ends_with(b"\n\n");
-            reads.header = if partial_header {
-                HeaderRead::Reading(Alarm::at(Instant::now() + HEADER_READ_TIMEOUT))
-            } else {
-                HeaderRead::Idle
-            };
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
-/// serve one HTTP/1.1 connection and cancel reads that stall mid-header.
-async fn serve_connection(stream: PlainIo, render: Rc<impl Fn() -> String>) {
-    // require the first request to arrive promptly on a newly accepted socket.
-    let reads = RefCell::new(ReadState {
-        header: HeaderRead::Reading(Alarm::at(Instant::now() + HEADER_READ_TIMEOUT)),
-        tail: [0; 3],
     });
-    let io = ScrapeIo { stream, reads: &reads };
-    let service = service_fn(|req: Request<Incoming>| {
-        reads.borrow_mut().header =
-            HeaderRead::Responding { bodyless: req.body().is_end_stream() };
+    connections
+        .for_each_concurrent(None, |stream| async {
+            let _ = serve_connection(stream, &render).await;
+        })
+        .await;
+}
+
+/// bound the first request and each subsequent header, excluding idle time.
+async fn serve_connection(io: Io, render: &impl Fn() -> String) -> anyhow::Result<()> {
+    let mut socket = h1::Socket::new(io, Default::default());
+    while let Some((info, req)) = timeout(HEADER_READ_TIMEOUT, socket.request()).await?? {
         let response = match (req.method(), req.uri().path()) {
             (&Method::GET | &Method::HEAD, "/metrics") => {
                 let body = if req.method() == Method::HEAD {
@@ -278,23 +171,10 @@ async fn serve_connection(stream: PlainIo, render: Rc<impl Fn() -> String>) {
                 .body(Full::new(Bytes::new())),
         }
         .expect("valid metrics response");
-        ready(Ok::<_, Infallible>(response))
-    });
-    // hyper's header timeout also runs while a keep-alive socket is idle.
-    let mut connection = pin!(
-        http1::Builder::new()
-            .header_read_timeout(None)
-            .serve_connection(io, service)
-    );
-    poll_fn(|cx| {
-        if connection.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(());
+        if !socket.respond(&info, response, false).await? || !socket.prefetch().await? {
+            break;
         }
-        if let HeaderRead::Reading(timer) = &mut reads.borrow_mut().header {
-            ready!(Pin::new(timer).poll(cx));
-            return Poll::Ready(());
-        }
-        Poll::Pending
-    })
-    .await;
+    }
+    timeout(HEADER_READ_TIMEOUT, socket.close()).await??;
+    Ok(())
 }

@@ -8,6 +8,7 @@ ENV CPATH=/bpf-include
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY weiche/Cargo.toml ./weiche/
+COPY weiche-http ./weiche-http
 COPY weiche-gtwapi ./weiche-gtwapi
 RUN mkdir -p weiche/src \
     && printf 'fn main() {}\n' > weiche/src/main.rs \

@@ -1,0 +1,130 @@
+//! validate HTTP/1 upgrade negotiation and relay the switched protocol locally.
+use super::{
+    super::{Protocol, h1::Socket, wire::header_tokens},
+    http1::Lease,
+};
+use http::{HeaderMap, HeaderValue, Request, Response, Version, header};
+
+/// malformed offer or unsupported upstream protocol.
+#[derive(Debug)]
+pub struct InvalidUpgrade;
+
+/// protocols offered by the downstream client.
+pub struct Upgrade {
+    /// validated protocol list as received on the wire.
+    protocols: Vec<HeaderValue>,
+}
+
+/// check the connection tokens and the protocol-name[/version] grammar.
+fn protocols(headers: &HeaderMap) -> Option<Vec<HeaderValue>> {
+    let connection = header_tokens(headers, header::CONNECTION)
+        .any(|s| s.eq_ignore_ascii_case("upgrade"));
+    let values: Vec<_> = headers.get_all(header::UPGRADE).iter().cloned().collect();
+    if !connection || values.is_empty() {
+        return None;
+    }
+    for value in &values {
+        for protocol in value.to_str().ok()?.split(',') {
+            let mut parts = protocol.trim().split('/');
+            let token = |s: &str| header::HeaderName::from_bytes(s.as_bytes()).is_ok();
+            if !parts.next().is_some_and(token)
+                || parts.next().is_some_and(|s| !token(s))
+                || parts.next().is_some()
+            {
+                return None;
+            }
+        }
+    }
+    Some(values)
+}
+
+impl Upgrade {
+    /// capture a valid client offer before the request extensions reach the upstream.
+    pub fn request<B>(
+        request: &Request<B>,
+        protocol: Protocol,
+    ) -> Result<Option<Self>, InvalidUpgrade> {
+        if !request.headers().contains_key(header::UPGRADE) {
+            return Ok(None);
+        }
+        if protocol != Protocol::Http1 || request.version() != Version::HTTP_11 {
+            return Err(InvalidUpgrade);
+        }
+        let protocols = protocols(request.headers()).ok_or(InvalidUpgrade)?;
+        Ok(Some(Self { protocols }))
+    }
+
+    /// restore only the handshake fields after stripping hop-by-hop headers.
+    pub fn restore(&self, headers: &mut HeaderMap) {
+        restore(headers, &self.protocols);
+    }
+
+    /// the 101 response may switch only to protocols offered by the downstream client.
+    pub(super) fn accept<B>(
+        self,
+        response: &Response<B>,
+        lease: Lease,
+    ) -> anyhow::Result<Tunnel> {
+        let selected = protocols(response.headers())
+            .ok_or_else(|| anyhow::anyhow!("invalid backend upgrade response"))?;
+        for p in selected.iter().flat_map(tokens) {
+            anyhow::ensure!(
+                self.protocols
+                    .iter()
+                    .flat_map(tokens)
+                    .any(|offer| same_protocol(offer, p)),
+                "backend selected an unoffered protocol"
+            );
+        }
+        Ok(Tunnel { protocols: selected, lease })
+    }
+}
+
+/// protocol names ignore case while protocol versions are opaque tokens.
+fn same_protocol(offer: &str, selected: &str) -> bool {
+    let (offered_name, offered_version) = offer.split_once('/').unwrap_or((offer, ""));
+    let (name, version) = selected.split_once('/').unwrap_or((selected, ""));
+    offered_name.eq_ignore_ascii_case(name) && offered_version == version
+}
+
+/// split a previously validated list into offered or selected protocols.
+fn tokens(value: &HeaderValue) -> impl Iterator<Item = &str> {
+    value
+        .to_str()
+        .expect("validated upgrade token")
+        .split(',')
+        .map(str::trim)
+}
+
+/// install a canonical Connection header and the original protocol list.
+fn restore(headers: &mut HeaderMap, protocols: &[HeaderValue]) {
+    let connection =
+        if headers.contains_key(header::TE) { "upgrade, TE" } else { "upgrade" };
+    headers.insert(header::CONNECTION, HeaderValue::from_static(connection));
+    headers.remove(header::UPGRADE);
+    for value in protocols {
+        headers.append(header::UPGRADE, value.clone());
+    }
+}
+
+/// pending bidirectional tunnel holding the dedicated upstream connection slot.
+pub struct Tunnel {
+    /// protocols confirmed by the upstream.
+    protocols: Vec<HeaderValue>,
+    /// keep the socket and capacity alive until the tunnel closes.
+    lease: Lease,
+}
+
+impl Tunnel {
+    /// preserve the selected protocol on the switching response.
+    pub fn restore(&self, headers: &mut HeaderMap) {
+        restore(headers, &self.protocols);
+    }
+
+    /// preserve both codecs' read-ahead and close each direction independently.
+    pub async fn relay(mut self, down: &mut Socket) -> anyhow::Result<()> {
+        let up = self.lease.socket();
+        futures::try_join!(down.forward(up), up.forward(down))?;
+        Ok(())
+    }
+}

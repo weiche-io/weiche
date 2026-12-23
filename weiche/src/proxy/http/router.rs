@@ -1,15 +1,9 @@
 //! select HTTP routes by hostname, path, method, headers and query parameters.
-use super::super::{
-    super::ir::{
-        Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Retry, Route,
-        RouteAction, ValueMatch, hostname_matches, weighted_by,
-    },
-    admission::Cluster,
-    up::Deadlines,
-};
-use super::cors;
+use super::super::{admission::Cluster, hostname_matches, net::route::weighted_by};
+use super::{cors, filter::Filters};
 use ::http::{HeaderMap, Request, Uri};
 use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
     borrow::Cow,
     cell::OnceCell,
@@ -19,13 +13,110 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use weiche_http::{Deadlines, Timeouts};
 
-/// compiled route owned by one worker.
-pub struct WorkerRoute {
-    /// predicates with precompiled regular expressions.
-    pub http: Http<Regex>,
-    /// resolved targets and filters for this match.
-    pub action: RouteAction<Rc<Cluster>>,
+/// action selected after a route matches.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Action {
+    /// weighted backend references, including the share of unresolved targets.
+    pub backends: Vec<Backend>,
+    /// filters applied to every weighted backend.
+    pub filters: Arc<Filters>,
+    /// route deadlines override the default header timeout.
+    pub timeouts: Timeouts,
+    /// optional HTTP retry policy shared by matches of the same rule.
+    pub retry: Option<Arc<Retry>>,
+}
+
+/// backend-specific filters travel with the selected weighted reference.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backend {
+    /// share of matching requests directed to this reference.
+    pub weight: u32,
+    /// invalid references retain their configured share of requests.
+    pub cluster: Option<usize>,
+    /// transformations scoped to this backend reference.
+    pub filters: Arc<Filters>,
+    /// namespace-qualified Service name for access logs.
+    pub service_name: Option<Arc<str>>,
+}
+
+/// retry budget and backend responses explicitly declared retryable by the route.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retry {
+    /// maximum additional attempts after the initial request.
+    pub attempts: u64,
+    /// only these upstream status codes authorize another attempt.
+    pub codes: Vec<u16>,
+    /// fixed interval between the end of an attempt and the next dispatch.
+    pub backoff: Duration,
+}
+
+/// the proxy prepares each expression once while decoding the Gateway.
+#[derive(Debug)]
+pub struct Pattern(pub Regex);
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+impl Eq for Pattern {}
+
+impl Serialize for Pattern {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Pattern {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Regex::new(&String::deserialize(deserializer)?)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+/// match the HTTP path or the service and method of a gRPC request.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathMatch {
+    Grpc(GrpcMethod),
+    RegularExpression(Pattern),
+    Literal { path: String, exact: bool },
+}
+
+/// predicate on one header, query value or gRPC method component.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueMatch {
+    Exact(String),
+    RegularExpression(Pattern),
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrpcMethod {
+    pub service: Option<ValueMatch>,
+    pub method: Option<ValueMatch>,
+}
+
+/// all predicates on this alternative must hold.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Http {
+    pub path: PathMatch,
+    pub method: Option<String>,
+    pub headers: Vec<(String, ValueMatch)>,
+    pub query_params: Vec<(String, ValueMatch)>,
+}
+
+impl Default for Http {
+    /// match every path on the listener.
+    fn default() -> Self {
+        Self {
+            path: PathMatch::Literal { path: "/".into(), exact: false },
+            method: None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+        }
+    }
 }
 
 /// routing decisions retained across asynchronous admission and forwarding.
@@ -57,63 +148,19 @@ pub struct SelectedBackend {
 /// decoded first values, borrowing from the URI when no unescaping is necessary.
 type Query<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
 
-/// compile named predicates once when installing a snapshot.
-fn compile_values(
-    values: Vec<(String, ValueMatch<String>)>,
-) -> Result<Vec<(String, ValueMatch<Regex>)>, regex::Error> {
-    values
-        .into_iter()
-        .map(|(name, value)| Ok((name, value.compile()?)))
-        .collect()
-}
-
-impl ValueMatch<String> {
-    /// compile regular expressions once when installing a snapshot.
-    fn compile(self) -> Result<ValueMatch<Regex>, regex::Error> {
-        Ok(match self {
-            Self::Exact(value) => ValueMatch::Exact(value),
-            Self::RegularExpression { regex } => {
-                ValueMatch::RegularExpression { regex: Regex::new(&regex)? }
-            }
-        })
-    }
-}
-
-impl ValueMatch<Regex> {
+impl ValueMatch {
     /// compare literal bytes or search a UTF-8 value with a compiled regex.
     fn matches(&self, bytes: &[u8]) -> bool {
         match self {
             Self::Exact(value) => bytes == value.as_bytes(),
-            Self::RegularExpression { regex } => {
+            Self::RegularExpression(Pattern(regex)) => {
                 std::str::from_utf8(bytes).is_ok_and(|s| regex.is_match(s))
             }
         }
     }
 }
 
-impl Http<Regex> {
-    /// prepare the worker representation without changing the serialized snapshot.
-    fn compile(http: Http) -> Result<Self, regex::Error> {
-        let path = match http.path {
-            PathMatch::Grpc { grpc } => PathMatch::Grpc {
-                grpc: GrpcMethod {
-                    service: grpc.service.map(ValueMatch::compile).transpose()?,
-                    method: grpc.method.map(ValueMatch::compile).transpose()?,
-                },
-            },
-            PathMatch::Literal { path, exact } => PathMatch::Literal { path, exact },
-            PathMatch::RegularExpression { regex } => {
-                PathMatch::RegularExpression { regex: Regex::new(&regex)? }
-            }
-        };
-        Ok(Self {
-            path,
-            method: http.method,
-            headers: compile_values(http.headers)?,
-            query_params: compile_values(http.query_params)?,
-        })
-    }
-
+impl Http {
     /// evaluate predicates against the original URI, decoding query pairs on first use.
     fn matches<'a>(
         &self,
@@ -123,7 +170,7 @@ impl Http<Regex> {
     ) -> bool {
         let path = uri.path();
         let path_matches = match &self.path {
-            PathMatch::Grpc { grpc } => path
+            PathMatch::Grpc(grpc) => path
                 .strip_prefix('/')
                 .and_then(|p| p.split_once('/'))
                 .is_some_and(|(service, method)| {
@@ -139,7 +186,7 @@ impl Http<Regex> {
                             .as_ref()
                             .is_none_or(|v| v.matches(method.as_bytes()))
                 }),
-            PathMatch::RegularExpression { regex } => regex.is_match(path),
+            PathMatch::RegularExpression(Pattern(regex)) => regex.is_match(path),
             PathMatch::Literal { path: pattern, exact } => {
                 path == pattern
                     || (!exact
@@ -178,7 +225,7 @@ impl Http<Regex> {
     /// rank native gRPC components or HTTP paths before counting metadata predicates.
     fn rank(&self) -> (u8, usize, bool, usize, usize) {
         let (kind, length) = match &self.path {
-            PathMatch::Grpc { grpc } => {
+            PathMatch::Grpc(grpc) => {
                 let kind = match (&grpc.service, &grpc.method) {
                     (Some(ValueMatch::Exact(_)), Some(ValueMatch::Exact(_))) => 4,
                     (Some(ValueMatch::Exact(_)), None) => 3,
@@ -190,13 +237,14 @@ impl Http<Regex> {
             }
             PathMatch::Literal { exact: true, .. } => (2, 0),
             PathMatch::Literal { path, exact: false } => (1, path.len()),
-            PathMatch::RegularExpression { .. } => (0, 0),
+            PathMatch::RegularExpression(_) => (0, 0),
         };
         (kind, length, self.method.is_some(), self.headers.len(), self.query_params.len())
     }
 }
 
 /// hostname index shared by listener selection and route matching.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hosts<T> {
     /// exact hostnames match first.
     exact: BTreeMap<String, T>,
@@ -206,29 +254,46 @@ pub struct Hosts<T> {
     fallback: Option<T>,
 }
 
-impl<T> FromIterator<(String, T)> for Hosts<T> {
-    /// index exact, wildcard and fallback hostnames in selection order.
-    fn from_iter<I: IntoIterator<Item = (String, T)>>(entries: I) -> Self {
-        let mut hosts = Self {
-            exact: BTreeMap::new(),
-            wildcard: Vec::new(),
-            fallback: None,
-        };
-        for (hostname, value) in entries {
-            if hostname.is_empty() {
-                hosts.fallback = Some(value);
-            } else if hostname.starts_with("*.") {
-                hosts.wildcard.push((hostname, value));
-            } else {
-                hosts.exact.insert(hostname, value);
-            }
+impl<T: Default> Hosts<T> {
+    /// reserve the listener or route hostname even when its rule list is empty.
+    pub fn entry(&mut self, name: &str) -> &mut T {
+        if name.is_empty() {
+            return self.fallback.get_or_insert_default();
         }
-        hosts.wildcard.sort_by_key(|(h, _)| Reverse(h.len()));
-        hosts
+        if !name.starts_with("*.") {
+            return self.exact.entry(name.to_owned()).or_default();
+        }
+        let index = self
+            .wildcard
+            .binary_search_by(|(pattern, _)| {
+                (Reverse(pattern.len()), pattern.as_str())
+                    .cmp(&(Reverse(name.len()), name))
+            })
+            .unwrap_or_else(|i| {
+                self.wildcard.insert(i, (name.to_owned(), T::default()));
+                i
+            });
+        &mut self.wildcard[index].1
     }
 }
 
 impl<T> Hosts<T> {
+    /// listener identity excludes the routes attached to each hostname.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.exact
+            .keys()
+            .map(String::as_str)
+            .chain(self.wildcard.iter().map(|(name, _)| name.as_str()))
+            .chain(self.fallback.iter().map(|_| ""))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.exact
+            .values_mut()
+            .chain(self.wildcard.iter_mut().map(|(_, value)| value))
+            .chain(self.fallback.iter_mut())
+    }
+
     /// enumerate matching hostnames from most to least specific.
     pub fn matching<'a>(
         &'a self,
@@ -248,67 +313,37 @@ impl<T> Hosts<T> {
     }
 }
 
-/// independent routing tables for HTTP and native gRPC on one listener.
+/// one listener's ordered match indices reference a single copy of each rule.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Router {
-    /// ordinary HTTP routes, including gRPC traffic on HTTP-only hosts.
-    http: Hosts<Vec<WorkerRoute>>,
-    /// gRPC routes ranked independently of HTTP path matches.
-    grpc: Hosts<Vec<WorkerRoute>>,
+    http: Hosts<Vec<usize>>,
+    grpc: Hosts<Vec<usize>>,
+    matches: Vec<(Http, usize)>,
+    actions: Vec<Action>,
 }
 
 impl Router {
-    /// preserve creation time, namespace/name, rule and match order on ties.
-    pub fn compile<'a>(
-        routes: impl IntoIterator<Item = &'a Route>,
-        mut resolve: impl FnMut(&Arc<ClusterSpec>) -> Rc<Cluster>,
-    ) -> Result<Self, regex::Error> {
-        let mut http = BTreeMap::<_, Vec<_>>::new();
-        let mut grpc = BTreeMap::<_, Vec<_>>::new();
-        for route in routes {
-            let hosts = if matches!(route.http.path, PathMatch::Grpc { .. }) {
-                &mut grpc
-            } else {
-                &mut http
-            };
-            let hostname = route.host.as_ref().map_or(&route.hostname, |h| &h.route);
-            hosts
-                .entry(hostname.to_ascii_lowercase())
-                .or_default()
-                .push(WorkerRoute {
-                    http: Http::compile(route.http.clone())?,
-                    action: RouteAction {
-                        filters: route.action.filters.clone(),
-                        timeouts: route.action.timeouts,
-                        retry: route.action.retry.clone(),
-                        backends: route
-                            .action
-                            .backends
-                            .iter()
-                            .map(|b| Backend {
-                                weight: b.weight,
-                                service_name: b.service_name.clone(),
-                                filters: b.filters.clone(),
-                                cluster: b
-                                    .cluster
-                                    .as_ref()
-                                    .map(&mut resolve)
-                                    .map_err(|e| *e),
-                            })
-                            .collect(),
-                    },
-                });
-        }
-        let ranked = |buckets: BTreeMap<_, Vec<WorkerRoute>>| {
-            buckets
-                .into_iter()
-                .map(|(hostname, mut routes)| {
-                    // stable sorting preserves compiler-established tie order.
-                    routes.sort_by_key(|route| Reverse(route.http.rank()));
-                    (hostname, routes)
-                })
-                .collect()
+    /// each hostname shares both the predicates and their forwarding action.
+    pub fn add(&mut self, hosts: &[String], matches: Vec<Http>, action: Action) {
+        let start = self.matches.len();
+        let table = if matches!(matches[0].path, PathMatch::Grpc(_)) {
+            &mut self.grpc
+        } else {
+            &mut self.http
         };
-        Ok(Self { http: ranked(http), grpc: ranked(grpc) })
+        let index = self.actions.len();
+        self.actions.push(action);
+        self.matches.extend(matches.into_iter().map(|m| (m, index)));
+        for host in hosts {
+            table.entry(host).extend(start..self.matches.len());
+        }
+    }
+
+    /// stable sorting preserves creation time, namespace/name, rule and match order on ties.
+    pub fn rank(&mut self) {
+        for entries in self.http.values_mut().chain(self.grpc.values_mut()) {
+            entries.sort_by_key(|&index| Reverse(self.matches[index].0.rank()));
+        }
     }
 
     /// select a route and backend, allowing its CORS policy to handle a preflight
@@ -319,7 +354,7 @@ impl Router {
         request: &Request<B>,
         grpc: bool,
         start: Instant,
-        header_timeout: Duration,
+        clusters: &[Rc<Cluster>],
     ) -> Option<Selection> {
         let method = request.method();
         let headers = request.headers();
@@ -332,40 +367,40 @@ impl Router {
             &self.http
         };
         let mut routes = table.matching(hostname).flat_map(|(_, routes)| routes);
-        let (route, backend) = routes.find_map(|route| {
-            let action = &route.action;
-            let expected = route.http.method.as_deref();
+        let (http, action, backend) = routes.find_map(|&index| {
+            let (http, action) = &self.matches[index];
+            let expected = http.method.as_deref();
             let direct = expected.is_none_or(|m| m == method.as_str());
             if (!direct && requested != expected)
-                || !route.http.matches(request.uri(), headers, &query)
+                || !http.matches(request.uri(), headers, &query)
             {
                 return None;
             }
+            let action = &self.actions[*action];
             let backend = weighted_by(&action.backends, |b| b.weight);
             (direct
                 || action.filters.cors.is_some()
                 || backend.is_some_and(|b| b.filters.cors.is_some()))
-            .then_some((route, backend))
+            .then_some((http, action, backend))
         })?;
-        let action = &route.action;
         let cors = backend
             .and_then(|b| b.filters.cors.as_ref())
             .or(action.filters.cors.as_ref())
             .map(|policy| cors::Decision::new(policy, method, headers));
         let backend = backend.and_then(|b| {
             Some(SelectedBackend {
-                cluster: b.cluster.as_ref().ok()?.clone(),
+                cluster: clusters[b.cluster?].clone(),
                 filters: b.filters.clone(),
                 service_name: b.service_name.clone(),
             })
         });
         Some(Selection {
-            grpc: matches!(route.http.path, PathMatch::Grpc { .. }),
+            grpc: matches!(http.path, PathMatch::Grpc(_)),
             rule: action.filters.clone(),
             backend,
             cors,
             retry: action.retry.clone(),
-            budget: Deadlines::new(start, action.timeouts, header_timeout),
+            budget: Deadlines::new(start, action.timeouts),
         })
     }
 }

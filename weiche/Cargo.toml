@@ -1,6 +1,6 @@
 [package]
 name = "weiche"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A Kubernetes networking gateway"
@@ -8,26 +8,17 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-bytes = "1"
+asyncband.workspace = true
+bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-queue = "0.3"
 fastrand = "2"
 form_urlencoded = "1.2.2"
 futures = "0.3"
-h2 = "0.4"
-h3 = "0.0.9"
-h3-quinn = "0.0.12"
-quinn = { version = "0.11", default-features = false, features = [
-    "rustls-aws-lc-rs",
-] }
-http = "1"
+quinn.workspace = true
+http.workspace = true
 http-serde-ext = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
-hyper-util = { version = "0.1", default-features = false, features = [
-    "server-auto",
-    "tokio",
-] }
 insomnilog = "0.3"
 k8s-openapi = { version = "0.29", features = ["v1_37"] }
 kube = { version = "5", default-features = false, features = [
@@ -39,19 +30,24 @@ kube = { version = "5", default-features = false, features = [
 kube-lease-manager = "0.13"
 libc = "0.2"
 mimalloc = "0.1.52"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 regex = "1.13.1"
 ring = "0.17"
 rmp-serde = "1"
-rustls = "0.23.46"
+rustls.workspace = true
 rustls-native-certs = "0.8"
 rustls-webpki = "0.103.16"
 send_wrapper = "0.6"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
-stellio = { git = "https://github.com/weiche-io/stellio.git", rev = "7ae1034ccc31161218fd028931b010d29151a58f" }
+stellio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "aws_lc_rs",
+] }
 tokio = { version = "1", features = [
     "macros",
+    "net",
     "rt",
     "io-util",
     "signal",
@@ -61,3 +57,4 @@ tokio = { version = "1", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 weiche-gtwapi = { version = "=1.7.0", path = "../weiche-gtwapi" }
+weiche-http = { path = "../weiche-http" }

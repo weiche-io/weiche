@@ -6,6 +6,8 @@ nginx:
   service: {type: ClusterIP}
   config:
     workerProcesses: 2
+    # count both sides of the proxy, including upstreams for multiplexed clients.
+    workerConnections: 4096
     logging:
       accessLog: {disable: true}
     metrics: {disable: true}

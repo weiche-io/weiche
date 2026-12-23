@@ -1,19 +1,23 @@
 //! reconcile all listeners on the worker's Stellio runtime.
 use super::super::{log, traffic};
 use super::{
-    super::{
-        ir::{
-            Binding, GatewaySnapshot, Listener, PublishedSnapshot, Revision, ServerTls,
-            StreamListener, StreamRoute, TlsSocket, Transport,
-        },
-        metrics::WorkerMetrics,
-    },
+    super::metrics::WorkerMetrics,
     admission::Admission,
-    config::{Reader, RuntimeConfig},
-    http::{ProxyService, server::Server},
-    net::{ListenerGroup, WorkerStatus, quic, tcp, udp},
-    stopped,
+    config::{GatewaySnapshot, PublishedSnapshot, Reader, Revision, RuntimeConfig},
+    http::{
+        ProxyService,
+        server::{Binding, Listener, Server},
+    },
+    net::{
+        ListenerGroup,
+        datagram::Input,
+        quic,
+        route::{StreamListener, StreamRoute, TlsSocket, Transport},
+        tcp, udp,
+    },
+    tls::ServerTls,
 };
+use asyncband::shutdown::ShutdownWatch;
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use std::{
     cell::Cell,
@@ -26,8 +30,10 @@ use std::{
 use stellio::time::sleep;
 use tokio::sync::watch;
 
-/// accept or datagram loop driven on the worker that owns its socket.
-pub type Task = LocalBoxFuture<'static, io::Result<()>>;
+/// established connections can outlive the socket that accepted them.
+pub type Drain = LocalBoxFuture<'static, ()>;
+/// report the bind result before waiting for any remaining connections.
+pub type Task = LocalBoxFuture<'static, (io::Result<()>, Option<Drain>)>;
 
 /// identity and reloadable certificate table of a bound HTTP socket.
 pub struct HttpListener {
@@ -40,7 +46,7 @@ pub struct HttpListener {
 impl HttpListener {
     /// reload certificates in place if the existing binding can serve this listener.
     fn reload(&self, listener: &Listener) -> bool {
-        if listener.binding() != *self.binding {
+        if listener.binding != *self.binding {
             return false;
         }
         let certs = listener.tls.as_slice();
@@ -51,7 +57,7 @@ impl HttpListener {
     }
 }
 
-/// resources shared by listener tasks on one Stellio runtime.
+/// the reconciliation loop owns the worker and lends resources at bind time.
 pub struct Worker {
     /// index in the reuseport group and worker status table.
     pub id: usize,
@@ -64,7 +70,77 @@ pub struct Worker {
     /// datagram reservations and status reports for the group.
     pub group: Arc<ListenerGroup>,
     /// worker-local HTTP service shared by TCP and QUIC listeners.
-    pub server: Server,
+    pub server: Rc<Server>,
+}
+
+/// an address can host several protocols and be rebound before its old task exits.
+#[derive(Clone, Copy)]
+enum Key {
+    Http(SocketAddr),
+    Quic(SocketAddr),
+    Tls(SocketAddr),
+    Stream((Transport, SocketAddr)),
+}
+
+impl Key {
+    /// a datagram slot may still belong to a draining reader.
+    fn warn(self, error: io::Error) {
+        if matches!(self, Self::Quic(_) | Self::Stream(_))
+            && error.kind() == io::ErrorKind::WouldBlock
+        {
+            return;
+        }
+        match self {
+            Self::Http(address) => log!(
+                warn,
+                "listener failed",
+                address = address.to_string(),
+                error = error.to_string()
+            ),
+            Self::Quic(address) => log!(
+                warn,
+                "http/3 listener failed",
+                address = address.to_string(),
+                error = error.to_string()
+            ),
+            Self::Tls(address) => log!(
+                warn,
+                "tls listener failed",
+                address = address.to_string(),
+                error = error.to_string()
+            ),
+            Self::Stream((transport, address)) => log!(
+                warn,
+                "transport listener failed",
+                address = address.to_string(),
+                transport = format!("{transport:?}"),
+                error = error.to_string()
+            ),
+        }
+    }
+}
+
+/// the worker takes the remaining connections even when this bind has been retired.
+struct Exit {
+    key: Key,
+    id: u64,
+    result: io::Result<()>,
+    drain: Option<Drain>,
+}
+
+/// a successful bind gets a new identity even when retrying the same revision.
+struct Active<L> {
+    handle: L,
+    id: u64,
+}
+
+type Bindings<K, L> = BTreeMap<K, Active<L>>;
+
+/// accept loops report directly to the worker, including after replacement.
+#[derive(Default)]
+struct Acceptors {
+    next_id: u64,
+    exits: FuturesUnordered<LocalBoxFuture<'static, Exit>>,
 }
 
 /// active bindings and their serving tasks on one worker.
@@ -73,47 +149,32 @@ struct Listeners {
     /// last revision reconciled, including snapshots still waiting for a socket.
     revision: Option<Revision>,
     /// active QUIC handles that own the HTTP/3 advertisements.
-    quic: BTreeMap<SocketAddr, quic::Listener>,
+    quic: Bindings<SocketAddr, quic::Listener>,
     /// bound HTTP sockets retained across route and certificate updates.
-    http: BTreeMap<SocketAddr, HttpListener>,
+    http: Bindings<SocketAddr, HttpListener>,
     /// gateway identity and current forwarding table of each raw socket.
-    streams: BTreeMap<
+    streams: Bindings<
         (Transport, SocketAddr),
         StreamListener<watch::Sender<Arc<StreamRoute>>>,
     >,
     /// live SNI routing tables of TLS passthrough sockets.
-    tls: BTreeMap<SocketAddr, watch::Sender<Arc<TlsSocket>>>,
-    /// accept loops and draining connections for current and retired bindings.
-    serving: FuturesUnordered<Task>,
+    tls: Bindings<SocketAddr, watch::Sender<Arc<TlsSocket>>>,
+    acceptors: Acceptors,
 }
 
 impl Listeners {
     /// apply routes and report actual bindings after retiring obsolete socket owners.
-    fn reconcile(
-        &mut self,
-        worker: &Rc<Worker>,
-        snapshot: Arc<PublishedSnapshot>,
-    ) -> anyhow::Result<bool> {
-        worker.server.service.apply(&snapshot)?;
+    fn reconcile(&mut self, worker: &Worker, snapshot: Arc<PublishedSnapshot>) -> bool {
+        worker.server.service.apply(&snapshot);
         let gateway = &snapshot.gateway;
         worker.proxy_protocol.set(gateway.proxy_protocol);
-        retain(&mut self.http, &gateway.sockets, |http, socket| {
-            http.reload(&socket.listener)
-        });
-        let retry_http = bind_listeners(
-            &self.serving,
+        retain(&mut self.http, &gateway.sockets, |http, socket| http.reload(socket));
+        let retry_http = self.acceptors.bind(
+            Key::Http,
             &mut self.http,
             &gateway.sockets,
             |_, _| {},
-            |address, socket| worker.bind_http(address, &socket.listener),
-            |address, error| {
-                log!(
-                    warn,
-                    "listener bind failed",
-                    address = address.to_string(),
-                    error = error.to_string()
-                )
-            },
+            |address, socket| worker.bind_http(address, socket),
         );
 
         let changed = self.revision.replace(snapshot.revision) != Some(snapshot.revision);
@@ -126,8 +187,8 @@ impl Listeners {
         retain(&mut self.tls, &gateway.tls, |tx, next| {
             tx.borrow().gateway_uid == next.gateway_uid
         });
-        let retry_tls = bind_listeners(
-            &self.serving,
+        let retry_tls = self.acceptors.bind(
+            Key::Tls,
             &mut self.tls,
             &gateway.tls,
             update,
@@ -136,17 +197,9 @@ impl Listeners {
                 let probe = tcp::PROXY_HEADER_TIMEOUT;
                 Ok((tx, tcp::serve(worker, address, rx, probe, tcp::passthrough)?))
             },
-            |address, error| {
-                log!(
-                    warn,
-                    "tls listener bind failed",
-                    address = address.to_string(),
-                    error = error.to_string()
-                )
-            },
         );
-        let retry_streams = bind_listeners(
-            &self.serving,
+        let retry_streams = self.acceptors.bind(
+            Key::Stream,
             &mut self.streams,
             &gateway.streams,
             |active, next| update(&active.route, &next.route),
@@ -162,7 +215,9 @@ impl Listeners {
                             worker.group.bind_udp(address, worker.id, &worker.runtime)?;
                         let admission = worker.admission.clone();
                         let idle = worker.runtime.udp.idle_timeout;
-                        udp::serve(listener, rx, admission, idle).boxed_local()
+                        udp::serve(Input::new(listener)?, rx, admission, idle)
+                            .map(|result| (result, None))
+                            .boxed_local()
                     }
                 };
                 Ok((
@@ -170,37 +225,30 @@ impl Listeners {
                     task,
                 ))
             },
-            |(transport, address), error| {
-                if error.kind() != io::ErrorKind::WouldBlock {
-                    log!(
-                        warn,
-                        "transport listener bind failed",
-                        address = address.to_string(),
-                        transport = format!("{transport:?}"),
-                        error = error.to_string()
-                    );
-                }
-            },
         );
-        worker.group.report(worker.id, self.status(snapshot.revision));
-        Ok(retry_http || retry_quic || retry_tls || retry_streams)
+        // only the binding paths know which listeners are required, including
+        // explicit udp routes that take precedence over http/3.
+        let retry = retry_http || retry_quic || retry_tls || retry_streams;
+        let ready = !retry && !gateway.is_empty();
+        worker.group.report(worker.id, ready.then_some(snapshot.revision));
+        retry
     }
 
     /// follow terminating HTTP bindings unless an explicit UDP route owns the address.
     fn reconcile_http3(
         &mut self,
-        worker: &Rc<Worker>,
+        worker: &Worker,
         gateway: &GatewaySnapshot,
         changed: bool,
     ) -> bool {
         self.quic.retain(|addr, listener| {
             self.http
                 .get(addr)
-                .is_some_and(|http| http.binding == listener.binding)
+                .is_some_and(|http| http.handle.binding == listener.handle.binding)
                 && !gateway.streams.contains_key(&(Transport::Udp, *addr))
         });
         let desired = self.http.iter().filter(|&(&address, http)| {
-            if !http.binding.tls {
+            if !http.handle.binding.tls {
                 return false;
             }
             let explicit = gateway.streams.contains_key(&(Transport::Udp, address));
@@ -213,89 +261,113 @@ impl Listeners {
             }
             !explicit
         });
-        bind_listeners(
-            &self.serving,
+        self.acceptors.bind(
+            Key::Quic,
             &mut self.quic,
             desired,
             |_, _| {},
-            |address, http| quic::Listener::bind(worker, address, http),
-            |address, error| {
-                if error.kind() != io::ErrorKind::WouldBlock {
-                    log!(
-                        warn,
-                        "http/3 listener bind failed",
-                        address = address.to_string(),
-                        error = error.to_string()
-                    );
-                }
-            },
+            |address, http| quic::Listener::bind(worker, address, &http.handle),
         )
     }
 
-    /// report only sockets this worker has successfully bound at the current revision.
-    fn status(&self, revision: Revision) -> WorkerStatus {
-        WorkerStatus {
-            revision,
-            bound: self
-                .http
-                .keys()
-                .chain(self.tls.keys())
-                .map(|a| (Transport::Tcp, *a))
-                .chain(self.quic.keys().map(|a| (Transport::Udp, *a)))
-                .chain(self.streams.keys().copied())
-                .collect(),
+    /// only the current binding can withdraw readiness and schedule a retry.
+    fn remove(&mut self, key: Key, id: u64) -> bool {
+        fn remove<K: Ord, L>(live: &mut Bindings<K, L>, key: K, id: u64) -> bool {
+            if let Entry::Occupied(entry) = live.entry(key)
+                && entry.get().id == id
+            {
+                entry.remove();
+                return true;
+            }
+            false
+        }
+
+        match key {
+            Key::Http(address) => {
+                if !remove(&mut self.http, address, id) {
+                    return false;
+                }
+                // the QUIC acceptor subscribes to this HTTP binding's certificate table.
+                self.quic.remove(&address);
+                true
+            }
+            Key::Quic(address) => remove(&mut self.quic, address, id),
+            Key::Tls(address) => remove(&mut self.tls, address, id),
+            Key::Stream(socket) => remove(&mut self.streams, socket, id),
         }
     }
 
-    /// withdraw advertisements and routes, then drain before clearing status and closing upstreams.
-    async fn drain(mut self, worker: &Worker) {
-        self.quic.clear();
-        self.http.clear();
-        self.streams.clear();
-        self.tls.clear();
-        while self.serving.next().await.is_some() {}
-        worker.group.report(worker.id, WorkerStatus::default());
-        worker.server.service.close();
+    /// dropping every control handle asks the outstanding acceptors to stop.
+    fn stop(self) -> Acceptors {
+        self.acceptors
     }
 }
 
 /// release missing or incompatible owners before opening any replacement sockets.
 fn retain<K: Ord, L, D>(
-    live: &mut BTreeMap<K, L>,
+    live: &mut Bindings<K, L>,
     desired: &BTreeMap<K, D>,
     keep: impl Fn(&L, &D) -> bool,
 ) {
     live.retain(|key, listener| {
-        desired.get(key).is_some_and(|next| keep(listener, next))
+        desired.get(key).is_some_and(|next| keep(&listener.handle, next))
     });
 }
 
-/// update retained sockets in key order, register successful binds and flag failures for retry.
-fn bind_listeners<'a, K: Ord + Copy + 'a, L, D: 'a>(
-    serving: &FuturesUnordered<Task>,
-    live: &mut BTreeMap<K, L>,
-    desired: impl IntoIterator<Item = (&'a K, &'a D)>,
-    update: impl Fn(&L, &D),
-    bind: impl Fn(K, &D) -> io::Result<(L, Task)>,
-    warn: impl Fn(K, io::Error),
-) -> bool {
-    let mut retry = false;
-    for (&key, next) in desired {
-        match live.entry(key) {
-            Entry::Occupied(entry) => update(entry.get(), next),
-            Entry::Vacant(entry) => match bind(key, next) {
-                Ok((listener, task)) => {
-                    serving.push(task);
-                    entry.insert(listener);
+impl Acceptors {
+    /// update retained sockets in key order and register each new accept loop once.
+    fn bind<'a, K: Ord + Copy + 'a, L, D: 'a>(
+        &mut self,
+        identify: fn(K) -> Key,
+        live: &mut Bindings<K, L>,
+        desired: impl IntoIterator<Item = (&'a K, &'a D)>,
+        update: impl Fn(&L, &D),
+        bind: impl Fn(K, &D) -> io::Result<(L, Task)>,
+    ) -> bool {
+        let mut retry = false;
+        for (&key, next) in desired {
+            match live.entry(key) {
+                Entry::Occupied(entry) => update(&entry.get().handle, next),
+                Entry::Vacant(entry) => match bind(key, next) {
+                    Ok((handle, task)) => {
+                        let key = identify(key);
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        self.exits.push(
+                            task.map(move |(result, drain)| Exit {
+                                key,
+                                id,
+                                result,
+                                drain,
+                            })
+                            .boxed_local(),
+                        );
+                        entry.insert(Active { handle, id });
+                    }
+                    Err(error) => {
+                        retry = true;
+                        identify(key).warn(error);
+                    }
+                },
+            }
+        }
+        retry
+    }
+
+    /// poll existing drains while retiring listeners hand off their last connections.
+    async fn drain(mut self, mut draining: FuturesUnordered<Drain>) {
+        loop {
+            tokio::select! {
+                Some(exit) = self.exits.next() => {
+                    if let Some(drain) = exit.drain {
+                        draining.push(drain);
+                    }
                 }
-                Err(error) => {
-                    retry = true;
-                    warn(key, error);
-                }
-            },
+                Some(()) = draining.next() => {}
+                else => break,
+            }
         }
     }
-    retry
 }
 
 /// notify an existing socket only when its forwarding table changes.
@@ -313,49 +385,71 @@ pub async fn run(
     admission: Arc<Admission>,
     group: Arc<ListenerGroup>,
     metrics: Arc<WorkerMetrics>,
-    stop: watch::Receiver<bool>,
+    stop: ShutdownWatch,
 ) -> anyhow::Result<()> {
     // record the resident ring after setup so fallback is visible on every worker.
-    let pressure = stellio::Handle::current().pressure();
+    let handle = stellio::Handle::current();
     log!(
         info,
         "starting proxy worker",
         runtime = "stellio",
         worker = id,
-        relay = traffic::driver_label(pressure.driver),
-        fallback = pressure.fallback,
-        capacity = pressure.capacity
+        relay = traffic::driver_label(handle.driver()),
+        fallback = handle.setup_error().is_some(),
+        capacity = handle.capacity().capacity
     );
     let retry_interval = runtime.listener_retry_interval;
     let drain = runtime.worker_drain_timeout;
     let incoming = group.steering.start(id, stop.clone());
     let snapshot = config.borrow_and_update().clone();
-    let service = ProxyService::new(snapshot, &runtime, metrics)?;
-    let server = Server::new(service, &runtime);
-    let worker = Rc::new(Worker {
+    let service = ProxyService::new(snapshot, &runtime, metrics);
+    let server = Rc::new(Server::new(service, &runtime));
+    let worker = Worker {
         id,
         runtime,
         proxy_protocol: Rc::default(),
         admission,
         group,
         server,
-    });
+    };
     let mut listeners = Listeners::default();
-    let stopping = stopped(stop);
+    let mut draining = FuturesUnordered::new();
+    let stopping = stop.shutdown_requested();
     tokio::pin!(stopping);
-    loop {
+    'worker: loop {
         let snapshot = config.borrow_and_update().clone();
-        let retry = listeners.reconcile(&worker, snapshot)?;
-        tokio::select! {
-            biased;
-            _ = &mut stopping => break,
-            change = config.changed() => if change.is_err() { break },
-            Some(result) = listeners.serving.next(), if !listeners.serving.is_empty() => result?,
-            _ = sleep(retry_interval), if retry => {}
+        let mut retry = listeners.reconcile(&worker, snapshot);
+        let mut timer = std::pin::pin!(sleep(retry_interval));
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopping => break 'worker,
+                change = config.changed() => {
+                    if change.is_err() { break 'worker }
+                    break;
+                }
+                _ = &mut timer, if retry => break,
+                Some(exit) = listeners.acceptors.exits.next() => {
+                    if let Some(drain) = exit.drain {
+                        draining.push(drain);
+                    }
+                    if listeners.remove(exit.key, exit.id) {
+                        worker.group.report(worker.id, None);
+                        let error = exit.result.err().unwrap_or_else(|| io::Error::other("listener stopped"));
+                        exit.key.warn(error);
+                        // keep the original retry deadline when several listeners fail.
+                        retry = true;
+                    }
+                }
+                Some(()) = draining.next() => {}
+            }
         }
     }
-    listeners.drain(&worker).await;
+    let end = std::time::Instant::now() + drain;
+    worker.group.report(worker.id, None);
+    let _ = stellio::time::timeout_at(end, listeners.stop().drain(draining)).await;
+    worker.server.service.close();
     // remote admissions have their own source worker enforcing cancellation.
-    let _ = stellio::time::timeout(drain, incoming).await;
+    let _ = stellio::time::timeout_at(end, incoming).await;
     Ok(())
 }

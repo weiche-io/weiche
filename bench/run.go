@@ -32,7 +32,7 @@ func (t trial) preflight(roots *x509.CertPool) error {
 	defer tr.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+targets[t.Gateway]+"/echo/"+t.id(), strings.NewReader("!"))
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+targets[t.Gateway]+t.path(), strings.NewReader("!"))
 	if err != nil {
 		return err
 	}
@@ -46,10 +46,12 @@ func (t trial) preflight(roots *x509.CertPool) error {
 	if err != nil {
 		return err
 	}
+	if got, want := res.Header.Get("X-Bench-Upstream"), payload.Protocol[t.Upstream]; got != want {
+		return fmt.Errorf("upstream protocol %q, expected %q (status %d)", got, want, res.StatusCode)
+	}
 	if res.StatusCode != 200 || res.TLS.NegotiatedProtocol != t.Scenario.ALPN ||
 		(res.ProtoMajor == 2) != h2 || res.Header.Get("X-Bench-Route") != "bench" ||
-		res.Header.Get("X-Bench-Origin") != "echo" || res.Header.Get("X-Bench-Upstream") != "HTTP/1.1" ||
-		string(data) != payload.Body(t.id()) {
+		res.Header.Get("X-Bench-Origin") != "echo" || string(data) != payload.Body(t.id()) {
 		return errors.New("unexpected preflight status, protocol, route or payload")
 	}
 	return nil

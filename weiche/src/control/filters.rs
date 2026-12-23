@@ -1,5 +1,8 @@
 //! compile the parallel rule and backend filter schemas into the same operations.
-use super::super::ir::{Cors, Filters, HeaderChange, Origin, PathModifier, Redirect};
+use super::super::proxy::http::{
+    cors::{Cors, Origin},
+    filter::{Filters, HeaderChange, PathModifier, Redirect},
+};
 use super::ResolveError;
 use http::{HeaderName, HeaderValue, StatusCode, header};
 use std::{collections::HashSet, net::IpAddr};
@@ -60,12 +63,20 @@ fn headers<'a>(
         let key = key.parse::<HeaderName>().map_err(|_| invalid)?;
         names.insert(key.clone()).then_some(key).ok_or(invalid)
     };
+    // only the codec knows the payload size. reject writes here so a route
+    // cannot advertise a filter that the data plane must silently ignore.
+    let mut writable = |key: &str| {
+        let key = name(key)?;
+        (key != header::CONTENT_LENGTH).then_some(key).ok_or(invalid)
+    };
     let mut changes = Vec::new();
     for (key, value) in set {
-        changes.push(HeaderChange::Set(name(key)?, value.parse().map_err(|_| invalid)?));
+        changes
+            .push(HeaderChange::Set(writable(key)?, value.parse().map_err(|_| invalid)?));
     }
     for (key, value) in add {
-        changes.push(HeaderChange::Add(name(key)?, value.parse().map_err(|_| invalid)?));
+        changes
+            .push(HeaderChange::Add(writable(key)?, value.parse().map_err(|_| invalid)?));
     }
     for key in remove {
         changes.push(HeaderChange::Remove(name(key)?));

@@ -1,16 +1,24 @@
-//! translate watched route resources against the controller's local stores.
+//! translate watched route resources against the current compilation inputs.
 use super::{
-    super::ir::{
-        Backend, ClusterSpec, Filters, GrpcMethod, Http, PathMatch, Protocol, RefError,
-        Retry, RouteAction, StreamRoute, Timeouts, Transport, ValueMatch,
+    super::proxy::{
+        admission::{ClusterSpec, Protocol},
+        http::{
+            filter::Filters,
+            router::{
+                Action, Backend, GrpcMethod, Http, PathMatch, Pattern, Retry, ValueMatch,
+            },
+        },
+        net::route::{StreamRoute, Transport},
     },
-    GatewayStores, filters,
+    Inputs,
+    compile::RouteReport,
+    filters,
     tls::Policies,
 };
 use k8s_openapi::api::core::v1::{Service, ServicePort};
-use kube::{ResourceExt, runtime::reflector::ObjectRef};
+use kube::runtime::reflector::ObjectRef;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -31,6 +39,7 @@ use weiche_gtwapi::v1::{
     tlsroutes::TlsRoute,
     udproutes::UdpRoute,
 };
+use weiche_http::Timeouts;
 
 /// errors which prevent the route itself from being accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,12 +60,35 @@ impl ResolveError {
     }
 }
 
-/// resolved predicates and forwarding action for one HTTP or gRPC rule.
-pub struct HttpRule {
-    /// alternative predicates that select this action.
-    pub matches: Vec<Http>,
-    /// shared forwarding and filter configuration.
-    pub action: RouteAction,
+/// why a rule cannot forward to its configured upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefError {
+    /// unsupported group or kind on the referenced resource.
+    InvalidKind,
+    /// missing cross-namespace reference grant.
+    RefNotPermitted,
+    /// referenced service or port could not be resolved.
+    BackendNotFound,
+    /// service port uses an incompatible protocol.
+    UnsupportedProtocol,
+    /// referenced TLS policy could not be applied.
+    InvalidTlsPolicy,
+}
+
+/// assign indices in first-use order, independently of the hash table's iteration order.
+#[derive(Default)]
+pub struct Clusters {
+    pub specs: Vec<Arc<ClusterSpec>>,
+    indices: HashMap<Arc<ClusterSpec>, usize>,
+}
+
+impl Clusters {
+    fn insert(&mut self, spec: ClusterSpec) -> usize {
+        *self.indices.entry(Arc::new(spec)).or_insert_with_key(|key| {
+            self.specs.push(key.clone());
+            self.specs.len() - 1
+        })
+    }
 }
 
 /// the common weighted Service reference carried by all generated route kinds.
@@ -87,14 +119,16 @@ macro_rules! service_ref {
     };
 }
 
-impl GatewayStores {
+impl<'a> Inputs<'a> {
     /// resolve one rule independently so a bad filter cannot detach sibling rules.
     pub fn resolve_http(
         &self,
         namespace: &str,
         rule: &HttpRouteRules,
-        policies: &mut Policies,
-    ) -> Result<HttpRule, ResolveError> {
+        policies: &mut Policies<'a>,
+        clusters: &mut Clusters,
+        report: &mut RouteReport,
+    ) -> Result<(Vec<Http>, Action), ResolveError> {
         let retry = rule.retry.as_ref().map(retry_policy).transpose()?;
         let matches = match rule.matches.as_deref() {
             None | Some([]) => vec![Http::default()],
@@ -115,16 +149,23 @@ impl GatewayStores {
             }
             validated.push((service_ref!(reference, namespace), backend));
         }
-        let backends = self.resolve_backends(namespace, "HTTPRoute", policies, validated);
-        Ok(HttpRule {
+        let backends = self.resolve_backends(
+            namespace,
+            "HTTPRoute",
+            policies,
+            clusters,
+            report,
+            validated,
+        );
+        Ok((
             matches,
-            action: RouteAction {
+            Action {
                 backends,
                 filters: Arc::new(filters),
                 timeouts,
                 retry,
             },
-        })
+        ))
     }
 
     /// resolve weighted gRPC targets after validating every match and header operation.
@@ -132,8 +173,10 @@ impl GatewayStores {
         &self,
         namespace: &str,
         rule: &GrpcRouteRules,
-        policies: &mut Policies,
-    ) -> Result<HttpRule, ResolveError> {
+        policies: &mut Policies<'a>,
+        clusters: &mut Clusters,
+        report: &mut RouteReport,
+    ) -> Result<(Vec<Http>, Action), ResolveError> {
         let matches = match rule.matches.as_deref() {
             None | Some([]) => vec![grpc_match(None)?],
             Some(matches) => matches
@@ -147,16 +190,23 @@ impl GatewayStores {
             let backend = filters::grpc_backend_filters(r.filters.as_deref())?;
             validated.push((service_ref!(r, namespace), backend));
         }
-        let backends = self.resolve_backends(namespace, "GRPCRoute", policies, validated);
-        Ok(HttpRule {
+        let backends = self.resolve_backends(
+            namespace,
+            "GRPCRoute",
+            policies,
+            clusters,
+            report,
+            validated,
+        );
+        Ok((
             matches,
-            action: RouteAction {
+            Action {
                 backends,
                 filters: Arc::new(filters),
                 timeouts: Default::default(),
                 retry: None,
             },
-        })
+        ))
     }
 
     /// keep an unresolved reference in its weighted slot and bind filters to that slot.
@@ -164,9 +214,11 @@ impl GatewayStores {
         &self,
         namespace: &str,
         source: &str,
-        policies: &mut Policies,
+        policies: &mut Policies<'a>,
+        clusters: &mut Clusters,
+        report: &mut RouteReport,
         validated: Vec<(ServiceRef<'_>, Filters)>,
-    ) -> Vec<Backend<Arc<ClusterSpec>>> {
+    ) -> Vec<Backend> {
         validated
             .into_iter()
             .map(|(reference, filters)| Backend {
@@ -175,7 +227,9 @@ impl GatewayStores {
                     format!("{}/{}", reference.namespace, reference.name).into()
                 }),
                 cluster: resolve_backend(self, policies, namespace, source, reference)
-                    .map(Arc::new),
+                    .map(|spec| clusters.insert(spec))
+                    .inspect_err(|&e| report.unresolved(e))
+                    .ok(),
                 filters: Arc::new(filters),
             })
             .collect()
@@ -236,17 +290,18 @@ fn timeouts(rule: &HttpRouteRules) -> Result<Timeouts, ResolveError> {
     })
 }
 
-/// reject a bad rule before its regex reaches workers installing the whole snapshot.
-fn regex(pattern: &str) -> Result<String, ResolveError> {
-    regex::Regex::new(pattern).map_err(|_| ResolveError::UnsupportedValue)?;
-    Ok(pattern.to_owned())
+/// reject the affected rule before a malformed expression can invalidate a Gateway.
+fn regex(pattern: &str) -> Result<Pattern, ResolveError> {
+    regex::Regex::new(pattern)
+        .map(Pattern)
+        .map_err(|_| ResolveError::UnsupportedValue)
 }
 
-impl ValueMatch<String> {
+impl ValueMatch {
     /// validate a literal or Rust regex for one method component or metadata value.
     fn resolve(value: &str, regular: bool) -> Result<Self, ResolveError> {
         if regular {
-            Ok(Self::RegularExpression { regex: regex(value)? })
+            Ok(Self::RegularExpression(regex(value)?))
         } else {
             Ok(Self::Exact(value.into()))
         }
@@ -288,7 +343,7 @@ fn grpc_match(predicate: Option<&GrpcRouteRulesMatches>) -> Result<Http, Resolve
     }
     let headers = predicate.and_then(|p| p.headers.as_deref()).unwrap_or_default();
     Ok(Http {
-        path: PathMatch::Grpc { grpc },
+        path: PathMatch::Grpc(grpc),
         headers: named_matches!(headers, GrpcHeader, |n: &String| n.to_ascii_lowercase()),
         ..Http::default()
     })
@@ -299,9 +354,7 @@ fn http_match(predicate: &HttpRouteRulesMatches) -> Result<Http, ResolveError> {
     let path = predicate.path.as_ref();
     let value = path.and_then(|p| p.value.as_deref()).unwrap_or("/");
     let path = match path.and_then(|p| p.r#type.as_ref()) {
-        Some(PathType::RegularExpression) => {
-            PathMatch::RegularExpression { regex: regex(value)? }
-        }
+        Some(PathType::RegularExpression) => PathMatch::RegularExpression(regex(value)?),
         Some(PathType::Exact) => PathMatch::Literal { path: value.into(), exact: true },
         None | Some(PathType::PathPrefix) => {
             let prefix = value.trim_end_matches('/');
@@ -354,14 +407,14 @@ impl RefError {
 }
 
 /// resolve a Service backend into a validated cluster or a Gateway API status reason.
-fn resolve_backend(
-    stores: &GatewayStores,
-    policies: &mut Policies,
+fn resolve_backend<'a>(
+    inputs: &Inputs<'a>,
+    policies: &mut Policies<'a>,
     namespace: &str,
     source: &str,
     reference: ServiceRef<'_>,
 ) -> Result<ClusterSpec, RefError> {
-    let (service, port) = reference.resolve(stores, namespace, source, Transport::Tcp)?;
+    let (service, port) = reference.resolve(inputs, namespace, source, Transport::Tcp)?;
     let target = reference.namespace;
     let grpc = source == "GRPCRoute";
     let app = port.app_protocol.as_deref();
@@ -372,7 +425,7 @@ fn resolve_backend(
         Protocol::Http1
     };
     // record the policy's ancestor even when the port protocol is unsupported.
-    let tls = policies.backend(stores, target, &service, port.name.as_deref(), protocol);
+    let tls = policies.backend(inputs, target, service, port.name.as_deref(), protocol);
     let requires_tls = match app {
         None | Some("kubernetes.io/http") => None,
         Some(name) if name.eq_ignore_ascii_case("http") => None,
@@ -386,29 +439,30 @@ fn resolve_backend(
     if requires_tls.is_some_and(|required| required != tls.is_some()) {
         return Err(RefError::UnsupportedProtocol);
     }
-    let endpoints = reference.endpoints(stores, &port, Transport::Tcp);
+    let endpoints = reference.endpoints(inputs, port, Transport::Tcp);
     Ok(ClusterSpec { endpoints, protocol, tls })
 }
 
 impl ServiceRef<'_> {
     /// check the grant and locate the requested Service port.
-    fn resolve(
+    fn resolve<'a>(
         &self,
-        stores: &GatewayStores,
+        inputs: &Inputs<'a>,
         namespace: &str,
         source: &str,
         transport: Transport,
-    ) -> Result<(Arc<Service>, ServicePort), RefError> {
+    ) -> Result<(&'a Service, &'a ServicePort), RefError> {
         if !self.service {
             return Err(RefError::InvalidKind);
         }
-        if !stores.permits(namespace, source, self.namespace, "Service", self.name) {
+        if !inputs.permits(namespace, source, self.namespace, "Service", self.name) {
             return Err(RefError::RefNotPermitted);
         }
         let num = self.port.ok_or(RefError::BackendNotFound)?;
-        let service = stores
+        let service = inputs
             .services
             .get(&ObjectRef::new(self.name).within(self.namespace))
+            .copied()
             .filter(|s| s.metadata.deletion_timestamp.is_none())
             .ok_or(RefError::BackendNotFound)?;
         let port = service
@@ -421,27 +475,19 @@ impl ServiceRef<'_> {
                         && p.protocol.as_deref().unwrap_or("TCP") == transport.protocol()
                 })
             })
-            .cloned()
             .ok_or(RefError::BackendNotFound)?;
         Ok((service, port))
     }
     /// collect only ready endpoints for the selected Service port and transport.
     fn endpoints(
         &self,
-        stores: &GatewayStores,
+        inputs: &Inputs<'_>,
         port: &ServicePort,
         transport: Transport,
     ) -> Vec<SocketAddr> {
         let mut endpoints = vec![];
-        for slice in stores.endpoint_slices.state() {
-            if slice.namespace().as_deref() != Some(self.namespace)
-                || slice.metadata.deletion_timestamp.is_some()
-                || slice.labels().get("kubernetes.io/service-name").map(String::as_str)
-                    != Some(self.name)
-                || !matches!(slice.address_type.as_str(), "IPv4" | "IPv6")
-            {
-                continue;
-            }
+        let key = ObjectRef::new(self.name).within(self.namespace);
+        for slice in inputs.endpoint_slices.get(&key).into_iter().flatten() {
             for slice_port in slice.ports.iter().flatten().filter(|candidate| {
                 candidate.name.as_deref().unwrap_or("")
                     == port.name.as_deref().unwrap_or("")
@@ -475,7 +521,11 @@ impl ServiceRef<'_> {
 macro_rules! stream_resolver {
     ($method:ident, $route:ty, $transport:expr) => {
         /// retain the configured weights of both resolved and invalid backends.
-        pub fn $method(&self, route: &$route) -> Result<StreamRoute, ResolveError> {
+        pub fn $method(
+            &self,
+            route: &$route,
+            report: &mut RouteReport,
+        ) -> Result<StreamRoute, ResolveError> {
             let [rule] = route.spec.rules.as_slice() else {
                 return Err(ResolveError::UnsupportedValue);
             };
@@ -488,7 +538,9 @@ macro_rules! stream_resolver {
                     let reference = service_ref!(r, namespace);
                     let target = reference
                         .resolve(self, namespace, &kind, $transport)
-                        .map(|(_, port)| reference.endpoints(self, &port, $transport));
+                        .map(|(_, port)| reference.endpoints(self, port, $transport))
+                        .inspect_err(|&e| report.unresolved(e))
+                        .unwrap_or_default();
                     (reference.weight, target)
                 })
                 .collect();
@@ -497,7 +549,7 @@ macro_rules! stream_resolver {
     };
 }
 
-impl GatewayStores {
+impl Inputs<'_> {
     stream_resolver!(resolve_tcp, TcpRoute, Transport::Tcp);
     stream_resolver!(resolve_tls, TlsRoute, Transport::Tcp);
     stream_resolver!(resolve_udp, UdpRoute, Transport::Udp);

@@ -5,7 +5,7 @@ compile_error!("weiche supports only Linux");
 
 mod affinity;
 mod control;
-mod ir;
+mod distribution;
 mod logging;
 mod metrics;
 mod proxy;
@@ -53,7 +53,12 @@ fn main() -> anyhow::Result<()> {
                 background_cpu = placement.background_cpu(),
                 runtime = "stellio"
             );
-            io.block_on(proxy::run(settings, runtime, placement))?
+            let proxy = io.block_on(proxy::run(settings, runtime, placement));
+            drop(io);
+            // join the recorder even if the supervisor or its issuer failed.
+            let writer = traffic::join_writer();
+            proxy??;
+            writer.context("shut down traffic capture")
         }
         [role] if role == "ready" => proxy::ready(),
         [role] if role == "trace" => traffic::export(),

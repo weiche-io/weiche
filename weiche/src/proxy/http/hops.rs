@@ -59,7 +59,6 @@ pub fn respond<B>(request: &Request<B>) -> Exchange {
     message.extend_from_slice(b"\r\n");
     let mut reply = Exchange::local(StatusCode::OK, message);
     reply
-        .response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("message/http"));
     reply

@@ -138,10 +138,8 @@ defaults! {
         release: String = "weiche".into(),
         /// coordination Lease name used for leader election.
         lease_name: String = "weiche-controller".into(),
-        /// provisioner RoleBinding and ClusterRole name checked by proxies.
+        /// provisioner RoleBinding and ClusterRole checked by the controller.
         provisioner_binding: String = "weiche-gateway-provisioner".into(),
-        /// installation ClusterRoleBinding whose subjects may watch gateway configuration.
-        proxy_reader_binding: String = "weiche-proxy-readers".into(),
         /// networking defaults for every Gateway Service.
         service: ServiceSettings = ServiceSettings::default(),
         /// opt-in downstream HTTP/3 configuration for this installation.
@@ -182,7 +180,6 @@ impl Settings {
             !installation.release.is_empty()
                 && !installation.lease_name.is_empty()
                 && !installation.provisioner_binding.is_empty()
-                && !installation.proxy_reader_binding.is_empty()
                 && !settings.namespaces.is_empty()
                 && settings.replicas >= 0,
             "invalid proxy installation settings"
@@ -213,16 +210,8 @@ impl Settings {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySettings {
-    /// name of the Gateway in the proxy pod's namespace.
-    pub gateway_name: String,
     /// identity of the Gateway that owns this workload.
     pub gateway_uid: String,
-    /// provisioner RoleBinding checked when serving the Gateway.
-    pub provisioner_binding: String,
-    /// local bind address for the Gateway's listeners.
-    pub bind_address: IpAddr,
-    /// desired Service address policy for validating static Gateway addresses.
-    pub service: ServiceAddresses,
     /// whether HTTPS listeners also serve HTTP/3.
     pub http3: bool,
     /// externally advertised HTTP/3 port override.

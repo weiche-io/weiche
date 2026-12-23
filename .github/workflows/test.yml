@@ -10,6 +10,7 @@ on:
   pull_request:
     paths: &weiche
       - 'weiche/**'
+      - 'weiche-http/**'
       - 'weiche-gtwapi/**'
       - 'Cargo.toml'
       - 'Cargo.lock'

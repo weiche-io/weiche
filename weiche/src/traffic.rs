@@ -61,7 +61,9 @@ struct Recorder {
     directory: Arc<Directory>,
     /// monotonic origin shared across workers.
     start: Instant,
-    /// requested settings shared only by the Gateway watch and storage thread.
+    /// the process owns the writer until it joins or the proxy exits on timeout.
+    writer: Mutex<Option<JoinHandle<()>>>,
+    /// requested settings shared only by the snapshot subscription and storage thread.
     requested: Mutex<Option<Config>>,
     /// zero disables sampling, a fresh generation fences existing flows on each change.
     active: AtomicU64,
@@ -132,6 +134,23 @@ impl Drop for Selected {
 pub struct Flow(Option<Arc<Selected>>);
 
 impl Flow {
+    /// adapt sampled HTTP traffic without allocating for unsampled connections.
+    pub fn http(protocol: Protocol) -> weiche_http::Trace {
+        use weiche_http::Event as Http;
+        let Some(selected) = Self::open(protocol).0 else { return Default::default() };
+        weiche_http::Trace::new(move |event, bytes| {
+            let event = match event {
+                Http::Up => Event::Up,
+                Http::Down => Event::Down,
+                Http::UpEof => Event::UpEof,
+                Http::DownEof => Event::DownEof,
+                Http::Request => Event::Request,
+                Http::Response => Event::Response,
+            };
+            selected.record(event, bytes);
+        })
+    }
+
     /// select once at admission, before either direction starts.
     pub fn open(protocol: Protocol) -> Self {
         let Some(r) = RECORDER.get() else { return Self::default() };
@@ -216,17 +235,15 @@ pub struct Capture {
     directory: Arc<Directory>,
     /// keep storage off the worker CPUs when possible.
     cpu: usize,
-    /// a single writer serializes file creation across rapid enable and disable changes.
-    writer: OnceLock<JoinHandle<()>>,
 }
 
 impl Capture {
     /// the disabled path needs no queue, file or background thread.
     pub fn new(cpu: usize, admission: Arc<Admission>, directory: Arc<Directory>) -> Self {
-        Self { cpu, admission, directory, writer: OnceLock::new() }
+        Self { cpu, admission, directory }
     }
 
-    /// called serially by the Gateway watch, independently of listener revisions.
+    /// called serially by the snapshot subscription, independently of listener revisions.
     pub fn apply(&self, next: Option<Config>) -> io::Result<()> {
         if next.is_none() && RECORDER.get().is_none() {
             return Ok(());
@@ -236,6 +253,7 @@ impl Capture {
             admission: self.admission.clone(),
             directory: self.directory.clone(),
             requested: Mutex::new(None),
+            writer: Mutex::new(None),
             active: AtomicU64::new(0),
             every: AtomicU32::new(1),
             next: AtomicU64::new(1),
@@ -252,7 +270,8 @@ impl Capture {
         if *current == next {
             return Ok(());
         }
-        if self.writer.get().is_none() {
+        let mut owner = r.writer.lock().unwrap();
+        if owner.is_none() {
             let cpu = self.cpu;
             let epoch = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -265,40 +284,63 @@ impl Capture {
                     storage::run(r, directory(), epoch);
                 },
             )?;
-            self.writer.set(writer).unwrap();
+            *owner = Some(writer);
         }
         r.active.store(0, Release);
         *current = next;
-        self.writer.get().unwrap().thread().unpark();
+        owner.as_ref().unwrap().thread().unpark();
         Ok(())
     }
 }
 
 impl Drop for Capture {
-    /// allow a bounded drain without letting a stalled volume block proxy exit.
+    /// stop publication after the watch and workers have relinquished capture.
     fn drop(&mut self) {
-        let Some(writer) = self.writer.get() else { return };
-        let r = RECORDER.get().unwrap();
+        let Some(r) = RECORDER.get() else { return };
         // synchronize with the writer publishing a new generation during shutdown.
         let mut current = r.requested.lock().unwrap();
         *current = None;
         r.stop.store(true, Release);
         r.active.store(0, Release);
         drop(current);
-        writer.thread().unpark();
-        let deadline = Instant::now() + std::time::Duration::from_millis(500);
-        while !writer.is_finished() && Instant::now() < deadline {
-            thread::sleep(std::time::Duration::from_millis(2));
+        if let Some(writer) = r.writer.lock().unwrap().as_ref() {
+            writer.thread().unpark();
         }
-        super::log!(
-            info,
-            "traffic recorder stopped",
-            written = r.written.load(Relaxed),
-            dropped = r.dropped.load(Relaxed),
-            errors = r.errors.load(Relaxed),
-            drained = writer.is_finished()
-        );
     }
+}
+
+/// called only at proxy process exit, after all workers and their rings retire.
+/// a blocked file syscall cannot be cancelled by dropping a Rust thread handle.
+/// keep it in the process recorder on timeout and fail the exiting process.
+pub fn join_writer() -> io::Result<()> {
+    let Some(r) = RECORDER.get() else { return Ok(()) };
+    let mut owner = r.writer.lock().unwrap();
+    let Some(writer) = owner.as_ref() else { return Ok(()) };
+    let deadline = Instant::now() + std::time::Duration::from_millis(500);
+    while !writer.is_finished() {
+        // a stalled volume must not prevent the proxy process from exiting.
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "traffic writer did not stop within 500 ms",
+            ));
+        }
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    owner
+        .take()
+        .unwrap()
+        .join()
+        .map_err(|_| io::Error::other("traffic writer panicked"))?;
+    super::log!(
+        info,
+        "traffic recorder stopped",
+        written = r.written.load(Relaxed),
+        dropped = r.dropped.load(Relaxed),
+        errors = r.errors.load(Relaxed),
+        drained = true
+    );
+    Ok(())
 }
 
 /// export the full history without installing a shell or opening a listener.

@@ -45,6 +45,8 @@ spec:
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
+        - name: credentials
+          emptyDir: {medium: Memory}
         - name: settings
           configMap:
             name: {{ include "weiche.settingsName" . | quote }}
@@ -53,17 +55,24 @@ spec:
           image: {{ include "weiche.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: [controller]
-          {{- if $metrics.enabled }}
           ports:
+            - name: control
+              containerPort: 9443
+            {{- if $metrics.enabled }}
             - name: metrics
               containerPort: {{ int $metrics.port }}
               protocol: TCP
-          {{- end }}
+            {{- end }}
           volumeMounts:
+            - {name: credentials, mountPath: /run/weiche}
             - name: settings
               mountPath: /etc/weiche
               readOnly: true
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: POD_UID
               valueFrom:
                 fieldRef:

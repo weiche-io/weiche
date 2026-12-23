@@ -43,11 +43,6 @@ impl Input {
         Ok(Self { io, receiver, frames: Vec::with_capacity(BATCH) })
     }
 
-    /// share the original socket with the protocol's send and metadata operations.
-    pub fn socket(&self) -> &UdpSocket {
-        &self.io.get_ref().socket
-    }
-
     /// each writer needs its own wake registration on the shared socket.
     pub fn writer(&self) -> PollSocket<BoundUdp> {
         self.io.clone()

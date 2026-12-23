@@ -1,9 +1,15 @@
 //! compile one Gateway and expose its proxy pods at the declared listener ports.
 use super::{
-    super::ir::{
-        GatewaySnapshot, Listener, SocketRoutes, StreamListener, TlsSocket, Transport,
+    super::proxy::{
+        config::GatewaySnapshot,
+        http::server::{Binding as HttpBinding, Listener},
+        net::route::{StreamListener, TlsSocket, Transport},
     },
-    Compiled, GatewayStores, compile,
+    Inputs,
+    compile::{Binding, ListenerReport, RouteReports, compile},
+    hub::Publication,
+    resolve::Clusters,
+    tls::{Policies, PolicyReports},
 };
 use kube::ResourceExt;
 use std::{
@@ -27,127 +33,162 @@ pub fn controlled_by(resource: &impl ResourceExt, uid: &str) -> bool {
         .any(|r| r.controller == Some(true) && r.uid == uid)
 }
 
+/// first reason the gateway cannot own a proxy workload.
+#[derive(Clone, Copy)]
+pub enum Rejection {
+    /// the installation has no grant to manage this namespace.
+    NamespaceNotAllowed,
+    /// infrastructure parameters are unsupported.
+    InvalidParameters,
+    /// only static IP addresses are supported.
+    UnsupportedAddress,
+}
+
+/// current worker readiness or the provisioning failure that prevented it.
+pub enum Programming {
+    /// waiting for a listener, service address or identifiable ready endpoints.
+    Pending,
+    /// the published revision and the pods currently serving this Gateway.
+    Published { publication: Publication, pods: Vec<String>, ready: bool },
+    /// invalid or unavailable requested address, with the public explanation.
+    AddressNotUsable(String),
+    /// workload reconciliation failed and will be retried.
+    NoResources,
+}
+
 /// controller decisions and the observed serving state for this Gateway.
 pub struct Plan {
     /// gateway observed during this reconciliation.
     pub gateway: Arc<Gateway>,
     /// address types and values published on the gateway.
     pub addresses: Vec<(String, String)>,
-    /// whether the workers have applied the desired revision.
-    pub programmed: bool,
-    /// whether this gateway's owned proxy account is provisioned.
-    pub proxy_account: bool,
-    /// whether the gateway is outside the deployment scope.
-    pub denied: bool,
-    /// whether the gateway requested unsupported infrastructure parameters.
-    pub invalid_parameters: bool,
-    /// whether the gateway requested an unsupported static address type.
-    pub unsupported_address: bool,
-    /// gateway API reason paired with an observed provisioning failure.
-    pub issue_reason: Option<&'static str>,
-    /// provisioning failure to report on the gateway.
-    pub issue: Option<String>,
+    /// gateway eligibility evaluated before touching any workloads.
+    pub rejection: Option<Rejection>,
+    /// worker readiness and provisioning failures.
+    pub programming: Programming,
     /// attachment and reference results for each listener.
-    pub listeners: Vec<Compiled>,
+    pub listeners: Vec<ListenerReport>,
+    /// one backend TLS policy decision per Gateway ancestor.
+    pub policies: PolicyReports,
 }
 
 impl Plan {
     /// start a plan for the observed gateway.
     pub fn new(gateway: Arc<Gateway>, allowed: bool) -> Self {
-        let denied = !allowed;
-        let invalid_parameters = !denied
-            && gateway
-                .spec
-                .infrastructure
-                .as_ref()
-                .is_some_and(|i| i.parameters_ref.is_some());
-        // reject non-IP address types up front so Gateway.status reports UnsupportedAddress.
-        let unsupported_address =
-            !denied
-                && !invalid_parameters
-                && gateway.spec.addresses.iter().flatten().any(|addr| {
-                    addr.r#type.as_deref().unwrap_or("IPAddress") != "IPAddress"
-                });
+        let rejection = if !allowed {
+            Some(Rejection::NamespaceNotAllowed)
+        } else if gateway
+            .spec
+            .infrastructure
+            .as_ref()
+            .is_some_and(|i| i.parameters_ref.is_some())
+        {
+            Some(Rejection::InvalidParameters)
+        } else if gateway
+            .spec
+            .addresses
+            .iter()
+            .flatten()
+            .any(|addr| addr.r#type.as_deref().unwrap_or("IPAddress") != "IPAddress")
+        {
+            Some(Rejection::UnsupportedAddress)
+        } else {
+            None
+        };
         Self {
             gateway,
             addresses: vec![],
-            programmed: false,
-            proxy_account: false,
-            denied,
-            invalid_parameters,
-            unsupported_address,
-            issue_reason: None,
-            issue: None,
+            rejection,
+            programming: Programming::Pending,
             listeners: vec![],
+            policies: PolicyReports::new(),
         }
     }
 
     /// group eligible routes by socket and listener hostname.
-    pub fn compile(&mut self, stores: &GatewayStores, bind: IpAddr) -> GatewaySnapshot {
+    pub fn compile<'a>(
+        &mut self,
+        inputs: &Inputs<'a>,
+        bind: IpAddr,
+        reports: &mut RouteReports<'a>,
+    ) -> GatewaySnapshot {
         let gateway = &self.gateway;
         let uid = gateway.uid().unwrap_or_default();
         let mut snapshot = GatewaySnapshot::default();
+        let mut policies = Policies::default();
+        let mut clusters = Clusters::default();
         self.listeners.clear();
         for listener in &gateway.spec.listeners {
             let address = SocketAddr::new(bind, listener.port);
-            let mut result = compile(stores, gateway, listener);
-            if result.accepted {
-                if matches!(listener.protocol.as_str(), "TCP" | "UDP") {
+            let (report, binding) =
+                compile(inputs, gateway, listener, &mut policies, &mut clusters, reports);
+            self.listeners.push(report);
+            let hostname =
+                || listener.hostname.as_deref().unwrap_or_default().to_ascii_lowercase();
+            match binding {
+                None => continue,
+                Some(Binding::Stream(transport, route)) => {
                     snapshot.streams.insert(
-                        (result.transport, address),
+                        (transport, address),
                         StreamListener {
                             gateway_uid: uid.clone(),
-                            route: Arc::new(result.stream.take().unwrap_or_default()),
+                            route: Arc::new(route.unwrap_or_default()),
                         },
                     );
-                } else if listener.protocol == "TLS" {
+                }
+                Some(Binding::Passthrough(routes)) => {
                     let socket = snapshot.tls.entry(address).or_insert_with(|| {
                         Arc::new(TlsSocket {
                             gateway_uid: uid.clone(),
                             hosts: Default::default(),
                         })
                     });
-                    Arc::make_mut(socket).hosts.insert(
-                        listener
-                            .hostname
-                            .as_deref()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase(),
-                        std::mem::take(&mut result.sni_routes),
-                    );
-                } else {
+                    Arc::make_mut(socket).hosts.insert(hostname(), routes);
+                }
+                Some(Binding::Http { tls, mut routes }) => {
                     let socket =
-                        snapshot.sockets.entry(address).or_insert_with(|| SocketRoutes {
-                            listener: Listener {
+                        snapshot.sockets.entry(address).or_insert_with(|| Listener {
+                            binding: HttpBinding {
                                 address,
                                 port: listener.port,
                                 gateway_uid: uid.clone(),
-                                tls: vec![],
+                                tls: tls.is_some(),
                             },
-                            routes: vec![],
-                            hostnames: Vec::new(),
+                            tls: vec![],
+                            routes: Default::default(),
                         });
-                    socket.listener.tls.extend(result.tls.iter().cloned());
-                    if let Some(hostname) = &listener.hostname {
-                        socket.hostnames.push(hostname.to_ascii_lowercase());
-                    }
-                    socket.routes.append(&mut result.routes);
+                    socket.tls.extend(tls);
+                    routes.rank();
+                    *socket.routes.entry(&hostname()) = routes;
                 }
             }
-            self.listeners.push(result);
         }
-        snapshot.order_certificates();
+        snapshot.clusters = clusters.specs;
+        self.policies = policies.reports;
+        // only an explicit opt-in lets trusted TCP peers supply connection identity.
+        snapshot.proxy_protocol = gateway
+            .annotations()
+            .get("weiche.io/proxy-protocol")
+            .is_some_and(|v| v == "true");
+        for socket in snapshot.sockets.values_mut() {
+            socket.order_certificates();
+        }
         snapshot
     }
 
     /// check whether the gateway can own a proxy workload.
     pub fn eligible(&self) -> bool {
-        !self.denied && !self.invalid_parameters && !self.unsupported_address
+        self.rejection.is_none()
     }
 
     /// check that the gateway is eligible and has at least one accepted listener.
     pub fn accepted(&self) -> bool {
         self.eligible() && self.listeners.iter().any(|l| l.accepted)
+    }
+
+    /// check whether every serving worker has applied this configuration.
+    pub fn programmed(&self) -> bool {
+        matches!(self.programming, Programming::Published { ready: true, .. })
     }
 
     /// reserve supported listener ports even while a certificate or route is pending.

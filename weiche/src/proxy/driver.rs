@@ -1,7 +1,9 @@
-//! run Hyper and Quinn on the same Stellio worker as their socket.
+//! run Quinn and worker-local timers on the Stellio socket owner.
 use super::net::{BoundUdp, datagram::Input};
-use futures::future::LocalBoxFuture;
-use hyper::rt::{Executor, Sleep, Timer};
+use futures::{
+    channel::mpsc::UnboundedSender,
+    future::{BoxFuture, LocalBoxFuture},
+};
 use quinn::{
     AsyncTimer, AsyncUdpSocket, UdpPoller,
     udp::{EcnCodepoint, RecvMeta, Transmit, UdpSocketState},
@@ -14,18 +16,16 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
-    time::{Duration, Instant},
+    time::Instant,
 };
-use stellio::{net::PollSocket, spawn, time::sleep_until};
+use stellio::{net::PollSocket, time::sleep_until};
 
-/// protocol executors are created and driven exclusively on the owning worker.
-#[derive(Clone, Copy, Debug)]
-pub struct Driver;
+/// Quinn submits drivers to the listener that owns the endpoint.
+pub struct Driver(pub UnboundedSender<BoxFuture<'static, ()>>);
 
-impl<F: Future<Output = ()> + 'static> Executor<F> for Driver {
-    /// schedule a local HTTP/2 connection or stream.
-    fn execute(&self, future: F) {
-        spawn(future).detach();
+impl fmt::Debug for Driver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Driver")
     }
 }
 
@@ -53,18 +53,6 @@ impl Future for Alarm {
     }
 }
 
-impl Sleep for Alarm {}
-
-impl Timer for Driver {
-    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
-        self.sleep_until(Instant::now() + duration)
-    }
-
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
-        Box::pin(Alarm::at(deadline))
-    }
-}
-
 impl AsyncTimer for Alarm {
     fn reset(mut self: Pin<&mut Self>, deadline: Instant) {
         *self = Self::at(deadline);
@@ -81,7 +69,8 @@ impl quinn::Runtime for Driver {
     }
 
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        spawn(future).detach();
+        // a late callback drops its future when the listener has already exited.
+        let _ = self.0.unbounded_send(future);
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
@@ -93,6 +82,8 @@ impl quinn::Runtime for Driver {
 struct Datagram {
     /// the endpoint driver is the only reader.
     input: SendWrapper<RefCell<Input>>,
+    /// sends and writable registrations never borrow the receive batch.
+    writer: SendWrapper<PollSocket<BoundUdp>>,
     /// configures GRO, packet info and ECN before the first receive.
     state: UdpSocketState,
 }
@@ -100,8 +91,10 @@ struct Datagram {
 /// reserve the descriptor through endpoint shutdown, including pending polls.
 pub fn datagrams(bound: BoundUdp) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     let state = UdpSocketState::new((&bound.socket).into())?;
-    let input = SendWrapper::new(RefCell::new(Input::new(bound)?));
-    Ok(Arc::new(Datagram { input, state }))
+    let input = Input::new(bound)?;
+    let writer = SendWrapper::new(input.writer());
+    let input = SendWrapper::new(RefCell::new(input));
+    Ok(Arc::new(Datagram { input, writer, state }))
 }
 
 /// one writable registration per connection so blocked sends cannot steal wakes.
@@ -124,17 +117,19 @@ impl UdpPoller for Writable {
 
 impl fmt::Debug for Datagram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Datagram").field(self.input.borrow().socket()).finish()
+        f.debug_tuple("Datagram")
+            .field(&self.writer.get_ref().socket)
+            .finish()
     }
 }
 
 impl AsyncUdpSocket for Datagram {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Writable(SendWrapper::new(self.input.borrow().writer())))
+        Box::pin(Writable(self.writer.clone()))
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        self.state.send(self.input.borrow().socket().into(), transmit)
+        self.state.send((&self.writer.get_ref().socket).into(), transmit)
     }
 
     fn poll_recv(
@@ -179,7 +174,7 @@ impl AsyncUdpSocket for Datagram {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.input.borrow().socket().local_addr()
+        self.writer.get_ref().socket.local_addr()
     }
 
     fn may_fragment(&self) -> bool {

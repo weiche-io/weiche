@@ -1,23 +1,25 @@
 //! accept Gateway TCP connections and relay streams with bidirectional half-close.
 mod protocol;
 use super::steering::Ingress;
+pub use protocol::http2;
 
 use super::super::super::{
     log,
     traffic::{Flow, Protocol},
 };
 use super::super::{
-    super::ir::{StreamRoute, TlsSocket},
     admission::{Admission, Permit},
     config::{RuntimeConfig, TcpConfig},
-    worker::{Task, Worker},
+    net::route::{StreamRoute, TlsSocket},
+    worker::{Drain, Task, Worker},
 };
 pub use super::listen_tcp as listen;
-use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
+use bytes::{Bytes, BytesMut};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use rustls::pki_types::DnsName;
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use stellio::{
-    net::{TcpListener, TcpStream},
+    net::{BufResult, TcpListener, TcpStream},
     time,
 };
 use tokio::sync::watch;
@@ -74,17 +76,17 @@ pub fn serve<T: 'static>(
         let forward = Rc::new(forward);
         let result = accept(
             &admission,
-            &socket,
+            socket,
             &mut routes,
             &mut connections,
-            |(client, peer), routes, permit, tasks| {
+            |(client, peer), routes, permit| {
                 let routes = routes.clone();
                 let config = config.clone();
                 let forward = forward.clone();
                 let enabled = protocol_enabled.get();
                 let directory = directory.clone();
                 let accepted = std::time::Instant::now();
-                tasks.push(stellio::spawn(async move {
+                async move {
                     let Ok(_) =
                         client_addr(&client, peer, enabled, first_byte_timeout).await
                     else {
@@ -99,46 +101,85 @@ pub fn serve<T: 'static>(
                             error = error.to_string()
                         );
                     }
-                }));
+                }
             },
         )
         .await;
-        drop(socket);
-        // dropping the remaining task handles after the deadline cancels
-        // handshakes and relays, releasing their global admission permits.
-        let _ = time::timeout(config.connection_drain_timeout, async {
-            while connections.next().await.is_some() {}
-        })
-        .await;
-        result
+        (result, drain(connections, config.connection_drain_timeout))
     }
     .boxed_local())
 }
 
-/// retain the same accept future across route changes and connection completions.
-pub async fn accept<T, S: Stream + Unpin>(
+/// the worker polls this alongside replacement listeners, under its own cutoff.
+pub fn drain<F: Future<Output = ()> + 'static>(
+    mut connections: FuturesUnordered<F>,
+    grace: Duration,
+) -> Option<Drain> {
+    if connections.is_empty() {
+        return None;
+    }
+    let end = std::time::Instant::now() + grace;
+    Some(
+        async move {
+            let _ = time::timeout_at(end, async {
+                while connections.next().await.is_some() {}
+            })
+            .await;
+        }
+        .boxed_local(),
+    )
+}
+
+/// linux may surface a pending connection's network error from accept(2).
+fn peer_error(error: &io::Error) -> bool {
+    let Some(code) = error.raw_os_error() else { return false };
+    [
+        libc::ECONNABORTED,
+        libc::ECONNRESET,
+        libc::ETIMEDOUT,
+        libc::ENETDOWN,
+        libc::EPROTO,
+        libc::ENOPROTOOPT,
+        libc::EHOSTDOWN,
+        libc::ENONET,
+        libc::EHOSTUNREACH,
+        libc::EOPNOTSUPP,
+        libc::ENETUNREACH,
+    ]
+    .contains(&code)
+}
+
+/// own the socket only while accepting. a retired listener must leave the
+/// reuseport group before the caller drains its established connections.
+pub async fn accept<T, F: Future<Output = ()>>(
     admission: &Arc<Admission>,
-    listener: &TcpListener,
+    listener: TcpListener,
     routes: &mut watch::Receiver<T>,
-    tasks: &mut S,
-    mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit, &mut S),
+    connections: &mut FuturesUnordered<F>,
+    mut admit: impl FnMut((TcpStream, SocketAddr), &watch::Receiver<T>, Permit) -> F,
 ) -> io::Result<()> {
     let mut accepting = std::pin::pin!(listener.accept());
     let mut accepted = 0;
     loop {
-        let pair = tokio::select! {
+        let result = tokio::select! {
             biased;
             changed = routes.changed() => {
                 if changed.is_err() { return Ok(()) }
                 continue;
             }
-            // both task streams have an exact size, including the empty HTTP queue.
-            Some(_) = tasks.next(), if tasks.size_hint().1 != Some(0) => continue,
-            result = &mut accepting => result?,
+            Some(()) = connections.next(), if !connections.is_empty() => continue,
+            result = &mut accepting => result,
         };
         accepting.set(listener.accept());
-        if let Some(permit) = admission.acquire() {
-            admit(pair, routes, permit, tasks);
+        match result {
+            Ok(pair) => {
+                if let Some(permit) = admission.acquire() {
+                    connections.push(admit(pair, routes, permit));
+                }
+            }
+            // count failed peers against the same fairness budget as new connections.
+            Err(error) if peer_error(&error) => {}
+            Err(error) => return Err(error),
         }
         // a full backlog must not starve handshake, timer and cancellation tasks.
         accepted += 1;
@@ -158,7 +199,7 @@ pub async fn forward(
 ) -> io::Result<()> {
     let Some(address) = routes.borrow().select() else { return Ok(()) };
     ingress
-        .relay(client, address, config.tcp, Vec::new(), Flow::open(Protocol::Tcp))
+        .relay(client, address, config.tcp, Bytes::new(), Flow::open(Protocol::Tcp))
         .await
 }
 
@@ -196,52 +237,67 @@ pub async fn passthrough(
 /// upstream replay must not count these bytes a second time.
 async fn read_prefix(
     reader: &TcpStream,
-    mut buf: &mut [u8],
+    mut wire: BytesMut,
+    end: usize,
     trace: &Flow,
-) -> io::Result<()> {
-    while !buf.is_empty() {
-        let n = reader.read(buf).await?;
+) -> io::Result<BytesMut> {
+    wire.reserve(end - wire.len());
+    while wire.len() < end {
+        let remaining = end - wire.len();
+        let BufResult(result, buf) = reader.recv_limit(wire, remaining).await;
+        wire = buf;
+        let n = result?;
         trace.read(n);
-        // EOF before a complete TLS record cannot be forwarded as a ClientHello.
+        // only a complete TLS record can be replayed upstream.
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        buf = &mut buf[n..];
     }
-    Ok(())
+    Ok(wire)
 }
 
-/// assemble the first handshake across records while retaining every byte for replay.
-async fn client_hello(reader: &TcpStream, trace: &Flow) -> io::Result<(Vec<u8>, String)> {
+/// assemble a fragmented handshake only when the first record is incomplete.
+async fn client_hello(reader: &TcpStream, trace: &Flow) -> io::Result<(Bytes, String)> {
     let invalid = io::ErrorKind::InvalidData;
-    let mut wire = Vec::new();
-    let mut hello = Vec::new();
+    let mut wire = BytesMut::with_capacity(1024);
+    let mut fragments = Vec::new();
     loop {
-        let mut header = [0; 5];
-        read_prefix(reader, &mut header, trace).await?;
-        let [22, 3, 0..=3, high, low] = header else { return Err(invalid.into()) };
+        let start = wire.len() + 5;
+        if start > MAX_FLIGHT {
+            return Err(invalid.into());
+        }
+        wire = read_prefix(reader, wire, start, trace).await?;
+        let [22, 3, 0..=3, high, low] = wire[start - 5..start] else {
+            return Err(invalid.into());
+        };
         let size = usize::from(u16::from_be_bytes([high, low]));
-        let start = wire.len() + header.len();
         let end = start + size;
         if size == 0 || end > MAX_FLIGHT {
             return Err(invalid.into());
         }
-        wire.extend_from_slice(&header);
-        wire.resize(end, 0);
-        read_prefix(reader, &mut wire[start..end], trace).await?;
-        hello.extend_from_slice(&wire[start..end]);
+        wire = read_prefix(reader, wire, end, trace).await?;
+        let payload = &wire[start..end];
+        let hello = if fragments.is_empty() {
+            payload
+        } else {
+            fragments.extend_from_slice(payload);
+            fragments.as_slice()
+        };
         if hello[0] != 1 {
             return Err(invalid.into());
         }
-        if let [_, a, b, c, body @ ..] = hello.as_slice() {
+        if let [_, a, b, c, body @ ..] = hello {
             let size = u32::from_be_bytes([0, *a, *b, *c]) as usize;
             if size + 4 > MAX_FLIGHT - 5 {
                 return Err(invalid.into());
             }
             if let Some(body) = body.get(..size) {
-                let host = server_name(body).ok_or(invalid)?;
-                return Ok((wire, host.to_owned()));
+                let host = server_name(body).ok_or(invalid)?.to_owned();
+                return Ok((wire.freeze(), host));
             }
+        }
+        if fragments.is_empty() {
+            fragments.extend_from_slice(payload);
         }
     }
 }

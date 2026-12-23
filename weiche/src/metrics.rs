@@ -9,7 +9,6 @@ use std::{
         Arc,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::Instant,
 };
 
 /// fixed downstream HTTP protocol labels.
@@ -89,54 +88,36 @@ impl Default for WorkerMetrics {
 }
 
 impl WorkerMetrics {
-    /// start tracking one downstream HTTP request on this worker.
-    pub fn start_request(self: &Arc<Self>, version: Version) -> RequestGuard {
+    /// called synchronously when the downstream request guard is created.
+    pub fn start_request(&self) {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
-        RequestGuard {
-            shard: self.clone(),
-            protocol: protocol_index(version),
-            start: Instant::now(),
-            status: None,
+    }
+
+    /// share the access event's outcome and elapsed time. only completed
+    /// responses contribute a sample to the latency histogram.
+    pub fn finish_request(
+        &self,
+        version: Version,
+        status: Option<StatusCode>,
+        elapsed: u64,
+    ) {
+        let protocol = protocol_index(version);
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.requests[protocol][status_index(status)].fetch_add(1, Ordering::Relaxed);
+        if status.is_none() {
+            return;
         }
+        self.duration_ns[protocol].fetch_add(elapsed, Ordering::Relaxed);
+        let bucket = BUCKETS_NS
+            .iter()
+            .position(|&bound| elapsed <= bound)
+            .unwrap_or(BUCKETS_NS.len());
+        self.buckets[protocol][bucket].fetch_add(1, Ordering::Relaxed);
     }
 
     /// record one upstream HTTP retry attempt.
     pub fn retry(&self) {
         self.retries.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// track a request until the codec completes its response or the stream ends early.
-pub struct RequestGuard {
-    shard: Arc<WorkerMetrics>,
-    protocol: usize,
-    start: Instant,
-    status: Option<StatusCode>,
-}
-
-impl RequestGuard {
-    /// complete the timed downstream response with its encoded status.
-    pub fn finish(mut self, status: StatusCode) {
-        self.status = Some(status);
-    }
-}
-
-impl Drop for RequestGuard {
-    fn drop(&mut self) {
-        self.shard.in_flight.fetch_sub(1, Ordering::Relaxed);
-        self.shard.requests[self.protocol][status_index(self.status)]
-            .fetch_add(1, Ordering::Relaxed);
-        // like Envoy's request timer, only a completed response supplies a latency sample.
-        if self.status.is_none() {
-            return;
-        }
-        let elapsed = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        self.shard.duration_ns[self.protocol].fetch_add(elapsed, Ordering::Relaxed);
-        let bucket = BUCKETS_NS
-            .iter()
-            .position(|&bound| elapsed <= bound)
-            .unwrap_or(BUCKETS_NS.len());
-        self.shard.buckets[self.protocol][bucket].fetch_add(1, Ordering::Relaxed);
     }
 }
 

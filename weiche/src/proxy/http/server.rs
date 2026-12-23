@@ -1,111 +1,160 @@
 //! serve downstream HTTP/1 and HTTP/2 connections on their owning runtime.
-use super::super::super::log;
-use super::super::driver::Driver;
+use super::super::super::{
+    log,
+    traffic::{Flow, Protocol},
+};
 use super::super::{
-    super::ir::{Binding, Listener, ServerTls},
     admission::Permit,
     config::RuntimeConfig,
     io::{AcceptedTls, Io, TlsIo},
     net::tcp,
-    stopped,
-    up::Tunnel,
+    tls::ServerTls,
     worker::{HttpListener, Task, Worker},
 };
-use super::{ProxyService, RequestBody, access::Access, timing::MeasuredBody};
+use super::router::{Hosts, Router};
+use super::{ProxyService, RequestBody, access::RequestGuard};
+use asyncband::shutdown::{self, ShutdownWatch};
 use futures::{FutureExt, stream};
-use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::server::conn::auto::Builder;
-use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
-use stellio::{self as runtime, net::TcpStream, time::timeout};
+use http::Request;
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    net::SocketAddr,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use stellio::{
+    net::TcpStream,
+    time::{timeout, timeout_at},
+};
 use tokio::sync::watch;
+use weiche_http::{Exchange, Service};
+
+/// identity shared by the socket, its live connections and the active router.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    /// local socket address including the IPv4 or IPv6 bind address.
+    pub address: SocketAddr,
+    /// advertised port of the listener.
+    pub port: u16,
+    /// identity of the gateway that accepted the connection.
+    pub gateway_uid: String,
+    /// whether the listener terminates TLS.
+    pub tls: bool,
+}
+
+/// terminating identities and virtual hosts sharing a downstream socket.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listener {
+    pub binding: Binding,
+    /// ordered from most to least specific SNI hostname.
+    pub tls: Vec<Arc<ServerTls>>,
+    /// every reserved listener hostname, including those with no attached rules.
+    pub routes: Hosts<Router>,
+}
+
+impl Listener {
+    /// prefer an exact SNI, then the longest wildcard, then an unrestricted listener.
+    pub fn order_certificates(&mut self) {
+        self.tls.sort_by_key(|tls| {
+            let name = &tls.hostname;
+            std::cmp::Reverse((!name.is_empty() && !name.starts_with("*."), name.len()))
+        });
+    }
+}
 
 /// downstream HTTP/1 and HTTP/2 server configured for one worker.
 pub struct Server {
     /// worker-local routes and connection pools.
     pub service: Rc<ProxyService>,
-    /// strict HTTP/1 server for a TLS connection negotiated with ALPN.
-    http1: http1::Builder,
-    /// cleartext protocol detection and HTTP/2 configuration.
-    builder: Builder<Driver>,
+    /// settings used after TCP admission, independent of listener ownership.
+    nodelay: bool,
+    /// bound incomplete TLS handshakes.
+    handshake: Duration,
+    engine: weiche_http::Server,
+    /// time allowed to finish each request head.
+    header: Duration,
 }
 
 impl Server {
     /// configure protocol limits on cleartext and ALPN-selected servers.
     pub fn new(service: ProxyService, config: &RuntimeConfig) -> Self {
-        let mut builder = Builder::new(Driver);
-        builder
-            .http1()
-            .max_headers(config.http_max_headers)
-            .max_buf_size(config.http_max_buffer);
-        builder
-            .http2()
-            .timer(Driver)
-            .max_concurrent_streams(config.http2_max_concurrent_streams)
-            .max_send_buf_size(config.http_max_buffer)
-            .max_header_list_size(config.http_max_buffer as u32);
-        let mut http1 = http1::Builder::new();
-        http1
-            .max_headers(config.http_max_headers)
-            .max_buf_size(config.http_max_buffer);
-        Self { http1, service: Rc::new(service), builder }
+        Self {
+            engine: weiche_http::Server::new(
+                config.http_max_headers,
+                config.http_max_buffer,
+                config.http2_max_concurrent_streams,
+                config.http_header_timeout,
+                config.downstream_idle_timeout,
+                config.connection_drain_timeout,
+            ),
+            service: Rc::new(service),
+            nodelay: config.tcp.nodelay,
+            handshake: config.tls_handshake_timeout,
+            header: config.http_header_timeout,
+        }
     }
 }
 
 impl Worker {
     /// bind an HTTP socket and watch its certificate table until the accept loop drains.
     pub fn bind_http(
-        self: &Rc<Self>,
+        &self,
         address: SocketAddr,
         listener: &Listener,
     ) -> io::Result<(HttpListener, Task)> {
         let socket = tcp::listen(address, &self.runtime.tcp, self.id)?;
-        let binding = Rc::new(listener.binding());
+        let binding = Rc::new(listener.binding.clone());
         let (certs, mut rx) = watch::channel(Rc::from(listener.tls.as_slice()));
         let http = HttpListener { binding: binding.clone(), certs };
-        let worker = self.clone();
+        let admission = self.admission.clone();
+        let server = self.server.clone();
+        let protocol = self.proxy_protocol.clone();
+        let drain = self.runtime.worker_drain_timeout;
         let task = async move {
-            let (connections, _) = watch::channel(false);
-            // hyper connections run independently so upgraded tunnels can finish draining.
-            tcp::accept(
-                &worker.admission,
-                &socket,
+            let (stop, guard) = shutdown::new();
+            let guard = guard.into_watch();
+            let mut connections = stream::FuturesUnordered::new();
+            let result = tcp::accept(
+                &admission,
+                socket,
                 &mut rx,
-                &mut stream::empty::<()>(),
-                |accepted, certs, permit, _| {
-                    let connection = worker.clone().serve(
+                &mut connections,
+                |accepted, certs, permit| {
+                    server.clone().serve(
                         binding.clone(),
                         certs.borrow().clone(),
                         accepted,
-                        worker.proxy_protocol.get(),
+                        protocol.get(),
                         permit,
-                        connections.subscribe(),
-                    );
-                    runtime::spawn(connection).detach();
+                        guard.clone(),
+                    )
                 },
             )
-            .await?;
-            connections.send_replace(true);
-            let _ =
-                timeout(worker.runtime.worker_drain_timeout, connections.closed()).await;
-            Ok(())
+            .await;
+            stop.request_shutdown();
+            (result, tcp::drain(connections, drain))
         };
         Ok((http, task.boxed_local()))
     }
+}
 
+impl Server {
     /// retain admission through HTTP serving and any subsequent tunnel.
-    pub async fn serve(
+    async fn serve(
         self: Rc<Self>,
         listener: Rc<Binding>,
         certs: Rc<[Arc<ServerTls>]>,
         (stream, peer): (TcpStream, SocketAddr),
         proxy_protocol: bool,
         permit: Permit,
-        mut shutdown: watch::Receiver<bool>,
+        guard: ShutdownWatch,
     ) {
-        if *shutdown.borrow() || shutdown.has_changed().unwrap_or(true) {
+        if guard.is_shutdown_requested() {
             return;
         }
-        if let Err(error) = stream.set_nodelay(self.runtime.tcp.nodelay) {
+        if let Err(error) = stream.set_nodelay(self.nodelay) {
             log!(
                 warn,
                 "failed to set tcp nodelay",
@@ -114,125 +163,113 @@ impl Worker {
             );
             return;
         }
-        let peer = tokio::select! {
-            _ = shutdown.changed() => return,
-            result = tcp::client_addr(&stream, peer, proxy_protocol, tcp::PROXY_HEADER_TIMEOUT) => match result {
-                Ok(peer) => peer,
-                Err(_) => return,
-            },
-        };
-        let (stream, h2, tls_listener) = if listener.tls {
-            let (stream, selected) = tokio::select! {
-                _ = shutdown.changed() => return,
-                result = timeout(self.runtime.tls_handshake_timeout, accept_tls(stream, &certs)) => match result {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(error)) => {
-                        log!(debug, "tls handshake failed", peer = peer.to_string(), error = error.to_string());
-                        return;
-                    }
-                    Err(_) => {
-                        log!(debug, "tls handshake timed out", peer = peer.to_string());
-                        return;
-                    }
-                },
+        let negotiate = async {
+            let peer = tcp::client_addr(
+                &stream,
+                peer,
+                proxy_protocol,
+                tcp::PROXY_HEADER_TIMEOUT,
+            )
+            .await
+            .ok()?;
+            if !listener.tls {
+                let first = Instant::now() + self.header;
+                let h2 = timeout_at(first, tcp::http2(&stream)).await.ok()?.ok()?;
+                return Some((
+                    peer,
+                    Io::downstream(stream, Flow::http(Protocol::Http)),
+                    h2,
+                    None,
+                    first,
+                ));
+            }
+            let handshake = accept_tls(stream, &certs);
+            let (stream, selected) = match timeout(self.handshake, handshake).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    log!(
+                        debug,
+                        "tls handshake failed",
+                        peer = peer.to_string(),
+                        error = error.to_string()
+                    );
+                    return None;
+                }
+                Err(_) => {
+                    log!(debug, "tls handshake timed out", peer = peer.to_string());
+                    return None;
+                }
             };
             let h2 = stream.negotiated_alpn() == Some(b"h2");
-            (Io::tls(stream), Some(h2), Some(selected))
-        } else {
-            (Io::downstream(stream), None, None)
+            Some((
+                peer,
+                Io::tls(stream),
+                h2,
+                Some(selected),
+                Instant::now() + self.header,
+            ))
         };
+        let negotiated = tokio::select! {
+            biased;
+            _ = guard.shutdown_requested() => return,
+            result = negotiate => result,
+        };
+        let Some((peer, stream, h2, tls_listener, first)) = negotiated else { return };
         drop(certs);
-        let drain = self.runtime.connection_drain_timeout;
-        let owner = Rc::new(Owner {
-            _permit: permit,
-            tls_listener,
-            shutdown: shutdown.clone(),
-            drain,
-        });
-        let service = service_fn(|request| {
-            let version = request.version();
-            let metric = self.server.service.measure(version);
-            let mut access = Access::start(peer, &request);
-            let service = self.server.service.clone();
-            let listener = listener.clone();
-            let owner = owner.clone();
-            async move {
-                let exchange = service
-                    .call(
-                        &listener,
-                        owner.tls_listener.as_deref(),
-                        peer,
-                        request.map(RequestBody::Incoming),
-                        access.as_mut(),
-                    )
-                    .await?;
-                if let Some(access) = access {
-                    access.responded(exchange.response.status());
-                }
-                if let Some(tunnel) = exchange.tunnel {
-                    runtime::spawn(owner.relay(tunnel)).detach();
-                }
-                Ok::<_, io::Error>(MeasuredBody::wrap(exchange.response, metric))
-            }
-        });
-        /// drive each hyper connection type through the same graceful shutdown path.
-        macro_rules! serve {
-            ($connection:expr) => {{
-                let mut connection = std::pin::pin!($connection);
-                tokio::select! {
-                    result = &mut connection => {
-                        if let Err(error) = result {
-                            log!(debug, "http connection ended", peer = peer.to_string(), error = error.to_string());
-                        }
-                    }
-                    _ = shutdown.changed() => {
-                        connection.as_mut().graceful_shutdown();
-                        let _ = timeout(drain, connection).await;
-                    }
-                }
-            }};
-        }
-        let server = &self.server;
-        match h2 {
-            Some(true) => {
-                let builder = server.builder.clone().http2_only();
-                serve!(builder.serve_connection(stream, service));
-            }
-            Some(false) => {
-                serve!(server.http1.serve_connection(stream, service).with_upgrades())
-            }
-            None => {
-                serve!(server.builder.serve_connection_with_upgrades(stream, service))
-            }
+        let handler = Handler {
+            service: &self.service,
+            listener: &listener,
+            tls_listener: tls_listener.as_deref(),
+        };
+        let result = if h2 {
+            self.engine.serve_http2(stream, &handler, peer, &guard, first).await
+        } else {
+            self.engine.serve_http1(stream, &handler, peer, &guard, first).await
+        };
+        // a switched HTTP/1 connection keeps its admission slot through tunnel EOF.
+        drop(permit);
+        if let Err(error) = result {
+            log!(
+                debug,
+                "http connection ended",
+                peer = peer.to_string(),
+                error = error.to_string()
+            );
         }
     }
 }
 
-/// admission and listener shutdown state shared with an upgraded connection.
-struct Owner {
-    /// hostname pattern selected during TLS negotiation, including the empty catch-all.
-    tls_listener: Option<String>,
-    /// keep the downstream capacity reserved through tunnel EOF.
-    _permit: Permit,
-    /// observe removal of the accepting listener.
-    shutdown: watch::Receiver<bool>,
-    /// grace period for a tunnel that is still transferring bytes.
-    drain: Duration,
+/// bind the routing context to one negotiated TCP or QUIC connection.
+pub struct Handler<'a> {
+    pub service: &'a ProxyService,
+    pub listener: &'a Binding,
+    pub tls_listener: Option<&'a str>,
 }
 
-impl Owner {
-    /// relay locally and preserve the listener's normal drain interval on shutdown.
-    async fn relay(self: Rc<Self>, tunnel: Tunnel) {
-        let mut relay = std::pin::pin!(tunnel.relay());
-        let result = tokio::select! {
-            result = &mut relay => result,
-            _ = stopped(self.shutdown.clone()) => match timeout(self.drain, relay).await {
-                Ok(result) => result,
-                Err(_) => return,
-            },
-        };
-        if let Err(error) = result {
-            log!(debug, "http tunnel ended", error = error.to_string());
+impl Service for Handler<'_> {
+    fn invalid_request(&self, peer: SocketAddr, request: &Request<()>) {
+        drop(RequestGuard::new(&self.service.metrics, peer, request));
+    }
+
+    fn call(
+        &self,
+        peer: SocketAddr,
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = io::Result<(Exchange, impl FnOnce())>> {
+        let mut guard = RequestGuard::new(&self.service.metrics, peer, &request);
+        async move {
+            let exchange = self
+                .service
+                .call(
+                    self.listener,
+                    self.tls_listener,
+                    peer,
+                    request,
+                    guard.access.as_mut(),
+                )
+                .await?;
+            let status = exchange.status();
+            Ok((exchange, move || guard.finish(status)))
         }
     }
 }
@@ -242,7 +279,7 @@ async fn accept_tls(
     stream: TcpStream,
     certs: &[Arc<ServerTls>],
 ) -> io::Result<(TlsIo, String)> {
-    let handshake = AcceptedTls::accept(stream).await?;
+    let handshake = AcceptedTls::accept(stream, Flow::http(Protocol::Https)).await?;
     let tls = ServerTls::for_sni(certs, handshake.client_hello().server_name())
         .ok_or_else(|| io::Error::other("SNI does not match a listener hostname"))?;
     Ok((handshake.into_stream(tls.config()).await?, tls.hostname.clone()))

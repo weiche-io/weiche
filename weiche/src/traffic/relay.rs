@@ -1,15 +1,11 @@
 //! project sampled downstream counters onto the existing trace vocabulary.
 use super::{Event, Flow, Recorder, Selected, driver_label};
 use std::{
-    cell::Cell,
     collections::HashMap,
     sync::atomic::Ordering::{Acquire, Relaxed},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use std::{io, time::Duration};
-use stellio::{
-    Admission, RelayPermit, RelayProgress, RelayStats, host::CpuProfile, net::TcpStream,
-};
+use stellio::{Admission, RelayProgress, RelayStats, host::CpuProfile};
 
 /// only selected TCP transfers need a timer. a short relay emits its final
 /// counters on completion and a stalled relay emits no empty transfers.
@@ -36,19 +32,6 @@ impl Flow {
             self.record(event, chunk as usize);
             bytes -= chunk;
         }
-    }
-
-    /// a progress sample and the final completion cover disjoint byte ranges.
-    fn advance(&self, previous: &mut RelayProgress, now: RelayProgress) {
-        self.delta(Event::Up, now.upload - previous.upload);
-        self.delta(Event::Down, now.download - previous.download);
-        if now.up_eof && !previous.up_eof {
-            self.record(Event::UpEof, 0);
-        }
-        if now.down_eof && !previous.down_eof {
-            self.record(Event::DownEof, 0);
-        }
-        *previous = now;
     }
 }
 
@@ -78,24 +61,14 @@ impl Drop for Release {
 
 /// follow a connection from the handoff through upstream setup and drain.
 pub struct Activity {
-    /// original admission metadata.
-    pub steering: Steering,
-    /// current stage, including when dropped during an await.
-    pub stage: &'static str,
-    /// admission to the destination ring.
-    admission: Cell<Option<(Admission, Instant)>>,
+    /// live counters also form the snapshot sent to storage.
+    observation: Observation,
+    /// last periodic research record, independent of byte sampling.
+    checkpoint: Instant,
     /// sampled downstream trace.
     flow: Flow,
     /// first reservation, including inbox delay.
     start: Instant,
-    /// latest known cumulative counters, absent before the first observation.
-    last: Cell<Option<RelayProgress>>,
-    /// terminal outcome defaults to cancellation.
-    state: &'static str,
-    /// positive Linux errno where available.
-    errno: Option<i32>,
-    /// final statistics require a successful drain.
-    result: Option<RelayStats>,
 }
 
 impl Activity {
@@ -103,135 +76,110 @@ impl Activity {
     pub fn new(flow: Flow, steering: Steering, start: Instant) -> (Self, Release) {
         steering.admit();
         let release = Release { flow: flow.clone(), start };
-        (
-            Self {
-                steering,
-                stage: "handoff",
-                admission: Cell::new(None),
-                flow,
-                start,
-                last: Cell::new(None),
-                state: "cancelled",
-                errno: None,
-                result: None,
-            },
-            release,
-        )
+        let observation = Observation {
+            steering,
+            stage: "handoff",
+            admission: None,
+            progress: None,
+            state: "cancelled",
+            errno: None,
+            enters: None,
+            buffers: None,
+        };
+        (Self { observation, checkpoint: start, flow, start }, release)
     }
 
     /// capture handoff delay independently of the upstream handshake.
     pub fn adopted(&mut self) {
-        self.steering.dispatch_ns = Some(self.start.elapsed().as_nanos() as u64);
-        self.stage = "connect";
+        self.observation.steering.dispatch_ns =
+            Some(self.start.elapsed().as_nanos() as u64);
+        self.observation.stage = "connect";
     }
 
-    /// classify a terminal error in the stage where it was observed.
-    pub fn outcome(&mut self, result: io::Result<()>) -> io::Result<()> {
-        match result {
-            Ok(()) => {
-                self.state = "ok";
-                Ok(())
-            }
-            Err(error) => {
-                self.errno = error.raw_os_error();
-                if stellio::is_peer_closed(&error) {
-                    self.state = "peer_closed";
-                    return Ok(());
-                }
-                self.state =
-                    if self.stage == "relay" { "relay_failed" } else { "setup_failed" };
-                Err(error)
-            }
+    /// prefix writes share the connect deadline but have their own failure stage.
+    pub fn prefix(&mut self) {
+        self.observation.stage = "prefix";
+    }
+
+    /// count a failure to start the relay in the same stage as a failed transfer.
+    pub fn relaying(&mut self) {
+        self.observation.stage = "relay";
+    }
+
+    /// record the transport's decision without changing the caller's result.
+    pub fn failed(&mut self, errno: Option<i32>, peer_closed: bool) {
+        self.observation.errno = errno;
+        self.observation.state = if peer_closed {
+            "peer_closed"
+        } else if self.observation.stage == "relay" {
+            "relay_failed"
+        } else {
+            "setup_failed"
+        };
+    }
+
+    /// a progress sample and the final completion cover disjoint byte ranges.
+    fn advance(&mut self, now: RelayProgress) {
+        let previous = self.observation.progress.replace(now).unwrap_or_default();
+        self.flow.delta(Event::Up, now.upload - previous.upload);
+        self.flow.delta(Event::Down, now.download - previous.download);
+        if now.up_eof && !previous.up_eof {
+            self.flow.record(Event::UpEof, 0);
+        }
+        if now.down_eof && !previous.down_eof {
+            self.flow.record(Event::DownEof, 0);
         }
     }
 
-    /// update downstream timing exactly once per observed byte.
-    fn advance(&self, sample: RelayProgress) {
-        let mut previous = self.last.replace(Some(sample)).unwrap_or_default();
-        self.flow.advance(&mut previous, sample);
-    }
-
-    /// use the reserved slot even when tracing is disabled.
-    pub async fn relay(
-        &mut self,
-        permit: RelayPermit,
-        client: TcpStream,
-        upstream: TcpStream,
-    ) -> io::Result<()> {
-        self.stage = "relay";
-        let Some(selected) = &self.flow.0 else {
-            return permit.relay(client, upstream).await.map(|_| ());
-        };
-        let mut checkpoint = Instant::now();
-        let report = permit
-            .relay_observed(
-                client,
-                upstream,
-                PERIOD,
-                |admission| self.admission.set(Some((admission, Instant::now()))),
-                |sample| {
-                    self.advance(sample);
-                    if checkpoint.elapsed() >= Duration::from_secs(1) {
-                        self.record("active");
-                        checkpoint = Instant::now();
-                    }
-                    selected.recorder.active.load(Acquire) == selected.generation
-                },
-            )
-            .await?;
-        let mut final_sample = RelayProgress {
-            upload: report.upload,
-            download: report.download,
-            up_eof: true,
-            down_eof: true,
-            completions: report.completions,
-            read_waits: report.read_waits,
-            write_waits: report.write_waits,
-            ..Default::default()
-        };
-        if let Some(lanes) = &report.multishot {
-            for lane in lanes {
-                final_sample.starved += lane.starved;
-                final_sample.short_sends += lane.short_sends;
-            }
+    /// record physical admission only for a sampled flow.
+    pub fn admitted(&mut self, admission: Admission) {
+        if self.flow.0.is_some() {
+            self.checkpoint = Instant::now();
+            let at = self.checkpoint.duration_since(self.start).as_nanos() as u64;
+            self.observation.admission = Some((admission, at));
         }
-
-        self.advance(final_sample);
-        self.result = Some(report);
-        Ok(())
     }
 
-    /// keep the writer off the issuing thread.
+    /// revoking capture also disarms sampling on long-lived transfers.
+    pub fn sample_interval(&self) -> Option<Duration> {
+        let selected = self.flow.0.as_ref()?;
+        (selected.recorder.active.load(Acquire) == selected.generation).then_some(PERIOD)
+    }
+
+    /// byte deltas and periodic research records share one cumulative sample.
+    pub fn sample(&mut self, progress: Option<RelayProgress>) {
+        if let Some(progress) = progress {
+            self.advance(progress);
+        }
+        if self.checkpoint.elapsed() >= Duration::from_secs(1) {
+            self.record("active");
+            self.checkpoint = Instant::now();
+        }
+    }
+
+    /// the final sample includes any bytes since the last checkpoint.
+    pub fn completed(&mut self, report: RelayStats) {
+        self.observation.state = "ok";
+        if self.flow.0.is_some() {
+            self.advance(report.progress);
+            self.observation.enters = Some(report.enters);
+            self.observation.buffers = report.buffers.map(|[a, b]| {
+                [a.shots + b.shots, a.received + b.received, a.recycled + b.recycled]
+            });
+        }
+    }
+
+    /// only the snapshot carries the current CPU and temporary active state.
     fn record(&self, state: &'static str) {
         let Some(selected) = &self.flow.0 else { return };
         let now = Instant::now();
-        let admission = self.admission.get();
+        // safety: sched_getcpu has no arguments or borrowed state.
+        let cpu = unsafe { libc::sched_getcpu() };
         selected.send(Point {
             flow: selected.id,
             t_ns: now.duration_since(selected.recorder.start).as_nanos() as u64,
             elapsed_ns: now.duration_since(self.start).as_nanos() as u64,
-            observation: Some(Observation {
-                steering: self.steering,
-                admission: admission.map(|(a, _)| a),
-                relay_elapsed_ns: admission
-                    .map(|(_, at)| now.duration_since(at).as_nanos() as u64),
-                stage: self.stage,
-                state,
-                errno: self.errno,
-                progress: self.last.get(),
-                // safety: sched_getcpu has no arguments or borrowed state.
-                cpu: unsafe { libc::sched_getcpu() },
-                enters: self.result.as_ref().map(|report| report.enters),
-                buffers: self.result.as_ref().and_then(|r| r.multishot.as_ref()).map(
-                    |[a, b]| {
-                        [
-                            a.shots + b.shots,
-                            a.received + b.received,
-                            a.recycled + b.recycled,
-                        ]
-                    },
-                ),
-            }),
+            observation: Some((cpu, Observation { state, ..self.observation })),
         });
     }
 }
@@ -239,8 +187,8 @@ impl Activity {
 impl Drop for Activity {
     /// account for cancellation even in the handoff queue or during connect.
     fn drop(&mut self) {
-        super::memory::finish(self.state);
-        self.record(self.state);
+        super::memory::finish(self.observation.state);
+        self.record(self.observation.state);
     }
 }
 
@@ -264,22 +212,19 @@ pub struct Point {
     t_ns: u64,
     /// time since the reservation.
     elapsed_ns: u64,
-    /// absent on physical release.
-    observation: Option<Observation>,
+    /// issuing CPU and counters, absent on physical release.
+    observation: Option<(i32, Observation)>,
 }
 
 /// measurements for active checkpoints and terminal outcomes.
+#[derive(Clone, Copy)]
 struct Observation {
     /// original placement.
     steering: Steering,
-    /// physical admission if reached.
-    admission: Option<Admission>,
-    /// elapsed since physical admission. excludes handoff, connect and prefix.
-    relay_elapsed_ns: Option<u64>,
+    /// physical admission and its nanosecond offset from the reservation.
+    admission: Option<(Admission, u64)>,
     /// handoff, connect, prefix or relay.
     stage: &'static str,
-    /// logical processor at the time of observation.
-    cpu: i32,
     /// active, ok, peer_closed, error or cancelled.
     state: &'static str,
     /// positive Linux errno for interrupted or failed transfers when available.
@@ -302,30 +247,33 @@ impl Point {
         profiles: &mut HashMap<i32, CpuProfile>,
         out: &mut Vec<u8>,
     ) {
-        let mut row = serde_json::json!({
-            "v":2, "kind":"release","run":run,"start_us":epoch,"flow":self.flow,"t_ns":self.t_ns,
-            "policy":"capacity","sample_every":r.every.load(Relaxed),"occupied_ns":self.elapsed_ns,
-        });
-        if let Some(o) = &self.observation {
+        let row = if let Some((id, o)) = &self.observation {
+            let admission = o.admission.map(|(a, _)| a);
+            let relay_elapsed = o.admission.map(|(_, at)| self.elapsed_ns - at);
             let cpu = profiles
-                .entry(o.cpu)
-                .or_insert_with(|| CpuProfile::read(o.cpu as usize).unwrap_or_default());
+                .entry(*id)
+                .or_insert_with(|| CpuProfile::read(*id as usize).unwrap_or_default());
             let p = o.progress;
-            row = serde_json::json!({
+            serde_json::json!({
                 "v":2,"kind":"relay","run":run,"start_us":epoch,"flow":self.flow,"t_ns":self.t_ns,
                 "steering":o.steering,"errno":o.errno,"stage":o.stage,
-                "elapsed_ns":self.elapsed_ns,"relay_elapsed_ns":o.relay_elapsed_ns,"state":o.state,"relay_strategy":o.admission.map(|a|driver_label(a.driver)),
-                "concurrency":o.admission.map(|a|a.concurrency),
+                "elapsed_ns":self.elapsed_ns,"relay_elapsed_ns":relay_elapsed,"state":o.state,"relay_strategy":admission.map(|a|driver_label(a.driver)),
+                "concurrency":admission.map(|a|a.concurrency),
                 "policy":"capacity","sample_every":r.every.load(Relaxed),"period_ms":PERIOD.as_millis() as u64,
-                "cpu":o.cpu,"l2_kib":cpu.l2_kib,"max_khz":cpu.max_khz,
+                "cpu":*id,"l2_kib":cpu.l2_kib,"max_khz":cpu.max_khz,
                 "upload":p.map(|s|s.upload),"download":p.map(|s|s.download),
                 "up_eof":p.map(|s|s.up_eof),"down_eof":p.map(|s|s.down_eof),
                 "shared_enters":o.enters,"completions":p.map(|s|s.completions),
                 "read_waits":p.map(|s|s.read_waits),"write_waits":p.map(|s|s.write_waits),
                 "starved":p.map(|s|s.starved),"short_sends":p.map(|s|s.short_sends),"buffers":o.buffers,
                 "backpressured":p.map(|s|s.backpressured),"final":o.state == "ok",
-            });
-        }
+            })
+        } else {
+            serde_json::json!({
+                "v":2, "kind":"release","run":run,"start_us":epoch,"flow":self.flow,"t_ns":self.t_ns,
+                "policy":"capacity","sample_every":r.every.load(Relaxed),"occupied_ns":self.elapsed_ns,
+            })
+        };
         serde_json::to_writer(&mut *out, &row).unwrap();
         out.push(b'\n');
     }

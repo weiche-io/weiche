@@ -3,17 +3,18 @@ use super::super::{
     super::traffic::{Activity, Flow, Steering},
     admission::Permit,
     config::TcpConfig,
-    stopped,
 };
+use asyncband::shutdown::ShutdownWatch;
+use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
     io,
     net::{self, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use stellio::{Handle, RelayPermit, net::TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use stellio::{Handle, Relay, RelayPermit, RelayStats, net::TcpStream, time::timeout};
+use tokio::sync::{mpsc, oneshot};
 
 /// shared gateway state, independent of trace sampling.
 pub struct Directory {
@@ -52,7 +53,7 @@ struct Transfer {
     /// immutable socket options captured at accept.
     tcp: TcpConfig,
     /// downstream handshake prefix, replayed exactly once.
-    prefix: Vec<u8>,
+    prefix: Bytes,
     /// account for a dropped handoff even before it is polled.
     activity: Activity,
 }
@@ -74,18 +75,50 @@ impl Transfer {
             let client = client?;
             self.activity.adopted();
             client.set_nodelay(self.tcp.nodelay)?;
-            let (upstream, relay_permit) = stellio::time::timeout(
-                self.tcp.connect_timeout,
-                self.relay_permit.connect(self.target),
-            )
-            .await??;
-            upstream.set_nodelay(self.tcp.nodelay)?;
-            self.activity.stage = "prefix";
-            let relay_permit = relay_permit.write_all(&upstream, &self.prefix).await?;
-            self.activity.relay(relay_permit, client, upstream).await
+            let session = self.relay_permit.bind(client)?;
+            let deadline = Instant::now() + self.tcp.connect_timeout;
+            let session =
+                stellio::time::timeout_at(deadline, session.connect(self.target))
+                    .await??;
+            session.upstream().set_nodelay(self.tcp.nodelay)?;
+            self.activity.prefix();
+            let session =
+                stellio::time::timeout_at(deadline, session.write_prefix(self.prefix))
+                    .await??;
+            self.activity.relaying();
+            Self::forward(session.relay()?, &mut self.activity).await
         }
         .await;
-        self.activity.outcome(result)
+        match result {
+            Ok(report) => {
+                self.activity.completed(report);
+                Ok(())
+            }
+            Err(error) => Self::failed(&mut self.activity, error),
+        }
+    }
+
+    /// the socket owner drives the same relay through every sample and cancellation.
+    /// an unsampled transfer awaits the kernel directly without scheduling timers.
+    async fn forward(
+        mut relay: Relay,
+        activity: &mut Activity,
+    ) -> io::Result<RelayStats> {
+        activity.admitted(relay.admission());
+        while let Some(period) = activity.sample_interval() {
+            if let Ok(result) = timeout(period, &mut relay).await {
+                return result;
+            }
+            activity.sample(relay.progress());
+        }
+        relay.await
+    }
+
+    /// a peer closing either socket is a normal end to forwarding.
+    fn failed(activity: &mut Activity, error: io::Error) -> io::Result<()> {
+        let closed = stellio::is_peer_closed(&error);
+        activity.failed(error.raw_os_error(), closed);
+        if closed { Ok(()) } else { Err(error) }
     }
 }
 
@@ -138,13 +171,13 @@ impl Directory {
     }
 
     /// keep servicing remote work while the local listeners drain.
-    pub fn start(&self, id: usize, stop: watch::Receiver<bool>) -> stellio::Task<()> {
+    pub fn start(&self, id: usize, stop: ShutdownWatch) -> stellio::Task<()> {
         let lane = &self.lanes[id];
         let mut rx = lane.rx.lock().unwrap().take().expect("one receiver per worker");
         lane.handle.get_or_init(Handle::current);
         stellio::spawn(async move {
             let mut running = FuturesUnordered::new();
-            let stop = stopped(stop);
+            let stop = stop.shutdown_requested();
             tokio::pin!(stop);
             let mut closing = false;
             loop {
@@ -154,9 +187,9 @@ impl Directory {
                         closing = true;
                         rx.close();
                     }
-                    Some(_) = running.next(), if !running.is_empty() => {}
+                    Some(()) = running.next(), if !running.is_empty() => {}
                     job = rx.recv() => match job {
-                        Some(job) => running.push(stellio::spawn(job.serve())),
+                        Some(job) => running.push(job.serve()),
                         None => break,
                     }
                 }
@@ -165,7 +198,7 @@ impl Directory {
         })
     }
 
-    /// only a failed local reservation can cause a cross-worker handoff.
+    /// stay local unless the worker is delayed or has no free relay slot.
     fn reserve(&self, id: usize) -> Option<Reservation<'_>> {
         let local = self.lanes[id].handle.get()?;
         let home = || {
@@ -175,7 +208,9 @@ impl Directory {
                 inbox: None,
             })
         };
-        if let Some(reservation) = home() {
+        const DELAY: Duration = Duration::from_millis(1);
+        let delayed = local.delayed(DELAY);
+        if !delayed && let Some(reservation) = home() {
             return Some(reservation);
         }
         let remote = |owner: usize| {
@@ -185,16 +220,30 @@ impl Directory {
             let relay_permit = handle.try_reserve()?;
             Some(Reservation { owner, relay_permit, inbox: Some(inbox) })
         };
-        match self.lanes.len() {
-            1 => return None,
-            2 => remote(id ^ 1),
-            count => {
-                let mut peers: Vec<_> = (0..count).filter(|&i| i != id).collect();
-                fastrand::shuffle(&mut peers);
-                peers.into_iter().find_map(remote)
-            }
+        let peers = self.lanes.len() - 1;
+        if peers == 0 {
+            return home();
         }
-        .or_else(home)
+        // sample two distinct peers. leave some headroom on a destination
+        // before paying for a voluntary cross-worker transfer.
+        let start = fastrand::usize(..peers);
+        let peer = |offset| (id + 1 + (start + offset) % peers) % self.lanes.len();
+        let best = (0..peers.min(2))
+            .map(peer)
+            .filter_map(|i| {
+                let handle = self.lanes[i].handle.get()?;
+                let slots = handle.capacity();
+                let free = slots.available();
+                (free > slots.limit / 8 && !handle.delayed(DELAY)).then_some((free, i))
+            })
+            .max_by_key(|&(free, _)| free);
+        if let Some((_, i)) = best
+            && let Some(slot) = remote(i)
+        {
+            return Some(slot);
+        }
+        // only exhaust the other lanes when local capacity is actually gone.
+        home().or_else(|| (0..peers).map(peer).find_map(remote)).or_else(home)
     }
 }
 
@@ -205,9 +254,11 @@ impl Ingress {
         client: TcpStream,
         target: SocketAddr,
         tcp: TcpConfig,
-        prefix: Vec<u8>,
+        prefix: Bytes,
         trace: Flow,
     ) -> io::Result<()> {
+        // a cancelled PROXY probe must retire before a relay can own the fd.
+        client.settle().await?;
         let dir = &self.directory;
         let Some(reservation) = dir.reserve(self.id) else {
             Steering::rejected();
@@ -226,7 +277,7 @@ impl Ingress {
         if let Some(inbox) = reservation.inbox {
             let socket = match client.into_std() {
                 Ok(socket) => socket,
-                Err(e) => return transfer.activity.outcome(Err(e)),
+                Err(e) => return Transfer::failed(&mut transfer.activity, e),
             };
             let (done, result) = oneshot::channel();
             inbox.send(Job { socket, transfer, done });

@@ -21,12 +21,12 @@ func main() {
 		return
 	}
 	output := flag.String("out", "run", "new artifact directory")
-	profile := flag.String("profile", "smoke", "smoke or sweep")
+	profile := flag.String("profile", protocolMatrix, protocolMatrix+" or "+streamLimits)
 	blocks := flag.Int("blocks", 4, "paired blocks in multiples of four")
 	ca := flag.String("ca", "cert.pem", "test certificate for preflight")
 	engine := flag.String("kind", "docker", "kind provider (docker or podman)")
 	flag.Parse()
-	if (*engine != "docker" && *engine != "podman") || (*profile != "smoke" && *profile != "sweep") ||
+	if (*engine != "docker" && *engine != "podman") || (*profile != protocolMatrix && *profile != streamLimits) ||
 		*blocks < len(candidates) || *blocks%len(candidates) != 0 || flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
@@ -51,7 +51,7 @@ func main() {
 	}
 	trials := plan(*profile, *blocks)
 	manifest := map[string]any{
-		"Schema": "weiche.bench.h2load.v1", "ID": runID, "Profile": *profile, "Recorded": time.Now().UTC(),
+		"Schema": "weiche.bench.h2load.v2", "ID": runID, "Profile": *profile, "Recorded": time.Now().UTC(),
 		"Revision": command("git", "rev-parse", "HEAD"), "StellioRevision": stellio,
 		"H2load": version, "Go": runtime.Version(), "Kernel": command("uname", "-srmo"),
 		"ClientCPU": json.RawMessage(command("lscpu", "-J")), "TicksPerSecond": number(command("getconf", "CLK_TCK")),
@@ -71,7 +71,7 @@ func main() {
 	check(err)
 	enc := json.NewEncoder(log)
 	for _, t := range trials {
-		fmt.Printf("%04d  %s  %s\n", t.ID, t.Gateway, t.Scenario.Name)
+		fmt.Printf("%04d  %s  %s -> %s\n", t.ID, t.Gateway, t.Scenario.Name, t.Upstream)
 		o := t.execute(*output, roots, &m)
 		check(enc.Encode(o))
 		if o.Failure != "" {
