@@ -76,3 +76,32 @@ pub fn trailers(headers: HeaderMap) -> io::Result<HeaderMap> {
     }
     Ok(headers)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_length_must_match_data_at_fin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, "4".parse().unwrap());
+        let mut length = ContentLength::parse(&headers).unwrap();
+        length.consume(3).unwrap();
+        assert_eq!(length.finish().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        length.consume(1).unwrap();
+        length.finish().unwrap();
+        assert_eq!(length.consume(1).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trailers_cannot_redefine_framing_or_routing() {
+        for name in [header::HOST, header::CONTENT_LENGTH, header::CONNECTION] {
+            let mut fields = HeaderMap::new();
+            fields.insert(name, "1".parse().unwrap());
+            assert_eq!(trailers(fields).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        let mut fields = HeaderMap::new();
+        fields.insert("grpc-status", "0".parse().unwrap());
+        assert_eq!(trailers(fields.clone()).unwrap(), fields);
+    }
+}

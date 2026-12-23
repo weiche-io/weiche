@@ -272,3 +272,63 @@ fn retirement_cancels_a_pending_dial_and_preserves_the_unsent_request() {
         }
     });
 }
+
+#[derive(Default)]
+struct Stalled {
+    started: tokio::sync::Notify,
+    cancelled: tokio::sync::Notify,
+}
+
+impl Service for Stalled {
+    async fn call(
+        &self,
+        _: SocketAddr,
+        request: Request<RequestBody>,
+    ) -> io::Result<(Exchange, impl FnOnce())> {
+        let bytes = request.into_body().collect().await?.to_bytes();
+        if bytes == "stall" {
+            let _guard =
+                std::mem::DropGuard::new(&self.cancelled, |event| event.notify_one());
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok((Exchange::local(StatusCode::OK, bytes), || {}))
+    }
+}
+
+#[test]
+fn cancelling_one_http2_stream_resets_its_handler_and_keeps_the_connection() {
+    run(async {
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let service = Stalled::default();
+        let requests = async {
+            let first = post(&client, Protocol::Http2, Bytes::from_static(b"stall"));
+            tokio::select! {
+                _ = client.send(&(), first, budget(), false) => panic!("expected a pending request"),
+                _ = service.started.notified() => {}
+            }
+            // dropping the client attempt must wake the remote handler via RST_STREAM.
+            service.cancelled.notified().await;
+            echo(&client, Protocol::Http2, Bytes::from_static(b"still open")).await;
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &service) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+#[test]
+fn failed_downstream_delivery_does_not_report_success() {
+    let exchange = Exchange::local(StatusCode::OK, "hello");
+    let result = futures::executor::block_on(exchange.deliver(
+        || panic!("failed delivery reported as complete"),
+        async |_| Err::<(), _>(io::Error::from(io::ErrorKind::BrokenPipe).into()),
+    ));
+    assert_eq!(
+        result.unwrap_err().downcast::<io::Error>().unwrap().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
