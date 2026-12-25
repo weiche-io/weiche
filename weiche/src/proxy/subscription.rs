@@ -9,10 +9,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-/// a live stream renews a cached snapshot without retransmitting it.
+/// only a new snapshot or an explicit withdrawal changes the data plane.
 pub enum Update {
     Snapshot(String, Box<Snapshot>),
-    Heartbeat,
     Withdraw,
 }
 
@@ -22,7 +21,7 @@ pub async fn follow(
     pod: &str,
     updates: mpsc::Sender<Update>,
     mut ack: watch::Receiver<Option<String>>,
-) {
+) -> ! {
     loop {
         if let Err(error) = session(uid, pod, &updates, &mut ack).await {
             log!(warn, "controller disconnected", error = error.to_string());
@@ -45,7 +44,8 @@ async fn session(
         loop {
             let bytes = distribution::read(&mut reader, MAX_SNAPSHOT).await?;
             let next = match bytes.as_slice() {
-                [] => Update::Heartbeat,
+                // heartbeats only keep the transport alive.
+                [] => continue,
                 REVOKED => {
                     updates.send(Update::Withdraw).await?;
                     return Ok(());

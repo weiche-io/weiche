@@ -1,6 +1,6 @@
 [package]
 name = "weiche"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.100"
 description = "A Kubernetes networking gateway"
@@ -29,7 +29,7 @@ kube = { version = "5", default-features = false, features = [
 ] }
 kube-lease-manager = "0.13"
 libc = "0.2"
-mimalloc = "0.1.52"
+mimalloc = { version = "0.1.52", features = ["no_thp"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 regex = "1.13.1"
 ring = "0.17"

@@ -29,6 +29,8 @@ RUN cargo build --release --locked -p weiche --bin weiche \
     && mkdir -m 0700 /traffic
 
 FROM scratch
+# no_thp stops mimalloc requests. also opt out on hosts with THP set to always.
+ENV MIMALLOC_ALLOW_THP=0
 COPY --from=builder /rootfs/ /
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder --chown=65532:65532 /traffic/ /var/lib/weiche-traffic/
