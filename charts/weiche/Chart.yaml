@@ -1,6 +1,32 @@
 apiVersion: v2
 name: weiche
-description: Weiche gateway standard installation
+description: Kubernetes Gateway API implementation in Rust with a Linux io_uring data plane
 type: application
-version: 0.6.0
-appVersion: "0.6.0"
+version: 0.6.1
+appVersion: "0.6.1"
+
+home: https://weiche.io
+icon: https://weiche.io/weiche.svg
+
+sources:
+  - https://github.com/weiche-io/weiche
+
+keywords:
+  - gateway-api
+  - gateway
+  - proxy
+  - kubernetes
+  - rust
+  - io-uring
+  - bpf
+
+annotations:
+  artifacthub.io/category: networking
+  artifacthub.io/license: MIT
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://weiche.io/guide/
+    - name: Configuration
+      url: https://weiche.io/reference/
+    - name: support
+      url: https://github.com/weiche-io/weiche/issues
