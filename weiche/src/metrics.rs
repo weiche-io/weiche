@@ -17,7 +17,7 @@ use std::{
 /// shared proxy metrics registry aggregated only on Prometheus scrapes.
 pub struct ProxyMetrics {
     /// requests that never selected a rule, including early resets.
-    unmatched: Shards,
+    unmatched: Option<Shards>,
     /// only snapshot publication and scrapes need the resource index.
     routes: Mutex<BTreeMap<Arc<Route>, Shards>>,
     /// last applied gateway snapshot revision.
@@ -37,10 +37,10 @@ pub struct ProxyMetrics {
 }
 
 impl ProxyMetrics {
-    /// allocate one metric shard per worker thread.
-    pub fn new(workers: usize) -> Arc<Self> {
+    /// omit HTTP shards entirely when proxy metrics are disabled.
+    pub fn new(workers: usize, enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            unmatched: route::shards(workers, None),
+            unmatched: enabled.then(|| route::shards(workers)),
             routes: Mutex::default(),
             snapshot_revision: AtomicU64::new(0),
             snapshot_reloads_ok: AtomicU64::new(0),
@@ -53,8 +53,8 @@ impl ProxyMetrics {
     }
 
     /// return the shard owned by the given worker index.
-    pub fn worker(&self, id: usize) -> Arc<WorkerMetrics> {
-        self.unmatched[id].clone()
+    pub fn worker(&self, id: usize) -> Option<Arc<WorkerMetrics>> {
+        self.unmatched.as_ref().map(|row| row[id].clone())
     }
 
     /// count each fully acknowledged routing revision once, including across reconnects.

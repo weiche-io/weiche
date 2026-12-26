@@ -8,7 +8,7 @@ use super::super::{
     },
     admission::EndpointKey,
 };
-use super::{server::Binding, wire::ProxyError};
+use super::{router::Route, server::Binding, wire::ProxyError};
 use address::Address;
 use http::{Method, Request, StatusCode, Uri, Version};
 use insomnilog::{Logger, log_info};
@@ -18,7 +18,7 @@ use std::{net::SocketAddr, sync::Arc, time::Instant};
 /// dropping the routing future or delivery callback records a cancellation.
 pub struct RequestGuard {
     /// current worker shard, retained until delivery even after a reload.
-    pub metrics: Arc<WorkerMetrics>,
+    pub metrics: Option<Arc<WorkerMetrics>>,
     version: Version,
     start: Instant,
     status: Option<StatusCode>,
@@ -29,15 +29,17 @@ pub struct RequestGuard {
 impl RequestGuard {
     /// start before the handler's first poll so an immediate reset is counted.
     pub fn new<B>(
-        metrics: &Arc<WorkerMetrics>,
+        metrics: Option<&Arc<WorkerMetrics>>,
         listener: &Binding,
         peer: SocketAddr,
         request: &Request<B>,
     ) -> Self {
         let start = Instant::now();
-        metrics.start_request();
+        if let Some(metrics) = metrics {
+            metrics.start_request();
+        }
         Self {
-            metrics: metrics.clone(),
+            metrics: metrics.cloned(),
             version: request.version(),
             start,
             status: None,
@@ -67,7 +69,9 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        self.metrics.finish_request(self.version, self.status, elapsed);
+        if let Some(metrics) = &self.metrics {
+            metrics.finish_request(self.version, self.status, elapsed);
+        }
         if let Some(access) = &self.access {
             access.write(self, elapsed);
         }
@@ -90,6 +94,8 @@ pub struct Access {
     gateway_namespace: Arc<str>,
     gateway: Arc<str>,
     pub listener: Option<Arc<str>>,
+    /// selected resource, independent of the optional metrics exporter.
+    pub route: Option<Arc<Route>>,
     /// zero-based position in the original resource.
     pub rule_index: Option<usize>,
     /// routing decision or final upstream response.
@@ -124,6 +130,7 @@ impl Access {
             gateway_namespace: listener.gateway_namespace.clone(),
             gateway: listener.gateway.clone(),
             listener: None,
+            route: None,
             rule_index: None,
             outcome: "local",
             retries: 0,
@@ -147,7 +154,7 @@ impl Access {
             Version::HTTP_3 => "HTTP/3.0",
             _ => "HTTP/?",
         };
-        let route = guard.metrics.route.as_deref();
+        let route = self.route.as_deref();
         let mut index = itoa::Buffer::new();
         let rule = self.rule_index.map_or("null", |i| index.format(i));
         let backend = self.service_name.as_deref().and_then(|s| s.split_once('/'));

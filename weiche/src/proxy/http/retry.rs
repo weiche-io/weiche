@@ -28,7 +28,9 @@ impl ProxyService {
             }
             // a cancellation during backoff never dispatched another attempt.
             if policy.is_some_and(|p| remaining < p.attempts) {
-                guard.metrics.retry();
+                if let Some(metrics) = &guard.metrics {
+                    metrics.retry();
+                }
                 if let Some(access) = &mut guard.access {
                     access.retries += 1;
                 }

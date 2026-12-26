@@ -81,7 +81,7 @@ pub struct ProxyService {
     pool: Client<EndpointKey>,
     tcp: super::config::TcpConfig,
     /// worker-local cache-line-aligned metric shard.
-    metrics: Arc<WorkerMetrics>,
+    metrics: Option<Arc<WorkerMetrics>>,
     /// alternative services for the HTTPS sockets with a bound QUIC endpoint.
     advertised: RefCell<BTreeMap<SocketAddr, (Rc<Binding>, HeaderValue)>>,
 }
@@ -91,7 +91,7 @@ impl ProxyService {
     pub fn new(
         snapshot: Arc<PublishedSnapshot>,
         runtime: &RuntimeConfig,
-        metrics: Arc<WorkerMetrics>,
+        metrics: Option<Arc<WorkerMetrics>>,
     ) -> Self {
         let (view, endpoints) = WorkerView::prepare(snapshot, None);
         let tcp = runtime.tcp;
@@ -182,8 +182,11 @@ impl ProxyService {
         let selection = router
             .find(&hostname, request, is_grpc(request), start, &view.clusters)
             .ok_or(ProxyError::NoRoute)?;
-        guard.metrics = guard.metrics.matched(&view.snapshot.routes[selection.route]);
+        if let Some(metrics) = &mut guard.metrics {
+            *metrics = metrics.matched(&view.snapshot.routes[selection.route]);
+        }
         if let Some(access) = &mut guard.access {
+            access.route = Some(view.snapshot.gateway.routes[selection.route].clone());
             access.rule_index = Some(selection.rule_index);
         }
         Ok(selection)

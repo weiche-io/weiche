@@ -63,9 +63,7 @@ fn status_index(status: Option<StatusCode>) -> usize {
 #[repr(align(64))]
 pub struct WorkerMetrics {
     /// worker index used to select the matching shard on a route.
-    pub id: usize,
-    /// absent before routing or if no rule matched.
-    pub route: Option<Arc<Route>>,
+    id: usize,
     /// requests started minus finished on this worker.
     in_flight: AtomicI64,
     /// response outcomes indexed by [protocol][status_class].
@@ -124,11 +122,9 @@ impl WorkerMetrics {
 pub type Shards = Arc<[Arc<WorkerMetrics>]>;
 
 /// allocate only on configuration changes, never while serving a request.
-pub fn shards(workers: usize, route: Option<Arc<Route>>) -> Shards {
+pub fn shards(workers: usize) -> Shards {
     (0..workers)
-        .map(|id| {
-            Arc::new(WorkerMetrics { id, route: route.clone(), ..Default::default() })
-        })
+        .map(|id| Arc::new(WorkerMetrics { id, ..Default::default() }))
         .collect()
 }
 
@@ -140,13 +136,14 @@ fn live(shards: &Shards) -> bool {
 impl ProxyMetrics {
     /// map snapshot-local indices back to stable names across hot reloads.
     pub fn bind_routes(&self, routes: &[Arc<Route>]) -> Vec<Shards> {
+        let Some(unmatched) = &self.unmatched else { return Vec::new() };
         let mut registry = self.routes.lock().unwrap();
         let slots = routes
             .iter()
             .map(|route| {
                 registry
                     .entry(route.clone())
-                    .or_insert_with(|| shards(self.unmatched.len(), Some(route.clone())))
+                    .or_insert_with(|| shards(unmatched.len()))
                     .clone()
             })
             .collect();
@@ -157,13 +154,17 @@ impl ProxyMetrics {
 
     /// release the registry before walking worker counters or formatting samples.
     pub fn render_routes(&self, out: &mut String) {
-        let mut rows = vec![self.unmatched.clone()];
-        self.routes.lock().unwrap().retain(|_, s| {
+        let Some(unmatched) = &self.unmatched else { return };
+        let mut rows = vec![(None, unmatched.clone())];
+        self.routes.lock().unwrap().retain(|route, s| {
             let keep = live(s);
-            rows.push(s.clone());
+            rows.push((Some(route.clone()), s.clone()));
             keep
         });
-        let samples: Vec<_> = rows.iter().map(|row| Sample::read(row)).collect();
+        let samples: Vec<_> = rows
+            .into_iter()
+            .map(|(route, row)| Sample::read(route.as_deref(), &row))
+            .collect();
         out.push_str("# HELP weiche_route_requests_total Downstream outcomes by matched Gateway API route, including cancellations.\n# TYPE weiche_route_requests_total counter\n");
         for s in &samples {
             for (p, proto) in PROTOCOLS.iter().enumerate() {
@@ -228,9 +229,9 @@ struct Sample {
 
 impl Sample {
     /// aggregate disjoint buckets once for consistent count and overflow values.
-    fn read(row: &Shards) -> Self {
+    fn read(route: Option<&Route>, row: &Shards) -> Self {
         // Kubernetes resource names cannot contain quotes, backslashes or newlines.
-        let labels = match &row[0].route {
+        let labels = match route {
             Some(r) => format!(
                 r#"route_kind="{}",route_namespace="{}",route="{}""#,
                 r.kind, r.namespace, r.name

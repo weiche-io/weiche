@@ -166,7 +166,7 @@ pub async fn run(
     placement: Placement,
 ) -> anyhow::Result<()> {
     let policy = Arc::new(policy);
-    let metrics = ProxyMetrics::new(policy.workers.get());
+    let metrics = ProxyMetrics::new(policy.workers.get(), policy.metrics_addr.is_some());
     let (writer, reader) = config::channel(metrics.clone());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
     let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));

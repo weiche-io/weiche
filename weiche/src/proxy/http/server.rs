@@ -251,7 +251,12 @@ pub struct Handler<'a> {
 
 impl Service for Handler<'_> {
     fn invalid_request(&self, peer: SocketAddr, request: &Request<()>) {
-        drop(RequestGuard::new(&self.service.metrics, self.listener, peer, request));
+        drop(RequestGuard::new(
+            self.service.metrics.as_ref(),
+            self.listener,
+            peer,
+            request,
+        ));
     }
 
     fn call(
@@ -259,8 +264,12 @@ impl Service for Handler<'_> {
         peer: SocketAddr,
         request: Request<RequestBody>,
     ) -> impl Future<Output = io::Result<(Exchange, impl FnOnce())>> {
-        let mut guard =
-            RequestGuard::new(&self.service.metrics, self.listener, peer, &request);
+        let mut guard = RequestGuard::new(
+            self.service.metrics.as_ref(),
+            self.listener,
+            peer,
+            &request,
+        );
         async move {
             let exchange = self
                 .service
