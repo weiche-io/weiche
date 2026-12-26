@@ -135,10 +135,12 @@ metadata:
 
 The setting applies to new HTTP, HTTPS, TLS passthrough and raw TCP connections.
 Weiche consumes the header before processing the application stream. For HTTP, a
-TCP4 or TCP6 source becomes `ClientAddr` in the access log. Weiche appends the
-effective client IP to the upstream `X-Forwarded-For` chain. Direct connections
-without a header keep their socket peer and application bytes. The same peer
-address is used for v1 `UNKNOWN` and v2 `LOCAL`.
+TCP4 or TCP6 source becomes `client_addr` in the #link(
+  "../reference/#logs",
+)[access log]. Weiche appends the effective client IP to the upstream
+`X-Forwarded-For` chain. Direct connections without a header keep their socket
+peer and application bytes. The same peer address is used for v1 `UNKNOWN` and
+v2 `LOCAL`.
 
 After a complete signature, a malformed or timed-out header closes the
 connection. The header deadline is five seconds. On raw TCP, Weiche waits up to
