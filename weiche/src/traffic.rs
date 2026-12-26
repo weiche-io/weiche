@@ -280,7 +280,6 @@ impl Capture {
             let writer = thread::Builder::new().name("weiche-traffic".into()).spawn(
                 move || {
                     let _ = super::affinity::pin(cpu);
-                    super::logging::prepare_thread();
                     storage::run(r, directory(), epoch);
                 },
             )?;
@@ -332,13 +331,12 @@ pub fn join_writer() -> io::Result<()> {
         .unwrap()
         .join()
         .map_err(|_| io::Error::other("traffic writer panicked"))?;
-    super::log!(
-        info,
-        "traffic recorder stopped",
+    tracing::info!(
         written = r.written.load(Relaxed),
         dropped = r.dropped.load(Relaxed),
         errors = r.errors.load(Relaxed),
-        drained = true
+        drained = true,
+        "traffic recorder stopped"
     );
     Ok(())
 }

@@ -15,6 +15,22 @@ use std::{
 };
 use weiche_http::{Deadlines, Timeouts};
 
+/// gateway API resource identity, independent of rule or listener changes.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Route {
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+/// one compiled rule retains its position even if invalid siblings were dropped.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Rule {
+    route: usize,
+    index: usize,
+    action: Action,
+}
+
 /// action selected after a route matches.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Action {
@@ -121,12 +137,17 @@ impl Default for Http {
 
 /// routing decisions retained across asynchronous admission and forwarding.
 pub struct Selection {
+    /// resource slot and original spec.rules index for this match.
+    pub route: usize,
+    pub rule_index: usize,
     /// whether the selected route uses native gRPC forwarding and errors.
     pub grpc: bool,
     /// listener rule and its response filters.
     pub rule: Arc<Filters>,
     /// selected target and backend-specific filters.
     pub backend: Option<SelectedBackend>,
+    /// retain the Service reference even if its cluster could not be resolved.
+    pub service_name: Option<Arc<str>>,
     /// cross-origin decision made before request filters or upstream forwarding.
     pub cors: Option<cors::Decision>,
     /// request and attempt deadlines.
@@ -141,8 +162,6 @@ pub struct SelectedBackend {
     pub cluster: Rc<Cluster>,
     /// transformations configured on this reference.
     pub filters: Arc<Filters>,
-    /// name to report even when the Service has no ready endpoints.
-    pub service_name: Option<Arc<str>>,
 }
 
 /// decoded first values, borrowing from the URI when no unescaping is necessary.
@@ -316,23 +335,32 @@ impl<T> Hosts<T> {
 /// one listener's ordered match indices reference a single copy of each rule.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Router {
+    /// Gateway listener section selected by the request authority.
+    pub listener: Arc<str>,
     http: Hosts<Vec<usize>>,
     grpc: Hosts<Vec<usize>>,
     matches: Vec<(Http, usize)>,
-    actions: Vec<Action>,
+    rules: Vec<Rule>,
 }
 
 impl Router {
     /// each hostname shares both the predicates and their forwarding action.
-    pub fn add(&mut self, hosts: &[String], matches: Vec<Http>, action: Action) {
+    pub fn add(
+        &mut self,
+        hosts: &[String],
+        matches: Vec<Http>,
+        route: usize,
+        rule_index: usize,
+        action: Action,
+    ) {
         let start = self.matches.len();
         let table = if matches!(matches[0].path, PathMatch::Grpc(_)) {
             &mut self.grpc
         } else {
             &mut self.http
         };
-        let index = self.actions.len();
-        self.actions.push(action);
+        let index = self.rules.len();
+        self.rules.push(Rule { route, index: rule_index, action });
         self.matches.extend(matches.into_iter().map(|m| (m, index)));
         for host in hosts {
             table.entry(host).extend(start..self.matches.len());
@@ -367,7 +395,7 @@ impl Router {
             &self.http
         };
         let mut routes = table.matching(hostname).flat_map(|(_, routes)| routes);
-        let (http, action, backend) = routes.find_map(|&index| {
+        let (http, rule, backend) = routes.find_map(|&index| {
             let (http, action) = &self.matches[index];
             let expected = http.method.as_deref();
             let direct = expected.is_none_or(|m| m == method.as_str());
@@ -376,25 +404,30 @@ impl Router {
             {
                 return None;
             }
-            let action = &self.actions[*action];
+            let rule = &self.rules[*action];
+            let action = &rule.action;
             let backend = weighted_by(&action.backends, |b| b.weight);
             (direct
                 || action.filters.cors.is_some()
                 || backend.is_some_and(|b| b.filters.cors.is_some()))
-            .then_some((http, action, backend))
+            .then_some((http, rule, backend))
         })?;
+        let action = &rule.action;
         let cors = backend
             .and_then(|b| b.filters.cors.as_ref())
             .or(action.filters.cors.as_ref())
             .map(|policy| cors::Decision::new(policy, method, headers));
+        let service_name = backend.and_then(|b| b.service_name.clone());
         let backend = backend.and_then(|b| {
             Some(SelectedBackend {
                 cluster: clusters[b.cluster?].clone(),
                 filters: b.filters.clone(),
-                service_name: b.service_name.clone(),
             })
         });
         Some(Selection {
+            route: rule.route,
+            rule_index: rule.index,
+            service_name,
             grpc: matches!(http.path, PathMatch::Grpc(_)),
             rule: action.filters.clone(),
             backend,

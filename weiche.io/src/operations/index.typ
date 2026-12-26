@@ -63,9 +63,10 @@ kubectl -n edge-gateways exec deployment/public -- /usr/local/bin/weiche ready
 = Interpret HTTP responses <responses>
 
 Inspect the #link("../reference/#logs")[JSON access event] for the request. Use
-`ServiceName` and `ServiceAddr` to tell whether Weiche selected a backend and
-attempted an endpoint. An upstream application can return the same HTTP status
-as a local error.
+`route_kind`, `route_namespace`, `route` and `rule_index` to locate the matching
+rule. Check `backend` for the selected Service and `backend_addr` for the last
+attempted endpoint. For a `503`, `outcome="no_endpoints"` means Weiche found no
+ready endpoint. With `outcome="backend"`, the backend returned the `503`.
 
 ```sh
 kubectl -n weiche-system logs deployment/weiche --all-pods=true --tail=50
@@ -98,7 +99,9 @@ kubectl -n edge-gateways logs deployment/public --all-pods=true --tail=50
 )
 
 For native gRPC, inspect `grpc-status` even on HTTP 200. Weiche uses `12` for an
-unmatched RPC, `14` for backend failures and `4` for a timeout.
+unmatched RPC, `14` for backend failures and `4` for a timeout. In the access
+log, `status` records the HTTP response code. Check `outcome` for local errors
+such as `no_route`, `invalid_backend` or `timeout`.
 
 = Inspect metrics <metrics>
 
@@ -126,27 +129,61 @@ curl -fsS http://127.0.0.1:19090/metrics
 
 The #link("../reference/#metrics")[bundled scrape configuration] adds
 `namespace`, `pod`, `release` and `weiche_role` labels, plus `gateway` for
-proxies. To compare request rates across protocol and status classes for
-`public`, run this PromQL query.
+proxies. The proxy counts each request once under its selected route.
+`namespace` identifies the proxy's namespace and `route_namespace` identifies
+the namespace of the HTTPRoute or GRPCRoute.
+
+For requests per second by HTTPRoute and status class on `public`, run this
+query. The `echo` route from the guide appears under
+`route_namespace="default"`.
 
 ```promql
-sum by (protocol, status) (
-  rate(weiche_http_requests_total{namespace="edge-gateways",gateway="public"}[5m])
+sum by (route_namespace, route, status) (
+  rate(weiche_route_requests_total{
+    namespace="edge-gateways", gateway="public", route_kind="HTTPRoute"
+  }[5m])
 )
 ```
 
-The counter groups HTTP/1, HTTP/2 and HTTP/3 requests by status class and counts
-cancellations separately as `cancelled`. The duration histogram includes
-completed requests through downstream response encoding. For the 95th percentile
-in seconds by Gateway, use the histogram buckets.
+To see all traffic through the Gateway, sum across routes. This includes
+GRPCRoute requests and requests that never matched a rule. The latter have
+`route_kind="unmatched"`, `route_namespace="-"` and `route="-"`.
+
+```promql
+sum by (protocol, status) (
+  rate(weiche_route_requests_total{
+    namespace="edge-gateways", gateway="public"
+  }[5m])
+)
+```
+
+The counter reports cancelled requests as `status="cancelled"`. The duration
+histogram covers completed requests through downstream response encoding. For
+the 95th percentile in seconds by Gateway, sum the buckets across routes and
+replicas before calculating the quantile.
 
 ```promql
 histogram_quantile(0.95,
   sum by (namespace, gateway, le) (
-    rate(weiche_http_request_duration_seconds_bucket[5m])
+    rate(weiche_route_request_duration_seconds_bucket[5m])
   )
 )
 ```
+
+== Check log delivery <log-health>
+
+Expand *Logging* on the *Weiche · Gateways* dashboard. The first three metrics
+below separate `kind="operational"` on both roles from `kind="access"` on
+proxies.
+
+- `weiche_log_records_written_total` counts records in batches written in full
+  to stdout.
+- `weiche_log_queue_depth` counts records waiting for the writer. A sustained
+  increase can indicate a slow stdout reader.
+- `weiche_log_records_dropped_total` counts new records rejected by full queues.
+  These drops do not affect request metrics.
+- `weiche_log_write_errors_total` counts failed stdout batches. A partial write
+  can deliver some records before the error.
 
 = Check controller and proxy health <health>
 
@@ -167,8 +204,8 @@ histogram_quantile(0.95,
   metrics enabled and are documented under #link(
     "../traffic/#worker-metrics",
   )[worker metrics].
-- Use `weiche_http_requests_in_flight` to track concurrent work and
-  `weiche_upstream_retries_total` to see how often the proxy retries requests.
+- Use `weiche_route_requests_in_flight` to track concurrent work and
+  `weiche_route_retries_total` to see how often the proxy retries requests.
 
 = Capture downstream traffic <capture>
 

@@ -14,7 +14,7 @@ use super::{
     admission::{Cluster, EndpointKey},
     config::{PublishedSnapshot, RuntimeConfig},
 };
-use access::Access;
+use access::RequestGuard;
 use http::{HeaderValue, Method, Request, StatusCode, Version, header, uri::Authority};
 use router::Selection;
 use server::Binding;
@@ -75,13 +75,15 @@ impl WorkerView {
 
 /// worker-local HTTP routing and upstream forwarding service.
 pub struct ProxyService {
+    /// index of the worker that owns the access queue.
+    worker: usize,
     /// current route snapshot for new requests.
     view: RefCell<WorkerView>,
     /// pool reconciled when the active snapshot changes.
     pool: Client<EndpointKey>,
     tcp: super::config::TcpConfig,
     /// worker-local cache-line-aligned metric shard.
-    metrics: Arc<WorkerMetrics>,
+    metrics: Option<Arc<WorkerMetrics>>,
     /// alternative services for the HTTPS sockets with a bound QUIC endpoint.
     advertised: RefCell<BTreeMap<SocketAddr, (Rc<Binding>, HeaderValue)>>,
 }
@@ -89,9 +91,10 @@ pub struct ProxyService {
 impl ProxyService {
     /// initialize a service and its active endpoint generations.
     pub fn new(
+        worker: usize,
         snapshot: Arc<PublishedSnapshot>,
         runtime: &RuntimeConfig,
-        metrics: Arc<WorkerMetrics>,
+        metrics: Option<Arc<WorkerMetrics>>,
     ) -> Self {
         let (view, endpoints) = WorkerView::prepare(snapshot, None);
         let tcp = runtime.tcp;
@@ -106,6 +109,7 @@ impl ProxyService {
         });
         pool.reconcile(&endpoints, |key| connector::origin(key, tcp));
         Self {
+            worker,
             view: RefCell::new(view),
             advertised: RefCell::default(),
             pool,
@@ -152,7 +156,7 @@ impl ProxyService {
         authority: &Authority,
         request: &Request<RequestBody>,
         start: Instant,
-        grpc: bool,
+        guard: &mut RequestGuard,
     ) -> Result<Selection, ProxyError> {
         let view = self.view.borrow();
         let hostname = authority.host().to_ascii_lowercase();
@@ -176,9 +180,20 @@ impl ProxyService {
         if tls_listener.is_some_and(|selected| selected != pattern) {
             return Err(ProxyError::Misdirected);
         }
-        router
-            .find(&hostname, request, grpc, start, &view.clusters)
-            .ok_or(ProxyError::NoRoute)
+        if let Some(access) = &mut guard.access {
+            access.listener = Some(router.listener.clone());
+        }
+        let selection = router
+            .find(&hostname, request, is_grpc(request), start, &view.clusters)
+            .ok_or(ProxyError::NoRoute)?;
+        if let Some(metrics) = &mut guard.metrics {
+            *metrics = metrics.matched(&view.snapshot.routes[selection.route]);
+        }
+        if let Some(access) = &mut guard.access {
+            access.route = Some(view.snapshot.gateway.routes[selection.route].clone());
+            access.rule_index = Some(selection.rule_index);
+        }
+        Ok(selection)
     }
 
     /// route the original request and apply response filters to the selected response.
@@ -188,7 +203,7 @@ impl ProxyService {
         tls_listener: Option<&str>,
         peer: SocketAddr,
         mut request: Request<RequestBody>,
-        access: Option<&mut Access>,
+        guard: &mut RequestGuard,
     ) -> io::Result<Exchange> {
         let start = Instant::now();
         let version = request.version();
@@ -213,34 +228,33 @@ impl ProxyService {
             || (version == Version::HTTP_3
                 && request.headers().contains_key(header::UPGRADE))
         {
-            return finish(ProxyError::UnsupportedUpgrade.response(false)?, None);
+            return finish(guard.error(ProxyError::UnsupportedUpgrade, false)?, None);
         }
         if !wire::decoded(request.headers()) {
-            return finish(ProxyError::UnsupportedCoding.response(false)?, None);
+            return finish(guard.error(ProxyError::UnsupportedCoding, false)?, None);
         }
         let authority = match normalize_authority(&mut request) {
             Ok(authority) => authority,
-            Err(error) => return finish(error.response(false)?, None),
+            Err(error) => return finish(guard.error(error, false)?, None),
         };
         join_cookies(request.headers_mut());
-        let grpc = is_grpc(&request);
-        let selection = match self.select(
-            listener,
-            tls_listener,
-            &authority,
-            &request,
-            start,
-            grpc,
-        ) {
-            Ok(selection) => selection,
-            Err(error) => return finish(error.response(grpc)?, None),
-        };
+        let selection =
+            match self.select(listener, tls_listener, &authority, &request, start, guard)
+            {
+                Ok(selection) => selection,
+                Err(error) => {
+                    return finish(guard.error(error, is_grpc(&request))?, None);
+                }
+            };
         let exchange = if selection.cors.as_ref().is_some_and(|c| c.preflight) {
+            if let Some(access) = &mut guard.access {
+                access.outcome = "preflight";
+            }
             Exchange::local(StatusCode::NO_CONTENT, "")
         } else {
-            self.forward(listener, peer, request, &authority, &selection, access)
+            self.forward(listener, peer, request, &authority, &selection, guard)
                 .await
-                .or_else(|error| error.response(selection.grpc))?
+                .or_else(|error| guard.error(error, selection.grpc))?
         };
         finish(exchange, Some(selection))
     }
@@ -253,7 +267,7 @@ impl ProxyService {
         request: Request<RequestBody>,
         original: &Authority,
         selection: &Selection,
-        mut access: Option<&mut Access>,
+        guard: &mut RequestGuard,
     ) -> Result<Exchange, ProxyError> {
         let limit = hops::max_forwards(&request)?;
         if limit == Some(0) {
@@ -264,15 +278,18 @@ impl ProxyService {
         if let Some(r) =
             rule.redirect.as_ref().or_else(|| backend?.filters.redirect.as_ref())
         {
+            if let Some(access) = &mut guard.access {
+                access.outcome = "redirect";
+            }
             let location = filter::location(r, listener, original, request.uri())?;
             let mut exchange = Exchange::local(r.status, "");
             exchange.headers_mut().insert(header::LOCATION, location);
             return Ok(exchange);
         }
-        let backend = backend.ok_or(ProxyError::InvalidBackend)?;
-        if let Some(access) = access.as_deref_mut() {
-            access.service_name = backend.service_name.clone();
+        if let Some(access) = &mut guard.access {
+            access.service_name = selection.service_name.clone();
         }
+        let backend = backend.ok_or(ProxyError::InvalidBackend)?;
         let filters = &backend.filters;
         let cluster = &backend.cluster;
         let upgrade = Upgrade::request(&request, cluster.spec.protocol)
@@ -307,7 +324,10 @@ impl ProxyService {
         }
         let request = Request::from_parts(head, body);
         let mut exchange =
-            self.dispatch(cluster, request, upgrade, selection, access).await?;
+            self.dispatch(cluster, request, upgrade, selection, guard).await?;
+        if let Some(access) = &mut guard.access {
+            access.outcome = "backend";
+        }
         strip_hop_headers(exchange.headers_mut());
         Ok(exchange)
     }

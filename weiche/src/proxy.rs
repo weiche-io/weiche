@@ -17,7 +17,7 @@ use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
 use asyncband::shutdown::{self, Shutdown, ShutdownGuard, ShutdownWatch};
-use config::{GatewaySnapshot, RuntimeConfig};
+use config::RuntimeConfig;
 use net::ListenerGroup;
 use std::{mem::DropGuard, num::NonZeroUsize, sync::Arc, thread};
 use stellio::{MAX_RELAYS, Runtime};
@@ -166,7 +166,8 @@ pub async fn run(
     placement: Placement,
 ) -> anyhow::Result<()> {
     let policy = Arc::new(policy);
-    let (writer, reader) = config::channel(GatewaySnapshot::default());
+    let metrics = ProxyMetrics::new(policy.workers.get(), policy.metrics_addr.is_some());
+    let (writer, reader) = config::channel(metrics.clone());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
     let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
     let traffic = Arc::new(super::traffic::Capture::new(
@@ -174,7 +175,6 @@ pub async fn run(
         admission.clone(),
         listeners.steering.clone(),
     ));
-    let metrics = ProxyMetrics::new(policy.workers.get());
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
     let metrics_directory = listeners.steering.clone();
@@ -200,7 +200,6 @@ pub async fn run(
         watch_affinity
             .apply()
             .context("restore snapshot subscription CPU affinity")?;
-        super::logging::prepare_thread();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -222,11 +221,10 @@ pub async fn run(
         let policy = policy.clone();
         let admission = admission.clone();
         let listeners = listeners.clone();
-        let worker_metrics = metrics.worker(id);
+        let worker_metrics = metrics.clone();
         let cpu = placement.worker_cpu(id);
         let started = threads.spawn(&guard, format!("weiche-worker-{id}"), move |stop| {
             affinity::pin(cpu)?;
-            super::logging::prepare_thread();
             let mut io = runtime(&policy, id).context("create Stellio worker")?;
             io.block_on(worker::run(
                 id,
@@ -248,7 +246,7 @@ pub async fn run(
         policy,
         admission,
         listeners.clone(),
-        metrics.worker(0),
+        metrics,
         guard.watch(),
     )
     .await;

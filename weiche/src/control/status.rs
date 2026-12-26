@@ -1,6 +1,6 @@
 //! report gateway and route conditions for the applied worker revision.
 use super::{
-    CONTROLLER_NAME, Resources,
+    CONTROLLER_NAME, Inputs, Resources,
     compile::RouteReports,
     resolve::RefError,
     service::{Plan, Programming, Rejection},
@@ -14,7 +14,10 @@ use kube::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write as _,
+};
 
 /// condition type, truth value, reason and user-facing message.
 type Cond<'a> = (&'a str, bool, &'a str, &'a str);
@@ -420,4 +423,43 @@ async fn update_policies(
         .await?;
     }
     Ok(())
+}
+
+/// expose the same parent decisions as status, including resources with no
+/// routable rules. the parent index distinguishes separate references to the
+/// same Gateway, while section and port identify the listener constraints.
+pub fn route_conditions(inputs: &Inputs<'_>, reports: &RouteReports<'_>) -> String {
+    let mut out = String::new();
+    macro_rules! collect {
+        ($store:ident, $kind:literal) => {
+            for (gateway, parents) in &inputs.$store {
+                let namespace = gateway.namespace.as_deref().unwrap_or_default();
+                for &(route, index, parent) in parents {
+                    let key = (route.metadata.uid.as_deref(), index);
+                    let Some(report) = reports.get(&key) else { continue };
+                    let source = route.metadata.namespace.as_deref().unwrap_or_default();
+                    let name = route.metadata.name.as_deref().unwrap_or_default();
+                    // escape a rejected parent section before including it in the exposition.
+                    let section = parent.section_name.as_deref().unwrap_or("-")
+                        .replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+                    let port = parent.port.map_or_else(|| "-".into(), |p| p.to_string());
+                    for (condition, truth) in [
+                        ("Accepted", report.accepted),
+                        ("ResolvedRefs", report.refs_error.is_none()),
+                        ("PartiallyInvalid", report.partially_invalid.is_some()),
+                    ] {
+                        let _ = writeln!(
+                            out,
+                            r#"weiche_control_route_condition{{gateway_namespace="{}",gateway="{}",route_kind="{}",route_namespace="{}",route="{}",parent_index="{}",section="{}",port="{}",condition="{}"}} {}"#,
+                            namespace, gateway.name, $kind, source, name, index, section,
+                            port, condition, u8::from(truth)
+                        );
+                    }
+                }
+            }
+        };
+    }
+    collect!(http_routes, "HTTPRoute");
+    collect!(grpc_routes, "GRPCRoute");
+    out
 }

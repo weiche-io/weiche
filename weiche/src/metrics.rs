@@ -1,169 +1,85 @@
 //! lock-free per-worker metrics and Prometheus text exposition.
 pub mod server;
 
-use http::{StatusCode, Version};
+mod route;
+use super::proxy::http::router::Route;
+pub use route::{Shards, WorkerMetrics};
 pub use server::{listen_addr, start};
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     sync::{
-        Arc,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
-/// fixed downstream HTTP protocol labels.
-const PROTOCOLS: [&str; 3] = ["http1", "http2", "http3"];
-
-/// fixed HTTP status class labels, including cancelled requests.
-const STATUSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "cancelled"];
-
-/// latency histogram bucket upper bounds in nanoseconds.
-const BUCKETS_NS: [u64; 12] = [
-    500_000,
-    1_000_000,
-    2_500_000,
-    5_000_000,
-    10_000_000,
-    25_000_000,
-    50_000_000,
-    100_000_000,
-    250_000_000,
-    500_000_000,
-    1_000_000_000,
-    5_000_000_000,
-];
-
-/// string forms matching BUCKETS_NS in seconds.
-const BUCKETS_LE: [&str; 12] = [
-    "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5",
-    "1", "5",
-];
-
-/// map an HTTP version to its fixed protocol label index.
-fn protocol_index(version: Version) -> usize {
-    match version {
-        Version::HTTP_3 => 2,
-        Version::HTTP_2 => 1,
-        _ => 0,
-    }
-}
-
-/// map an optional HTTP status to its fixed status class label index.
-fn status_index(status: Option<StatusCode>) -> usize {
-    match status.as_ref().map(StatusCode::as_u16) {
-        Some(100..=199) => 0,
-        Some(200..=299) => 1,
-        Some(300..=399) => 2,
-        Some(400..=499) => 3,
-        Some(500..=599) => 4,
-        _ => 5,
-    }
-}
-
-/// single-writer worker shard padded to avoid cross-core cache-line bouncing.
-#[repr(align(64))]
-pub struct WorkerMetrics {
-    /// requests started minus finished on this worker.
-    in_flight: AtomicI64,
-    /// response outcomes indexed by [protocol][status_class].
-    requests: [[AtomicU64; 6]; 3],
-    /// non-cumulative completed response buckets, including the overflow bucket.
-    buckets: [[AtomicU64; BUCKETS_NS.len() + 1]; 3],
-    /// total request duration in nanoseconds indexed by [protocol].
-    duration_ns: [AtomicU64; 3],
-    /// upstream HTTP retry attempts issued by this worker.
-    retries: AtomicU64,
-}
-
-impl Default for WorkerMetrics {
-    fn default() -> Self {
-        Self {
-            in_flight: AtomicI64::new(0),
-            requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-            buckets: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-            duration_ns: std::array::from_fn(|_| AtomicU64::new(0)),
-            retries: AtomicU64::new(0),
-        }
-    }
-}
-
-impl WorkerMetrics {
-    /// called synchronously when the downstream request guard is created.
-    pub fn start_request(&self) {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// share the access event's outcome and elapsed time. only completed
-    /// responses contribute a sample to the latency histogram.
-    pub fn finish_request(
-        &self,
-        version: Version,
-        status: Option<StatusCode>,
-        elapsed: u64,
-    ) {
-        let protocol = protocol_index(version);
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
-        self.requests[protocol][status_index(status)].fetch_add(1, Ordering::Relaxed);
-        if status.is_none() {
-            return;
-        }
-        self.duration_ns[protocol].fetch_add(elapsed, Ordering::Relaxed);
-        let bucket = BUCKETS_NS
-            .iter()
-            .position(|&bound| elapsed <= bound)
-            .unwrap_or(BUCKETS_NS.len());
-        self.buckets[protocol][bucket].fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// record one upstream HTTP retry attempt.
-    pub fn retry(&self) {
-        self.retries.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 /// shared proxy metrics registry aggregated only on Prometheus scrapes.
 pub struct ProxyMetrics {
-    /// one cache-line-aligned shard per Stellio worker.
-    workers: Box<[Arc<WorkerMetrics>]>,
+    /// requests that never selected a rule, including early resets.
+    unmatched: Option<Shards>,
+    /// only snapshot publication and scrapes need the resource index.
+    routes: Mutex<BTreeMap<Arc<Route>, Shards>>,
     /// last applied gateway snapshot revision.
     snapshot_revision: AtomicU64,
     /// successful snapshot reloads.
     snapshot_reloads_ok: AtomicU64,
-    /// failed snapshot reloads.
+    /// snapshots rejected during decoding.
     snapshot_reloads_err: AtomicU64,
+    /// workers that scheduled a retry after failing to bind a listener.
+    bind_retries: AtomicU64,
+    /// live controller stream, independent of retained data-plane readiness.
+    connected: AtomicU64,
+    /// a nonempty desired snapshot has not yet reached all workers.
+    pending: AtomicU64,
     /// 1 when all workers have bound the active snapshot, else 0.
     ready: AtomicU64,
 }
 
 impl ProxyMetrics {
-    /// allocate one metric shard per worker thread.
-    pub fn new(workers: usize) -> Arc<Self> {
-        let shards = (0..workers)
-            .map(|_| Arc::new(WorkerMetrics::default()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+    /// omit HTTP shards entirely when proxy metrics are disabled.
+    pub fn new(workers: usize, enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            workers: shards,
+            unmatched: enabled.then(|| route::shards(workers)),
+            routes: Mutex::default(),
             snapshot_revision: AtomicU64::new(0),
             snapshot_reloads_ok: AtomicU64::new(0),
             snapshot_reloads_err: AtomicU64::new(0),
+            connected: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            bind_retries: AtomicU64::new(0),
             ready: AtomicU64::new(0),
         })
     }
 
     /// return the shard owned by the given worker index.
-    pub fn worker(&self, id: usize) -> Arc<WorkerMetrics> {
-        self.workers[id].clone()
+    pub fn worker(&self, id: usize) -> Option<Arc<WorkerMetrics>> {
+        self.unmatched.as_ref().map(|row| row[id].clone())
     }
 
-    /// record a snapshot reload outcome and revision.
-    pub fn snapshot_reloaded(&self, revision: Option<usize>) {
-        if let Some(rev) = revision {
-            self.snapshot_revision.store(rev as u64, Ordering::Relaxed);
+    /// count each fully acknowledged routing revision once, including across reconnects.
+    pub fn snapshot_state(&self, desired: Option<usize>, serving: Option<usize>) {
+        self.pending.store(u64::from(desired != serving), Ordering::Relaxed);
+        if let Some(rev) = serving
+            && self.snapshot_revision.swap(rev as u64, Ordering::Relaxed) != rev as u64
+        {
             self.snapshot_reloads_ok.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.snapshot_reloads_err.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// count an undecodable snapshot independently of transport reconnects.
+    pub fn snapshot_rejected(&self) {
+        self.snapshot_reloads_err.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// report each worker reconciliation that needs to retry a bind.
+    pub fn bind_retry(&self) {
+        self.bind_retries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// reflect the lifetime of the authenticated subscription.
+    pub fn set_connected(&self, connected: bool) {
+        self.connected.store(u64::from(connected), Ordering::Relaxed);
     }
 
     /// record whether the proxy readiness marker is active.
@@ -180,80 +96,7 @@ impl ProxyMetrics {
         directory: &super::proxy::net::steering::Directory,
     ) -> String {
         let mut out = String::with_capacity(4096);
-        let mut in_flight: i64 = 0;
-        let mut requests = [[0u64; 6]; 3];
-        let mut buckets = [[0u64; BUCKETS_NS.len() + 1]; 3];
-        let mut duration_ns = [0u64; 3];
-        let mut retries = 0u64;
-        for shard in &self.workers {
-            in_flight += shard.in_flight.load(Ordering::Relaxed);
-            retries += shard.retries.load(Ordering::Relaxed);
-            for p in 0..3 {
-                duration_ns[p] += shard.duration_ns[p].load(Ordering::Relaxed);
-                for s in 0..6 {
-                    requests[p][s] += shard.requests[p][s].load(Ordering::Relaxed);
-                }
-                for (total, local) in buckets[p].iter_mut().zip(&shard.buckets[p]) {
-                    *total += local.load(Ordering::Relaxed);
-                }
-            }
-        }
-        let _ = writeln!(
-            out,
-            "# HELP weiche_http_requests_total Downstream HTTP request outcomes, including cancelled streams."
-        );
-        let _ = writeln!(out, "# TYPE weiche_http_requests_total counter");
-        for (p, proto) in PROTOCOLS.iter().enumerate() {
-            for (s, status) in STATUSES.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "weiche_http_requests_total{{protocol=\"{proto}\",status=\"{status}\"}} {}",
-                    requests[p][s]
-                );
-            }
-        }
-        let _ = writeln!(
-            out,
-            "# HELP weiche_http_request_duration_seconds Time from request handling to downstream response encoding for completed requests."
-        );
-        let _ = writeln!(out, "# TYPE weiche_http_request_duration_seconds histogram");
-        for (p, proto) in PROTOCOLS.iter().enumerate() {
-            let mut cumulative = 0u64;
-            for (b, le) in BUCKETS_LE.iter().enumerate() {
-                cumulative += buckets[p][b];
-                let _ = writeln!(
-                    out,
-                    "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"{le}\"}} {cumulative}"
-                );
-            }
-            // derive count and +Inf from the same bucket reads as the finite buckets.
-            let total = cumulative + buckets[p][BUCKETS_NS.len()];
-            let _ = writeln!(
-                out,
-                "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"+Inf\"}} {total}"
-            );
-            let _ = writeln!(
-                out,
-                "weiche_http_request_duration_seconds_sum{{protocol=\"{proto}\"}} {:.9}",
-                duration_ns[p] as f64 / 1e9
-            );
-            let _ = writeln!(
-                out,
-                "weiche_http_request_duration_seconds_count{{protocol=\"{proto}\"}} {total}"
-            );
-        }
-        let _ = writeln!(
-            out,
-            "# HELP weiche_http_requests_in_flight Currently executing HTTP requests."
-        );
-        let _ = writeln!(out, "# TYPE weiche_http_requests_in_flight gauge");
-        let _ = writeln!(out, "weiche_http_requests_in_flight {}", in_flight.max(0));
-        let _ = writeln!(
-            out,
-            "# HELP weiche_upstream_retries_total Total upstream HTTP retry attempts."
-        );
-        let _ = writeln!(out, "# TYPE weiche_upstream_retries_total counter");
-        let _ = writeln!(out, "weiche_upstream_retries_total {retries}");
+        self.render_routes(&mut out);
         let _ = writeln!(
             out,
             "# HELP weiche_downstream_connections_active Active downstream connection permits."
@@ -288,7 +131,7 @@ impl ProxyMetrics {
         );
         let _ = writeln!(
             out,
-            "# HELP weiche_snapshot_reloads_total Total gateway snapshot reload attempts."
+            "# HELP weiche_snapshot_reloads_total Fully bound local revisions or snapshot decode failures."
         );
         let _ = writeln!(out, "# TYPE weiche_snapshot_reloads_total counter");
         let _ = writeln!(
@@ -301,11 +144,30 @@ impl ProxyMetrics {
             "weiche_snapshot_reloads_total{{result=\"error\"}} {}",
             self.snapshot_reloads_err.load(Ordering::Relaxed)
         );
+        out.push_str("# HELP weiche_controller_connected Whether the proxy has an authenticated controller stream.\n# TYPE weiche_controller_connected gauge\n");
+        let _ = writeln!(
+            out,
+            "weiche_controller_connected {}",
+            self.connected.load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP weiche_snapshot_pending Whether a desired routing revision is awaiting workers.\n# TYPE weiche_snapshot_pending gauge\n");
+        let _ = writeln!(
+            out,
+            "weiche_snapshot_pending {}",
+            self.pending.load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP weiche_listener_bind_retries_total Worker reconciliations requiring another listener bind attempt.\n# TYPE weiche_listener_bind_retries_total counter\n");
+        let _ = writeln!(
+            out,
+            "weiche_listener_bind_retries_total {}",
+            self.bind_retries.load(Ordering::Relaxed)
+        );
         let _ = writeln!(out, "# HELP weiche_ready Whether the proxy is ready to serve.");
         let _ = writeln!(out, "# TYPE weiche_ready gauge");
         let _ = writeln!(out, "weiche_ready {}", self.ready.load(Ordering::Relaxed));
         super::traffic::render_workers(&mut out, directory);
         super::traffic::render(&mut out);
+        super::logging::render(&mut out);
         out
     }
 }
@@ -319,12 +181,23 @@ pub struct ControlMetrics {
     gateways_total: AtomicU64,
     gateways_accepted: AtomicU64,
     gateways_programmed: AtomicU64,
+    /// immutable parent decisions from the latest completed compilation.
+    route_conditions: Mutex<Arc<str>>,
 }
 
 impl ControlMetrics {
     /// record whether this controller replica holds the writer lease.
     pub fn set_leader(&self, leader: bool) {
         self.leader.store(u64::from(leader), Ordering::Relaxed);
+        if !leader {
+            self.set_route_conditions(String::new());
+        }
+    }
+
+    /// replace all parents at once so removed routes disappear on the next scrape.
+    pub fn set_route_conditions(&self, conditions: String) {
+        let text = conditions.into();
+        *self.route_conditions.lock().unwrap() = text;
     }
 
     /// record the outcome and gateway counts of one reconcile pass.
@@ -385,6 +258,10 @@ impl ControlMetrics {
             "weiche_control_gateways{{state=\"programmed\"}} {}",
             self.gateways_programmed.load(Ordering::Relaxed)
         );
+        let conditions = self.route_conditions.lock().unwrap().clone();
+        out.push_str("# HELP weiche_control_route_condition Gateway API route parent condition from the latest compilation.\n# TYPE weiche_control_route_condition gauge\n");
+        out.push_str(&conditions);
+        super::logging::render(&mut out);
         out
     }
 }

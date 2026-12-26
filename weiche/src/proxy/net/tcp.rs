@@ -3,10 +3,7 @@ mod protocol;
 use super::steering::Ingress;
 pub use protocol::http2;
 
-use super::super::super::{
-    log,
-    traffic::{Flow, Protocol},
-};
+use super::super::super::traffic::{Flow, Protocol};
 use super::super::{
     admission::{Admission, Permit},
     config::{RuntimeConfig, TcpConfig},
@@ -42,12 +39,7 @@ pub async fn client_addr(
     protocol::read(stream, peer, first_byte_timeout)
         .await
         .inspect_err(|error| {
-            log!(
-                debug,
-                "proxy protocol header failed",
-                peer = peer.to_string(),
-                error = error.to_string()
-            );
+            tracing::debug!(%peer, %error, "proxy protocol header failed");
         })
 }
 
@@ -94,12 +86,7 @@ pub fn serve<T: 'static>(
                     };
                     let ingress = Ingress { directory, id, permit, accepted };
                     if let Err(error) = forward(ingress, client, routes, &config).await {
-                        log!(
-                            debug,
-                            "stream relay failed",
-                            peer = peer.to_string(),
-                            error = error.to_string()
-                        );
+                        tracing::debug!(%peer, %error, "stream relay failed");
                     }
                 }
             },

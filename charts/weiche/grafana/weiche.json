@@ -1,9 +1,18 @@
 {
   "uid": "weiche",
-  "title": "Weiche",
+  "title": "Weiche · Gateways",
+  "links": [
+    {
+      "type": "link",
+      "title": "Explore routes",
+      "url": "/d/weiche-routes/weiche-routes",
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
   "tags": ["weiche", "gateway-api", "prometheus"],
   "schemaVersion": 41,
-  "version": 2,
+  "version": 4,
   "refresh": "30s",
   "time": { "from": "now-1h", "to": "now" },
   "templating": {
@@ -148,7 +157,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))",
           "legendFormat": "Request rate",
           "instant": false,
           "range": true,
@@ -196,7 +205,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval])) / (sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=~\"[1-5]xx\"}[$__rate_interval])) > 0)",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval])) / (sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=~\"[1-5]xx\"}[$__rate_interval])) > 0)",
           "legendFormat": "5xx share",
           "instant": false,
           "range": true,
@@ -244,7 +253,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
           "legendFormat": "p95 latency",
           "instant": false,
           "range": true,
@@ -344,7 +353,7 @@
       "id": 25,
       "title": "Gateway comparison",
       "type": "table",
-      "description": "Totals and latency percentiles cover the selected time range. Counts are estimates adjusted for counter resets. The 5xx share excludes cancellations. Latency includes completed streams and is capped at 5 s in the histogram. Click a gateway to focus the proxy panels.",
+      "description": "Totals and latency percentiles cover the selected time range. Counts are estimates adjusted for counter resets. The 5xx share excludes cancellations. Latency includes completed streams and is capped at 5 s in the histogram. Includes unmatched requests. Select a Gateway to inspect its routes or focus the proxy panels.",
       "gridPos": { "x": 0, "y": 4, "w": 24, "h": 6 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "fieldConfig": {
@@ -364,6 +373,11 @@
               {
                 "id": "links",
                 "value": [
+                  {
+                    "title": "Routes on ${__value.raw}",
+                    "url": "/d/weiche-routes/weiche-routes?from=${__from}&to=${__to}&${datasource:queryparam}&var-namespace=${__data.fields[\"Namespace\"]}&var-gateway=${__value.raw}&${controller_namespace:queryparam}",
+                    "targetBlank": false
+                  },
                   {
                     "title": "Inspect ${__value.raw}",
                     "url": "?from=${__from}&to=${__to}&${datasource:queryparam}&var-namespace=${__data.fields[\"Namespace\"]}&var-gateway=${__value.raw}&${controller_namespace:queryparam}",
@@ -489,7 +503,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "label_join(sum by (namespace, gateway) (increase(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\")",
+          "expr": "label_join(sum by (namespace, gateway) (increase(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\")",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -497,7 +511,7 @@
         },
         {
           "refId": "B",
-          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"4xx\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"4xx\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -505,7 +519,7 @@
         },
         {
           "refId": "C",
-          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -513,7 +527,7 @@
         },
         {
           "refId": "D",
-          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__range])) / (sum by (namespace, gateway) (increase(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=~\"[1-5]xx\"}[$__range])) > 0), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__range])) / (sum by (namespace, gateway) (increase(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=~\"[1-5]xx\"}[$__range])) > 0), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -521,7 +535,7 @@
         },
         {
           "refId": "E",
-          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"cancelled\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"cancelled\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -529,7 +543,7 @@
         },
         {
           "refId": "F",
-          "expr": "max by (scope) (label_join(histogram_quantile(0.5, sum by (namespace, gateway, le) (increase(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range]))), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(histogram_quantile(0.5, sum by (namespace, gateway, le) (increase(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range]))), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -537,7 +551,7 @@
         },
         {
           "refId": "G",
-          "expr": "max by (scope) (label_join(histogram_quantile(0.95, sum by (namespace, gateway, le) (increase(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range]))), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(histogram_quantile(0.95, sum by (namespace, gateway, le) (increase(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range]))), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -545,7 +559,7 @@
         },
         {
           "refId": "H",
-          "expr": "max by (scope) (label_join(clamp_min(sum by (namespace, gateway) (increase(weiche_http_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range])) - sum by (namespace, gateway) (increase(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"5([.]0+)?\"}[$__range])), 0), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(clamp_min(sum by (namespace, gateway) (increase(weiche_route_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range])) - sum by (namespace, gateway) (increase(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"5([.]0+)?\"}[$__range])), 0), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -553,7 +567,7 @@
         },
         {
           "refId": "I",
-          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_upstream_retries_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
+          "expr": "max by (scope) (label_join(sum by (namespace, gateway) (increase(weiche_route_retries_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__range])), \"scope\", \" / \", \"namespace\", \"gateway\"))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -657,7 +671,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (namespace, gateway) (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))",
+          "expr": "sum by (namespace, gateway) (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))",
           "legendFormat": "{{gateway}} · {{namespace}}",
           "instant": false,
           "range": true,
@@ -701,7 +715,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (namespace, gateway) (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval])) / (sum by (namespace, gateway) (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=~\"[1-5]xx\"}[$__rate_interval])) > 0)",
+          "expr": "sum by (namespace, gateway) (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval])) / (sum by (namespace, gateway) (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=~\"[1-5]xx\"}[$__rate_interval])) > 0)",
           "legendFormat": "{{gateway}} · {{namespace}}",
           "instant": false,
           "range": true,
@@ -775,7 +789,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",protocol=\"http1\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",protocol=\"http1\"}[$__rate_interval]))",
           "legendFormat": "HTTP/1",
           "instant": false,
           "range": true,
@@ -783,7 +797,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",protocol=\"http2\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",protocol=\"http2\"}[$__rate_interval]))",
           "legendFormat": "HTTP/2",
           "instant": false,
           "range": true,
@@ -791,7 +805,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",protocol=\"http3\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",protocol=\"http3\"}[$__rate_interval]))",
           "legendFormat": "HTTP/3",
           "instant": false,
           "range": true,
@@ -892,7 +906,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"2xx\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"2xx\"}[$__rate_interval]))",
           "legendFormat": "2xx",
           "instant": false,
           "range": true,
@@ -900,7 +914,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"3xx\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"3xx\"}[$__rate_interval]))",
           "legendFormat": "3xx",
           "instant": false,
           "range": true,
@@ -908,7 +922,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"1xx\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"1xx\"}[$__rate_interval]))",
           "legendFormat": "1xx",
           "instant": false,
           "range": true,
@@ -916,7 +930,7 @@
         },
         {
           "refId": "D",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"4xx\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"4xx\"}[$__rate_interval]))",
           "legendFormat": "4xx",
           "instant": false,
           "range": true,
@@ -924,7 +938,7 @@
         },
         {
           "refId": "E",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval]))",
           "legendFormat": "5xx",
           "instant": false,
           "range": true,
@@ -932,7 +946,7 @@
         },
         {
           "refId": "F",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"cancelled\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"cancelled\"}[$__rate_interval]))",
           "legendFormat": "cancelled",
           "instant": false,
           "range": true,
@@ -1006,7 +1020,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"4xx\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"4xx\"}[$__rate_interval]))",
           "legendFormat": "4xx",
           "instant": false,
           "range": true,
@@ -1014,7 +1028,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"5xx\"}[$__rate_interval]))",
           "legendFormat": "5xx",
           "instant": false,
           "range": true,
@@ -1022,7 +1036,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum (rate(weiche_http_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"cancelled\"}[$__rate_interval]))",
+          "expr": "sum (rate(weiche_route_requests_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",status=\"cancelled\"}[$__rate_interval]))",
           "legendFormat": "Cancelled",
           "instant": false,
           "range": true,
@@ -1104,7 +1118,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
           "legendFormat": "p50",
           "instant": false,
           "range": true,
@@ -1112,7 +1126,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
           "legendFormat": "p95",
           "instant": false,
           "range": true,
@@ -1120,7 +1134,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
           "legendFormat": "p99",
           "instant": false,
           "range": true,
@@ -1166,7 +1180,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (namespace, gateway, le) (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (namespace, gateway, le) (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])))",
           "legendFormat": "{{gateway}} · {{namespace}}",
           "instant": false,
           "range": true,
@@ -1231,7 +1245,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "clamp_min(clamp_min(sum (rate(weiche_http_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])) - sum (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"1([.]0+)?\"}[$__rate_interval])), 0) - clamp_min(sum (rate(weiche_http_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])) - sum (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"5([.]0+)?\"}[$__rate_interval])), 0), 0)",
+          "expr": "clamp_min(clamp_min(sum (rate(weiche_route_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])) - sum (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"1([.]0+)?\"}[$__rate_interval])), 0) - clamp_min(sum (rate(weiche_route_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])) - sum (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"5([.]0+)?\"}[$__rate_interval])), 0), 0)",
           "legendFormat": "1–5 s",
           "instant": false,
           "range": true,
@@ -1239,7 +1253,7 @@
         },
         {
           "refId": "B",
-          "expr": "clamp_min(sum (rate(weiche_http_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])) - sum (rate(weiche_http_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"5([.]0+)?\"}[$__rate_interval])), 0)",
+          "expr": "clamp_min(sum (rate(weiche_route_request_duration_seconds_count{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval])) - sum (rate(weiche_route_request_duration_seconds_bucket{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",le=~\"5([.]0+)?\"}[$__rate_interval])), 0)",
           "legendFormat": "> 5 s",
           "instant": false,
           "range": true,
@@ -1386,7 +1400,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (namespace, gateway) (weiche_http_requests_in_flight{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"})",
+          "expr": "sum by (namespace, gateway) (weiche_route_requests_in_flight{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"})",
           "legendFormat": "{{gateway}} · {{namespace}}",
           "instant": false,
           "range": true,
@@ -1505,7 +1519,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (namespace, gateway) (rate(weiche_upstream_retries_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))",
+          "expr": "sum by (namespace, gateway) (rate(weiche_route_retries_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))",
           "legendFormat": "{{gateway}} · {{namespace}}",
           "instant": false,
           "range": true,
@@ -1681,7 +1695,7 @@
       "id": 14,
       "title": "Configuration reloads",
       "type": "timeseries",
-      "description": "Successful and failed snapshot applications on proxies in the Gateway selection. A reload is not a pod restart.",
+      "description": "Applied counts new local routing revisions acknowledged by all workers. Decode failures and worker bind retries are separate events.",
       "gridPos": { "x": 12, "y": 60, "w": 12, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "fieldConfig": {
@@ -1712,7 +1726,7 @@
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "Failed" },
+            "matcher": { "id": "byName", "options": "Decode failed" },
             "properties": [
               {
                 "id": "color",
@@ -1743,7 +1757,15 @@
         {
           "refId": "B",
           "expr": "sum (rate(weiche_snapshot_reloads_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\",result=\"error\"}[$__rate_interval]))",
-          "legendFormat": "Failed",
+          "legendFormat": "Decode failed",
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum (rate(weiche_listener_bind_retries_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]))",
+          "legendFormat": "Worker bind retries",
           "instant": false,
           "range": true,
           "format": "time_series"
@@ -1751,10 +1773,82 @@
       ]
     },
     {
+        "id": 49,
+        "title": "Controller stream by pod",
+        "type": "timeseries",
+        "description": "A disconnected proxy can keep serving its last snapshot. One means connected.",
+        "gridPos": {
+          "x": 0,
+          "y": 67,
+          "w": 12,
+          "h": 7
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "min": 0,
+            "max": 1,
+            "decimals": 0,
+            "custom": {
+              "lineInterpolation": "stepAfter",
+              "spanNulls": false
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "refId": "A",
+            "expr": "weiche_controller_connected{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}",
+            "legendFormat": "{{namespace}} / {{pod}}",
+            "range": true
+          }
+        ]
+    },
+    {
+        "id": 50,
+        "title": "Pending configuration by pod",
+        "type": "timeseries",
+        "description": "One means workers have yet to acknowledge the latest nonempty routing revision.",
+        "gridPos": {
+          "x": 12,
+          "y": 67,
+          "w": 12,
+          "h": 7
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "min": 0,
+            "max": 1,
+            "decimals": 0,
+            "custom": {
+              "lineInterpolation": "stepAfter",
+              "spanNulls": false
+            }
+          },
+          "overrides": []
+        },
+        "targets": [
+          {
+            "refId": "A",
+            "expr": "weiche_snapshot_pending{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}",
+            "legendFormat": "{{namespace}} / {{pod}}",
+            "range": true
+          }
+        ]
+    },
+    {
       "id": 33,
       "title": "Proxy health",
       "type": "row",
-      "gridPos": { "x": 0, "y": 67, "w": 24, "h": 1 },
+      "gridPos": { "x": 0, "y": 74, "w": 24, "h": 1 },
       "collapsed": true,
       "panels": [
         {
@@ -1762,7 +1856,7 @@
           "title": "Readiness by gateway",
           "type": "timeseries",
           "description": "A failed scrape counts as unavailable. Pods absent from discovery are not counted; no targets is not 100% readiness.",
-          "gridPos": { "x": 0, "y": 68, "w": 12, "h": 7 },
+          "gridPos": { "x": 0, "y": 75, "w": 12, "h": 7 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -1808,8 +1902,8 @@
           "id": 15,
           "title": "Snapshot revision",
           "type": "timeseries",
-          "description": "Highest applied revision across replicas. A new controller or proxy can restart the sequence.",
-          "gridPos": { "x": 12, "y": 68, "w": 12, "h": 7 },
+          "description": "Last fully bound routing revision on each proxy. Revisions are local to each process and restart with the pod.",
+          "gridPos": { "x": 12, "y": 75, "w": 12, "h": 7 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -1843,8 +1937,8 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "max by (namespace, gateway) (weiche_snapshot_revision{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"})",
-              "legendFormat": "{{gateway}} · {{namespace}}",
+              "expr": "weiche_snapshot_revision{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}",
+              "legendFormat": "{{namespace}} / {{pod}}",
               "instant": false,
               "range": true,
               "format": "time_series"
@@ -1856,7 +1950,7 @@
           "title": "Scrape status by pod",
           "type": "state-timeline",
           "description": "Pod lifetimes are intentionally separate here. Red means a failed scrape; a gap means the target was not sampled.",
-          "gridPos": { "x": 0, "y": 75, "w": 24, "h": 9 },
+          "gridPos": { "x": 0, "y": 82, "w": 24, "h": 9 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -1905,7 +1999,7 @@
       "id": 34,
       "title": "Resource usage",
       "type": "row",
-      "gridPos": { "x": 0, "y": 84, "w": 24, "h": 1 },
+      "gridPos": { "x": 0, "y": 91, "w": 24, "h": 1 },
       "collapsed": true,
       "panels": [
         {
@@ -1913,7 +2007,7 @@
           "title": "CPU usage",
           "type": "timeseries",
           "description": "Requires kubelet cAdvisor metrics. Only pods with a successful Weiche scrape are included. One core is one CPU second per second.",
-          "gridPos": { "x": 0, "y": 85, "w": 12, "h": 8 },
+          "gridPos": { "x": 0, "y": 92, "w": 12, "h": 8 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -1959,7 +2053,7 @@
           "title": "Memory working set",
           "type": "timeseries",
           "description": "Requires kubelet cAdvisor metrics. Only pods with a successful Weiche scrape are included. Sum of proxy container working sets.",
-          "gridPos": { "x": 12, "y": 85, "w": 12, "h": 8 },
+          "gridPos": { "x": 12, "y": 92, "w": 12, "h": 8 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2005,7 +2099,7 @@
           "title": "Inbound traffic",
           "type": "timeseries",
           "description": "Requires kubelet cAdvisor metrics. Only pods with a successful Weiche scrape are included. Pod interfaces except loopback. Includes both backend and downstream traffic; not client throughput.",
-          "gridPos": { "x": 0, "y": 93, "w": 12, "h": 8 },
+          "gridPos": { "x": 0, "y": 100, "w": 12, "h": 8 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2051,7 +2145,7 @@
           "title": "Outbound traffic",
           "type": "timeseries",
           "description": "Requires kubelet cAdvisor metrics. Only pods with a successful Weiche scrape are included. Pod interfaces except loopback. Includes both backend and downstream traffic; not client throughput.",
-          "gridPos": { "x": 12, "y": 93, "w": 12, "h": 8 },
+          "gridPos": { "x": 12, "y": 100, "w": 12, "h": 8 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2098,7 +2192,7 @@
       "id": 39,
       "title": "Relay workers",
       "type": "row",
-      "gridPos": { "x": 0, "y": 101, "w": 24, "h": 1 },
+      "gridPos": { "x": 0, "y": 108, "w": 24, "h": 1 },
       "collapsed": true,
       "panels": [
         {
@@ -2106,7 +2200,7 @@
           "title": "Workers by driver",
           "type": "timeseries",
           "description": "Workers across selected gateways. Fallback indicates a worker could not use its preferred driver.",
-          "gridPos": { "x": 0, "y": 102, "w": 12, "h": 8 },
+          "gridPos": { "x": 0, "y": 109, "w": 12, "h": 8 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2152,7 +2246,7 @@
           "title": "Fallback share",
           "type": "timeseries",
           "description": "Workers with fallback=true divided by all workers. A planned splice worker is not a fallback.",
-          "gridPos": { "x": 12, "y": 102, "w": 12, "h": 8 },
+          "gridPos": { "x": 12, "y": 109, "w": 12, "h": 8 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2198,7 +2292,7 @@
           "title": "Relay slot utilization",
           "type": "timeseries",
           "description": "Running relays divided by the sum of per-worker slot limits.",
-          "gridPos": { "x": 0, "y": 110, "w": 12, "h": 7 },
+          "gridPos": { "x": 0, "y": 117, "w": 12, "h": 7 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2244,7 +2338,7 @@
           "title": "Data completions",
           "type": "timeseries",
           "description": "Data completion queue entries per second across workers. This is work volume, not bytes or requests.",
-          "gridPos": { "x": 12, "y": 110, "w": 12, "h": 7 },
+          "gridPos": { "x": 12, "y": 117, "w": 12, "h": 7 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2291,7 +2385,7 @@
       "id": 44,
       "title": "Traffic capture",
       "type": "row",
-      "gridPos": { "x": 0, "y": 117, "w": 24, "h": 1 },
+      "gridPos": { "x": 0, "y": 124, "w": 24, "h": 1 },
       "collapsed": true,
       "panels": [
         {
@@ -2299,7 +2393,7 @@
           "title": "Proxies capturing traffic",
           "type": "timeseries",
           "description": "Number of replicas with an active capture interval.",
-          "gridPos": { "x": 0, "y": 118, "w": 8, "h": 7 },
+          "gridPos": { "x": 0, "y": 125, "w": 8, "h": 7 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2345,7 +2439,7 @@
           "title": "Timing events written",
           "type": "timeseries",
           "description": "Sampled timing events written to storage, not an HTTP request count.",
-          "gridPos": { "x": 8, "y": 118, "w": 8, "h": 7 },
+          "gridPos": { "x": 8, "y": 125, "w": 8, "h": 7 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2391,7 +2485,7 @@
           "title": "Capture failures",
           "type": "timeseries",
           "description": "Loss across selected gateways. Inspect storage and capture queue pressure.",
-          "gridPos": { "x": 16, "y": 118, "w": 8, "h": 7 },
+          "gridPos": { "x": 16, "y": 125, "w": 8, "h": 7 },
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "fieldConfig": {
             "defaults": {
@@ -2477,9 +2571,202 @@
           ]
         }
       ]
+    },
+    {
+      "id": 51,
+      "title": "Logging",
+      "type": "row",
+      "gridPos": { "x": 0, "y": 132, "w": 24, "h": 1 },
+      "collapsed": true,
+      "panels": [
+        {
+          "id": 52,
+          "title": "Log records written",
+          "type": "timeseries",
+          "description": "Records per second in fully written stdout batches. Access logs are emitted by proxies only.",
+          "gridPos": { "x": 0, "y": 133, "w": 6, "h": 7 },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "min": 0,
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "fillOpacity": 9,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": { "mode": "none", "group": "A" },
+                "axisPlacement": "auto"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc", "hideZeros": true },
+            "legend": {
+              "displayMode": "list",
+              "showLegend": true,
+              "placement": "bottom",
+              "calcs": []
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (weiche_role, kind) (rate(weiche_log_records_written_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]) or rate(weiche_log_records_written_total{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"}[$__rate_interval]))",
+              "legendFormat": "{{weiche_role}} · {{kind}}",
+              "instant": false,
+              "range": true,
+              "format": "time_series"
+            }
+          ]
+        },
+        {
+          "id": 53,
+          "title": "Queued log records",
+          "type": "timeseries",
+          "description": "Records waiting across the selected processes. Excludes the batch currently being written.",
+          "gridPos": { "x": 6, "y": 133, "w": 6, "h": 7 },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 1,
+                "fillOpacity": 9,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": { "mode": "none", "group": "A" },
+                "axisPlacement": "auto"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc", "hideZeros": true },
+            "legend": {
+              "displayMode": "list",
+              "showLegend": true,
+              "placement": "bottom",
+              "calcs": []
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (weiche_role, kind) (weiche_log_queue_depth{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"} or weiche_log_queue_depth{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"})",
+              "legendFormat": "{{weiche_role}} · {{kind}}",
+              "instant": false,
+              "range": true,
+              "format": "time_series"
+            }
+          ]
+        },
+        {
+          "id": 54,
+          "title": "Log records dropped",
+          "type": "timeseries",
+          "description": "Records per second rejected by full queues. Check the stdout reader and log volume.",
+          "gridPos": { "x": 12, "y": 133, "w": 6, "h": 7 },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "min": 0,
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "fillOpacity": 9,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": { "mode": "none", "group": "A" },
+                "axisPlacement": "auto"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc", "hideZeros": true },
+            "legend": {
+              "displayMode": "list",
+              "showLegend": true,
+              "placement": "bottom",
+              "calcs": []
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (weiche_role, kind) (rate(weiche_log_records_dropped_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]) or rate(weiche_log_records_dropped_total{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"}[$__rate_interval]))",
+              "legendFormat": "{{weiche_role}} · {{kind}}",
+              "instant": false,
+              "range": true,
+              "format": "time_series"
+            }
+          ]
+        },
+        {
+          "id": 55,
+          "title": "Log write failures",
+          "type": "timeseries",
+          "description": "Failed stdout batches per second. A partial write may have delivered some records.",
+          "gridPos": { "x": 18, "y": 133, "w": 6, "h": 7 },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "min": 0,
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "fillOpacity": 9,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": { "mode": "none", "group": "A" },
+                "axisPlacement": "auto"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc", "hideZeros": true },
+            "legend": {
+              "displayMode": "list",
+              "showLegend": true,
+              "placement": "bottom",
+              "calcs": []
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (weiche_role) (rate(weiche_log_write_errors_total{job=\"weiche\",weiche_role=\"proxy\",namespace=~\"${namespace:regex}\",gateway=~\"${gateway:regex}\"}[$__rate_interval]) or rate(weiche_log_write_errors_total{job=\"weiche\",weiche_role=\"controller\",namespace=~\"${controller_namespace:regex}\"}[$__rate_interval]))",
+              "legendFormat": "{{weiche_role}}",
+              "instant": false,
+              "range": true,
+              "format": "time_series"
+            }
+          ]
+        }
+      ]
     }
   ],
-  "description": "Compare Gateway traffic, HTTP failures, latency and proxy headroom. Controller health covers the selected controller namespaces independently of the Gateway filter.",
+  "description": "HTTP totals aggregate route series, including unmatched requests. Open Explore routes for individual HTTPRoute and GRPCRoute traffic. Controller health covers the selected controller namespaces independently of the Gateway filter.",
   "timezone": "browser",
   "graphTooltip": 1
 }

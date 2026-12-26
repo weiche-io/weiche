@@ -1,8 +1,5 @@
 //! serve downstream HTTP/1 and HTTP/2 connections on their owning runtime.
-use super::super::super::{
-    log,
-    traffic::{Flow, Protocol},
-};
+use super::super::super::traffic::{Flow, Protocol};
 use super::super::{
     admission::Permit,
     config::RuntimeConfig,
@@ -40,6 +37,9 @@ pub struct Binding {
     pub port: u16,
     /// identity of the gateway that accepted the connection.
     pub gateway_uid: String,
+    /// namespaced Gateway identity retained even on a pre-routing failure.
+    pub gateway_namespace: Arc<str>,
+    pub gateway: Arc<str>,
     /// whether the listener terminates TLS.
     pub tls: bool,
 }
@@ -155,12 +155,7 @@ impl Server {
             return;
         }
         if let Err(error) = stream.set_nodelay(self.nodelay) {
-            log!(
-                warn,
-                "failed to set tcp nodelay",
-                peer = peer.to_string(),
-                error = error.to_string()
-            );
+            tracing::warn!(%peer, %error, "failed to set tcp nodelay");
             return;
         }
         let negotiate = async {
@@ -187,16 +182,11 @@ impl Server {
             let (stream, selected) = match timeout(self.handshake, handshake).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
-                    log!(
-                        debug,
-                        "tls handshake failed",
-                        peer = peer.to_string(),
-                        error = error.to_string()
-                    );
+                    tracing::debug!(%peer, %error, "tls handshake failed");
                     return None;
                 }
                 Err(_) => {
-                    log!(debug, "tls handshake timed out", peer = peer.to_string());
+                    tracing::debug!(%peer, "tls handshake timed out");
                     return None;
                 }
             };
@@ -229,12 +219,7 @@ impl Server {
         // a switched HTTP/1 connection keeps its admission slot through tunnel EOF.
         drop(permit);
         if let Err(error) = result {
-            log!(
-                debug,
-                "http connection ended",
-                peer = peer.to_string(),
-                error = error.to_string()
-            );
+            tracing::debug!(%peer, %error, "http connection ended");
         }
     }
 }
@@ -248,7 +233,7 @@ pub struct Handler<'a> {
 
 impl Service for Handler<'_> {
     fn invalid_request(&self, peer: SocketAddr, request: &Request<()>) {
-        drop(RequestGuard::new(&self.service.metrics, peer, request));
+        drop(RequestGuard::new(self.service, self.listener, peer, request));
     }
 
     fn call(
@@ -256,17 +241,11 @@ impl Service for Handler<'_> {
         peer: SocketAddr,
         request: Request<RequestBody>,
     ) -> impl Future<Output = io::Result<(Exchange, impl FnOnce())>> {
-        let mut guard = RequestGuard::new(&self.service.metrics, peer, &request);
+        let mut guard = RequestGuard::new(self.service, self.listener, peer, &request);
         async move {
             let exchange = self
                 .service
-                .call(
-                    self.listener,
-                    self.tls_listener,
-                    peer,
-                    request,
-                    guard.access.as_mut(),
-                )
+                .call(self.listener, self.tls_listener, peer, request, &mut guard)
                 .await?;
             let status = exchange.status();
             Ok((exchange, move || guard.finish(status)))

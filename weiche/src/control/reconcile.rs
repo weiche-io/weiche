@@ -1,7 +1,6 @@
 //! hold the Kubernetes writer lease while compiling and reconciling gateway workloads.
 use super::super::{
     distribution::PORT,
-    log,
     metrics::{self, ControlMetrics},
 };
 use super::{
@@ -11,7 +10,7 @@ use super::{
     hub::Hub,
     provision::{self, Applied},
     service::{Plan, Programming},
-    status::{update_gateway, update_status},
+    status::{route_conditions, update_gateway, update_status},
 };
 use anyhow::Context;
 use k8s_openapi::api::rbac::v1::RoleBinding;
@@ -66,7 +65,7 @@ pub async fn run() -> anyhow::Result<()> {
                 next = lease.changed() => {
                     leader = next.context("controller lease lost or unavailable")?;
                     metrics.set_leader(leader);
-                    log!(info, "controller lease changed", leader = leader);
+                    tracing::info!(leader = leader, "controller lease changed");
                 }
                 result = lead(&client, &stores, &settings, &metrics, rx.clone(), &authority), if leader => return result,
             }
@@ -146,11 +145,10 @@ async fn reconcile(
                     Ok(false) => {
                         allowed.remove(ns.as_str());
                     }
-                    Err(error) => log!(
-                        warn,
-                        "could not refresh namespace authorization",
+                    Err(error) => tracing::warn!(
                         namespace = ns.as_str(),
-                        error = error.to_string()
+                        %error,
+                        "could not refresh namespace authorization"
                     ),
                 }
             }
@@ -187,11 +185,10 @@ async fn reconcile(
             )
             .await
             {
-                log!(
-                    warn,
-                    "could not reconcile gateway workload",
+                tracing::warn!(
                     gateway = plan.gateway.name_any(),
-                    error = error.to_string()
+                    %error,
+                    "could not reconcile gateway workload"
                 );
                 plan.programming = Programming::NoResources;
                 retry = true;
@@ -200,6 +197,7 @@ async fn reconcile(
             // give lease renewal and watch delivery time during a large cached resync.
             tokio::task::yield_now().await;
         }
+        metrics.set_route_conditions(route_conditions(&inputs, &reports));
         drop(inputs);
         let active = plans
             .iter()
@@ -211,13 +209,13 @@ async fn reconcile(
             previous = Some(active);
         }
         if let Err(error) = update_status(client, &resources, &mut plans, reports).await {
-            log!(warn, "could not update gateway status", error = error.to_string());
+            tracing::warn!(%error, "could not update gateway status");
             retry = true;
         }
         if let Err(error) =
             provision::retired(client, &resources, settings, &plans, &mut applied).await
         {
-            log!(warn, "could not retire gateway resources", error = error.to_string());
+            tracing::warn!(%error, "could not retire gateway resources");
             retry = true;
         }
         drop(resources);
@@ -267,11 +265,10 @@ async fn reconcile(
                     programmed -= 1;
                 }
                 if let Err(error) = update_gateway(client, plan).await {
-                    log!(
-                        warn,
-                        "could not update gateway status",
+                    tracing::warn!(
                         gateway = uid.as_str(),
-                        error = error.to_string()
+                        %error,
+                        "could not update gateway status"
                     );
                     ok = false;
                 }

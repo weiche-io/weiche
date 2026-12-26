@@ -5,7 +5,8 @@ use super::{
         http::{
             filter::Filters,
             router::{
-                Action, Backend, GrpcMethod, Http, PathMatch, Pattern, Retry, ValueMatch,
+                Action, Backend, GrpcMethod, Http, PathMatch, Pattern, Retry, Route,
+                ValueMatch,
             },
         },
         net::route::{StreamRoute, Transport},
@@ -78,11 +79,22 @@ pub enum RefError {
 /// assign indices in first-use order, independently of the hash table's iteration order.
 #[derive(Default)]
 pub struct Clusters {
+    /// route slots are shared by all valid rules and all attached listeners.
+    pub routes: Vec<Arc<Route>>,
+    route_indices: HashMap<Arc<Route>, usize>,
     pub specs: Vec<Arc<ClusterSpec>>,
     indices: HashMap<Arc<ClusterSpec>, usize>,
 }
 
 impl Clusters {
+    /// assign a stable slot within this snapshot on the first valid rule.
+    pub fn route(&mut self, route: Arc<Route>) -> usize {
+        *self.route_indices.entry(route).or_insert_with_key(|key| {
+            self.routes.push(key.clone());
+            self.routes.len() - 1
+        })
+    }
+
     fn insert(&mut self, spec: ClusterSpec) -> usize {
         *self.indices.entry(Arc::new(spec)).or_insert_with_key(|key| {
             self.specs.push(key.clone());

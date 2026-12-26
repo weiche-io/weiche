@@ -1,5 +1,4 @@
 //! translate HTTP wire formats and produce local HTTP and gRPC responses.
-use super::super::super::log;
 use super::super::admission::{ClusterSpec, Protocol};
 use http::{
     HeaderMap, HeaderValue, Request, StatusCode, Uri, Version, header,
@@ -64,6 +63,26 @@ pub fn timed_out(error: &anyhow::Error) -> bool {
 }
 
 impl ProxyError {
+    /// identify the local response independently of its HTTP or gRPC status.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Upload(_) => "upload",
+            Self::InvalidBody(_) => "invalid_body",
+            Self::UnsupportedCoding => "unsupported_coding",
+            Self::InvalidTarget => "invalid_target",
+            Self::UnsupportedUpgrade => "unsupported_upgrade",
+            Self::InvalidHost => "invalid_host",
+            Self::InvalidMaxForwards => "invalid_max_forwards",
+            Self::NoHttpsListener => "no_https_listener",
+            Self::Misdirected => "misdirected",
+            Self::NoRoute => "no_route",
+            Self::InvalidBackend => "invalid_backend",
+            Self::NoEndpoints => "no_endpoints",
+            Self::Upstream => "upstream_error",
+            Self::Timeout => "timeout",
+        }
+    }
+
     /// distinguish an expired dispatch from a failed backend transport.
     pub fn backend(address: SocketAddr, error: anyhow::Error) -> Self {
         // HTTP/1 upload errors travel through the body as I/O errors. a malformed
@@ -73,12 +92,7 @@ impl ProxyError {
         } else if timed_out(&error) {
             Self::Timeout
         } else {
-            log!(
-                warn,
-                "http backend request failed",
-                address = address.to_string(),
-                error = error.to_string()
-            );
+            tracing::warn!(%address, %error, "http backend request failed");
             Self::Upstream
         }
     }

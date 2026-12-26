@@ -1,22 +1,21 @@
 //! record one access event for each parsed downstream HTTP request.
-mod address;
+mod json;
+pub use json::Clock;
 
 use super::super::{
-    super::{
-        logging::{self, Argument, Timestamp},
-        metrics::WorkerMetrics,
-    },
+    super::{logging, metrics::WorkerMetrics},
     admission::EndpointKey,
 };
-use address::Address;
+use super::{ProxyService, router::Route, server::Binding, wire::ProxyError};
+use chrono::{DateTime, Utc};
 use http::{Method, Request, StatusCode, Uri, Version};
-use insomnilog::{Logger, log_info};
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 /// one lifetime for the in-flight gauge, request counters and optional access log.
 /// dropping the routing future or delivery callback records a cancellation.
-pub struct RequestGuard<'a> {
-    metrics: &'a WorkerMetrics,
+pub struct RequestGuard {
+    /// current worker shard, retained until delivery even after a reload.
+    pub metrics: Option<Arc<WorkerMetrics>>,
     version: Version,
     start: Instant,
     status: Option<StatusCode>,
@@ -24,22 +23,37 @@ pub struct RequestGuard<'a> {
     pub access: Option<Access>,
 }
 
-impl<'a> RequestGuard<'a> {
+impl RequestGuard {
     /// start before the handler's first poll so an immediate reset is counted.
     pub fn new<B>(
-        metrics: &'a WorkerMetrics,
+        service: &ProxyService,
+        listener: &Binding,
         peer: SocketAddr,
         request: &Request<B>,
     ) -> Self {
         let start = Instant::now();
-        metrics.start_request();
+        if let Some(metrics) = &service.metrics {
+            metrics.start_request();
+        }
         Self {
-            metrics,
+            metrics: service.metrics.clone(),
             version: request.version(),
             start,
             status: None,
-            access: Access::start(peer, request),
+            access: Access::start(service.worker, listener, peer, request),
         }
+    }
+
+    /// retain local failures even when gRPC maps them to HTTP 200.
+    pub fn error(
+        &mut self,
+        error: ProxyError,
+        grpc: bool,
+    ) -> std::io::Result<weiche_http::Exchange> {
+        if let Some(access) = &mut self.access {
+            access.outcome = error.reason();
+        }
+        error.response(grpc)
     }
 
     /// the downstream codec accepted the final frame. a tunnel or a remaining
@@ -49,29 +63,51 @@ impl<'a> RequestGuard<'a> {
     }
 }
 
-impl Drop for RequestGuard<'_> {
+impl Drop for RequestGuard {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        self.metrics.finish_request(self.version, self.status, elapsed);
-        if let Some(access) = &self.access {
-            access.write(self.version, self.status, elapsed);
+        if let Some(metrics) = &self.metrics {
+            metrics.finish_request(self.version, self.status, elapsed);
+        }
+        if let Some(access) = self.access.take() {
+            logging::access(
+                access.worker,
+                Event {
+                    access,
+                    version: self.version,
+                    status: self.status,
+                    duration_ns: elapsed,
+                },
+            );
         }
     }
 }
 
 /// fields retained only when access logging is enabled.
 pub struct Access {
-    /// shared output for this enabled event.
-    logger: &'static Logger,
+    /// producer queue receiving the completed event.
+    worker: usize,
     /// remote endpoint at request arrival.
     peer: SocketAddr,
     /// original downstream method.
     method: Method,
     /// original target, from which only the path is logged.
     uri: Uri,
-    /// wall-clock start time reported as StartUTC.
-    started: Timestamp,
-    /// namespace/name of the resolved Service selected for forwarding.
+    /// wall-clock request start time.
+    started: DateTime<Utc>,
+    /// original Gateway and selected listener section.
+    gateway_namespace: Arc<str>,
+    gateway: Arc<str>,
+    pub listener: Option<Arc<str>>,
+    /// selected resource, independent of the optional metrics exporter.
+    pub route: Option<Arc<Route>>,
+    /// zero-based position in the original resource.
+    pub rule_index: Option<usize>,
+    /// routing decision or final upstream response.
+    pub outcome: &'static str,
+    /// additional attempts that reached dispatch.
+    pub retries: u64,
+    /// namespace/name of the selected Service reference.
     pub service_name: Option<Arc<str>>,
     /// actual transport scheme and socket supplied to the upstream pool.
     endpoint: Option<(SocketAddr, bool)>,
@@ -79,17 +115,30 @@ pub struct Access {
 
 impl Access {
     /// capture the original request before any routing or header normalization.
-    fn start<B>(peer: SocketAddr, request: &Request<B>) -> Option<Self> {
-        let logger = logging::LOGGER.get()?;
-        logging::event_enabled!(target: "weiche::access", logging::Level::INFO,
-            message, StartUTC, ClientAddr, RequestMethod, RequestPath, RequestProtocol,
-            ServiceName, ServiceAddr, ServiceURL, DownstreamStatus, Duration)
+    fn start<B>(
+        worker: usize,
+        listener: &Binding,
+        peer: SocketAddr,
+        request: &Request<B>,
+    ) -> Option<Self> {
+        tracing::event_enabled!(target: "weiche::access", tracing::Level::INFO,
+            message, timestamp, gateway_namespace, gateway, listener, route_kind,
+            route_namespace, route, rule_index, backend_namespace, backend,
+            backend_addr, backend_tls, client_addr, method, path, protocol,
+            status, outcome, retries, duration_ns)
         .then(|| Self {
-            logger,
+            worker,
             peer,
             method: request.method().clone(),
             uri: request.uri().clone(),
-            started: Timestamp::now(),
+            started: Utc::now(),
+            gateway_namespace: listener.gateway_namespace.clone(),
+            gateway: listener.gateway.clone(),
+            listener: None,
+            route: None,
+            rule_index: None,
+            outcome: "local",
+            retries: 0,
             service_name: None,
             endpoint: None,
         })
@@ -99,35 +148,12 @@ impl Access {
     pub fn forwarding(&mut self, endpoint: &EndpointKey) {
         self.endpoint = Some((endpoint.address, endpoint.tls.is_some()));
     }
+}
 
-    /// a partial downstream response has no completed status, even after headers.
-    fn write(&self, version: Version, status: Option<StatusCode>, duration: u64) {
-        let protocol = match version {
-            Version::HTTP_09 => "HTTP/0.9",
-            Version::HTTP_10 => "HTTP/1.0",
-            Version::HTTP_11 => "HTTP/1.1",
-            Version::HTTP_2 => "HTTP/2.0",
-            Version::HTTP_3 => "HTTP/3.0",
-            _ => "HTTP/?",
-        };
-        let status = status.as_ref().map_or("null", StatusCode::as_str);
-        log_info!(
-            self.logger,
-            concat!(
-                r#"{"level":"INFO","target":"weiche::access","message":"http request","#,
-                r#""StartUTC":"{}","ClientAddr":{},"RequestMethod":{},"RequestPath":{},"#,
-                r#""RequestProtocol":"{}","ServiceName":{},"ServiceAddr":{},"#,
-                r#""DownstreamStatus":{},"Duration":{}}"#
-            ),
-            self.started,
-            Address::Client(self.peer),
-            self.method.as_str().argument(),
-            self.uri.path().argument(),
-            protocol,
-            self.service_name.as_deref().argument(),
-            Address::Service(self.endpoint),
-            status,
-            duration
-        );
-    }
+/// all data needed to serialize an access event after request delivery.
+pub struct Event {
+    access: Access,
+    version: Version,
+    status: Option<StatusCode>,
+    duration_ns: u64,
 }

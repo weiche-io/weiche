@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [role] if role == "controller" => {
-            let _logs = logging::init(None)?;
+            let _logs = logging::init(None, 0)?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -43,15 +43,15 @@ fn main() -> anyhow::Result<()> {
             let placement = Placement::detect(runtime.workers)?;
             let cpu = placement.worker_cpu(0);
             affinity::pin(cpu)?;
-            let _logs = logging::init(Some(placement.background_cpu()))?;
+            let _logs =
+                logging::init(Some(placement.background_cpu()), runtime.workers.get())?;
             let mut io = proxy::runtime(&runtime, 0).context("create proxy runtime")?;
-            log!(
-                info,
-                "starting data plane",
+            tracing::info!(
                 workers = runtime.workers.get(),
                 cpu = cpu,
                 background_cpu = placement.background_cpu(),
-                runtime = "stellio"
+                runtime = "stellio",
+                "starting data plane"
             );
             let proxy = io.block_on(proxy::run(settings, runtime, placement));
             drop(io);

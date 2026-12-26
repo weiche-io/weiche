@@ -1,5 +1,5 @@
 //! share a single receive path between raw UDP and Quinn.
-use super::{super::super::log, BoundUdp};
+use super::BoundUdp;
 use std::{
     io,
     net::UdpSocket,
@@ -32,11 +32,7 @@ impl Input {
         let receiver = match io.udp_receiver(BATCH as u16, PAYLOAD) {
             Ok(receiver) => Some(receiver),
             Err(error) => {
-                log!(
-                    warn,
-                    "udp buffer registration failed, using readiness",
-                    error = error.to_string()
-                );
+                tracing::warn!(%error, "udp buffer registration failed, using readiness");
                 None
             }
         };
@@ -70,10 +66,9 @@ impl Input {
                         Some(libc::EINVAL | libc::EOPNOTSUPP)
                     ) =>
                 {
-                    log!(
-                        warn,
-                        "udp multishot unavailable, using readiness",
-                        error = e.to_string()
+                    tracing::warn!(
+                        error = %e,
+                        "udp multishot unavailable, using readiness"
                     );
                     self.receiver = None;
                 }
