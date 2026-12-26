@@ -1,5 +1,4 @@
 //! translate HTTP wire formats and produce local HTTP and gRPC responses.
-use super::super::super::log;
 use super::super::admission::{ClusterSpec, Protocol};
 use http::{
     HeaderMap, HeaderValue, Request, StatusCode, Uri, Version, header,
@@ -93,12 +92,7 @@ impl ProxyError {
         } else if timed_out(&error) {
             Self::Timeout
         } else {
-            log!(
-                warn,
-                "http backend request failed",
-                address = address.to_string(),
-                error = error.to_string()
-            );
+            tracing::warn!(%address, %error, "http backend request failed");
             Self::Upstream
         }
     }

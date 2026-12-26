@@ -1,7 +1,6 @@
 //! follow one leader stream, reloading the mounted identity on every reconnect.
 use super::super::{
     distribution::{self, HEARTBEAT, Identity, MAX_SNAPSHOT, REVOKED, Snapshot},
-    log,
     metrics::ProxyMetrics,
 };
 use std::time::Duration;
@@ -26,7 +25,7 @@ pub async fn follow(
 ) -> ! {
     loop {
         if let Err(error) = session(uid, pod, &updates, &mut ack, metrics).await {
-            log!(warn, "controller disconnected", error = error.to_string());
+            tracing::warn!(%error, "controller disconnected");
         }
         // stagger reconnects when a leader change refreshes every projected identity.
         sleep(Duration::from_millis(fastrand::u64(1000..3000))).await;

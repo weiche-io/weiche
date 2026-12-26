@@ -9,44 +9,11 @@ use std::{
 pub use tracing::{Level, event_enabled};
 use tracing_subscriber::{EnvFilter, fmt::MakeWriter};
 
-#[doc(hidden)]
-pub use insomnilog::{log_debug, log_error, log_info, log_warn};
-
 mod field;
 pub use field::{Argument, Timestamp};
 
 /// logger shared by producers, absent until a backend is installed.
 pub static LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
-
-/// enqueue a named event, evaluating fields once and only when its filter matches.
-#[macro_export]
-macro_rules! log {
-    (debug, $($args:tt)*) => { $crate::log!(@emit DEBUG log_debug, $($args)*) };
-    (info, $($args:tt)*) => { $crate::log!(@emit INFO log_info, $($args)*) };
-    (warn, $($args:tt)*) => { $crate::log!(@emit WARN log_warn, $($args)*) };
-    (error, $($args:tt)*) => { $crate::log!(@emit ERROR log_error, $($args)*) };
-    (@emit $level:ident $emit:ident, $message:literal $($rest:tt)*) => {
-        $crate::log!(@emit $level $emit, target: module_path!(), $message $($rest)*)
-    };
-    (@emit $level:ident $emit:ident, target: $target:expr, $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
-        if $crate::logging::event_enabled!(target: $target, $crate::logging::Level::$level, message $(, $key)*)
-            && let Some(logger) = $crate::logging::LOGGER.get()
-        {
-            use $crate::logging::Argument as _;
-            let timestamp = $crate::logging::Timestamp::now();
-            // bind arguments once since insomnilog sizes each value before copying it.
-            let ($($key,)*) = ($($value,)*);
-            $(let $key = $key.argument();)*
-            let message = $message.argument();
-            let target = $target.argument();
-            $crate::logging::$emit!(logger, concat!(
-                r#"{"timestamp":"{}","level":""#, stringify!($level),
-                r#"","target":{},"fields":{"message":{}"#,
-                $(r#",""#, stringify!($key), r#"":{}"#,)* "}}"
-            ), timestamp, target, message $(, $key)*);
-        }
-    }};
-}
 
 /// pass already formatted dependency events through the same producer queue and sink.
 struct DependencyWriter(Arc<Logger>);

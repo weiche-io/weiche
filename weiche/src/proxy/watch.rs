@@ -1,6 +1,6 @@
 //! apply controller snapshots and acknowledge only fully bound revisions.
 use super::{
-    super::{control::ProxySettings, log, metrics::ProxyMetrics, traffic::Capture},
+    super::{control::ProxySettings, metrics::ProxyMetrics, traffic::Capture},
     config::{self, GatewaySnapshot, Revision},
     net::WorkerGroupState,
     subscription::{self, Update},
@@ -95,7 +95,7 @@ pub async fn run(
     let _withdraw = DropGuard::new(&metrics, |metrics| {
         metrics.set_ready(false);
         if let Err(error) = pending() {
-            log!(error, "could not withdraw readiness", error = error.to_string());
+            tracing::error!(%error, "could not withdraw readiness");
         }
     });
     let pod = fs::read_to_string("/etc/weiche/pod-uid").context("read proxy pod UID")?;
@@ -128,11 +128,7 @@ pub async fn run(
         match update {
             Some(Update::Snapshot(digest, snapshot)) => {
                 if let Err(error) = traffic.apply(snapshot.capture) {
-                    log!(
-                        warn,
-                        "could not start traffic capture",
-                        error = error.to_string()
-                    );
+                    tracing::warn!(%error, "could not start traffic capture");
                 }
                 let serving = !snapshot.gateway.is_empty();
                 let revision = tx.publish(snapshot.gateway);
