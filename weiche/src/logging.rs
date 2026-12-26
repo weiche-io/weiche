@@ -1,9 +1,11 @@
 //! bounded worker queues and a single owner for process stdout.
+mod metrics;
 mod output;
 mod writer;
 
 use super::proxy::http::access::Event;
 use crossbeam_queue::ArrayQueue;
+pub use metrics::render;
 use std::{
     io,
     mem::DropGuard,
@@ -32,6 +34,9 @@ struct Logs {
     access: Box<[OnceLock<Queue<Event>>]>,
     operational: Queue<Box<[u8]>>,
     stopping: AtomicBool,
+    /// only the writer updates these totals, once per successful batch.
+    access_written: AtomicU64,
+    operational_written: AtomicU64,
     /// stdout batches that could not be delivered completely.
     write_errors: AtomicU64,
 }
@@ -89,6 +94,8 @@ pub fn init(cpu: Option<usize>, workers: usize) -> anyhow::Result<impl Drop> {
         access: (0..workers).map(|_| OnceLock::new()).collect(),
         operational: Queue::new(DIAGNOSTIC_CAPACITY),
         stopping: AtomicBool::new(false),
+        access_written: AtomicU64::new(0),
+        operational_written: AtomicU64::new(0),
         write_errors: AtomicU64::new(0),
     });
     let output = output::Output::open()?;

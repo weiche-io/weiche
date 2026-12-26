@@ -167,6 +167,7 @@ impl ProxyMetrics {
         let _ = writeln!(out, "weiche_ready {}", self.ready.load(Ordering::Relaxed));
         super::traffic::render_workers(&mut out, directory);
         super::traffic::render(&mut out);
+        super::logging::render(&mut out);
         out
     }
 }
@@ -260,6 +261,7 @@ impl ControlMetrics {
         let conditions = self.route_conditions.lock().unwrap().clone();
         out.push_str("# HELP weiche_control_route_condition Gateway API route parent condition from the latest compilation.\n# TYPE weiche_control_route_condition gauge\n");
         out.push_str(&conditions);
+        super::logging::render(&mut out);
         out
     }
 }

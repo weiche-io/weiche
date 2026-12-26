@@ -12,9 +12,35 @@ const QUANTUM: usize = 32;
 /// flush early for large requests, without splitting an individual JSON record.
 const BATCH: usize = 64 * 1024;
 
+/// count only records from batches accepted in full by stdout.
+#[derive(Default)]
+struct Batch {
+    bytes: Vec<u8>,
+    operational: u64,
+    access: u64,
+}
+
+impl Batch {
+    /// never report errors through this sink or retry a partially written batch.
+    fn flush(&mut self, logs: &Logs, stdout: &mut Output) {
+        if stdout.write(&self.bytes, &logs.stopping).is_err() {
+            logs.write_errors.fetch_add(1, Relaxed);
+        } else {
+            logs.operational_written.fetch_add(self.operational, Relaxed);
+            logs.access_written.fetch_add(self.access, Relaxed);
+        }
+        self.operational = 0;
+        self.access = 0;
+        self.bytes.clear();
+    }
+}
+
 /// keep a reusable output buffer and sleep only after a completely idle round.
 pub fn run(logs: &Logs, mut stdout: Output) {
-    let mut batch = Vec::with_capacity(BATCH);
+    let mut batch = Batch {
+        bytes: Vec::with_capacity(BATCH),
+        ..Batch::default()
+    };
     let mut clock = Clock::default();
     loop {
         // only a full empty round after the stop request proves that all
@@ -24,23 +50,25 @@ pub fn run(logs: &Logs, mut stdout: Output) {
         for _ in 0..QUANTUM {
             let Some(line) = logs.operational.events.pop() else { break };
             busy = true;
-            batch.extend_from_slice(&line);
-            if batch.len() >= BATCH {
-                flush(logs, &mut stdout, &mut batch);
+            batch.bytes.extend_from_slice(&line);
+            batch.operational += 1;
+            if batch.bytes.len() >= BATCH {
+                batch.flush(logs, &mut stdout);
             }
         }
         for queue in logs.access.iter().filter_map(|slot| slot.get()) {
             for _ in 0..QUANTUM {
                 let Some(event) = queue.events.pop() else { break };
                 busy = true;
-                event.write(&mut clock, &mut batch);
-                if batch.len() >= BATCH {
-                    flush(logs, &mut stdout, &mut batch);
+                event.write(&mut clock, &mut batch.bytes);
+                batch.access += 1;
+                if batch.bytes.len() >= BATCH {
+                    batch.flush(logs, &mut stdout);
                 }
             }
         }
-        if !batch.is_empty() {
-            flush(logs, &mut stdout, &mut batch);
+        if !batch.bytes.is_empty() {
+            batch.flush(logs, &mut stdout);
         }
         if !busy {
             if stopping {
@@ -49,12 +77,4 @@ pub fn run(logs: &Logs, mut stdout: Output) {
             thread::park_timeout(Duration::from_millis(2));
         }
     }
-}
-
-/// never report errors through this same sink or retry a partially written batch.
-fn flush(logs: &Logs, stdout: &mut Output, batch: &mut Vec<u8>) {
-    if stdout.write(batch, &logs.stopping).is_err() {
-        logs.write_errors.fetch_add(1, Relaxed);
-    }
-    batch.clear();
 }
