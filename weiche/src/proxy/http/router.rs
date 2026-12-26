@@ -146,6 +146,8 @@ pub struct Selection {
     pub rule: Arc<Filters>,
     /// selected target and backend-specific filters.
     pub backend: Option<SelectedBackend>,
+    /// retain the Service reference even if its cluster could not be resolved.
+    pub service_name: Option<Arc<str>>,
     /// cross-origin decision made before request filters or upstream forwarding.
     pub cors: Option<cors::Decision>,
     /// request and attempt deadlines.
@@ -160,8 +162,6 @@ pub struct SelectedBackend {
     pub cluster: Rc<Cluster>,
     /// transformations configured on this reference.
     pub filters: Arc<Filters>,
-    /// name to report even when the Service has no ready endpoints.
-    pub service_name: Option<Arc<str>>,
 }
 
 /// decoded first values, borrowing from the URI when no unescaping is necessary.
@@ -417,16 +417,17 @@ impl Router {
             .and_then(|b| b.filters.cors.as_ref())
             .or(action.filters.cors.as_ref())
             .map(|policy| cors::Decision::new(policy, method, headers));
+        let service_name = backend.and_then(|b| b.service_name.clone());
         let backend = backend.and_then(|b| {
             Some(SelectedBackend {
                 cluster: clusters[b.cluster?].clone(),
                 filters: b.filters.clone(),
-                service_name: b.service_name.clone(),
             })
         });
         Some(Selection {
             route: rule.route,
             rule_index: rule.index,
+            service_name,
             grpc: matches!(http.path, PathMatch::Grpc(_)),
             rule: action.filters.clone(),
             backend,

@@ -5,28 +5,19 @@ use std::{
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
 };
 
-const CLIENT: u8 = 0;
-const HTTP: u8 = 1;
-const HTTPS: u8 = 2;
-const HEADER: usize = 1 + size_of::<u16>();
+const HEADER: usize = size_of::<u16>();
 const IPV4: usize = 4;
 const IPV6: usize = 16;
 
-/// render the client address or both service fields from one socket address.
-pub enum Address {
-    Client(SocketAddr),
-    Service(Option<(SocketAddr, bool)>),
-}
+/// a peer or optional backend endpoint, formatted on the logging thread.
+pub struct Address(pub Option<SocketAddr>);
 
-// safety: the payload contains a kind byte, a native-endian port, and either four
-// IPv4 octets or sixteen IPv6 octets followed by a native-endian scope ID.
-// an absent service writes zero bytes.
+// safety: the payload contains a native-endian port and either four IPv4
+// octets or sixteen IPv6 octets followed by a native-endian scope ID.
+// an absent endpoint writes zero bytes.
 unsafe impl CustomEncode for Address {
     fn payload_size(&self) -> usize {
-        let addr = match self {
-            Self::Client(addr) | Self::Service(Some((addr, _))) => addr,
-            Self::Service(None) => return 0,
-        };
+        let Some(addr) = self.0 else { return 0 };
         HEADER
             + match addr {
                 SocketAddr::V4(_) => IPV4,
@@ -35,15 +26,9 @@ unsafe impl CustomEncode for Address {
     }
 
     unsafe fn encode_payload(&self, dst: *mut u8) {
-        let (kind, addr) = match *self {
-            Self::Client(addr) => (CLIENT, addr),
-            Self::Service(Some((addr, false))) => (HTTP, addr),
-            Self::Service(Some((addr, true))) => (HTTPS, addr),
-            Self::Service(None) => return,
-        };
+        let Some(addr) = self.0 else { return };
         unsafe {
-            dst.write(kind);
-            dst.add(1).cast::<u16>().write_unaligned(addr.port());
+            dst.cast::<u16>().write_unaligned(addr.port());
             let ip = dst.add(HEADER);
             match addr {
                 SocketAddr::V4(addr) => ip.cast::<[u8; IPV4]>().write(addr.ip().octets()),
@@ -57,9 +42,9 @@ unsafe impl CustomEncode for Address {
 
     fn decoder() -> Decoder {
         |bytes, out| {
-            let Some((&kind, bytes)) = bytes.split_first() else {
-                return out.write_str(r#"null,"ServiceURL":null"#);
-            };
+            if bytes.is_empty() {
+                return out.write_str("null");
+            }
             // use fixed-size arrays to reconstruct the socket without reading padding.
             let (port, ip) = bytes.split_first_chunk().ok_or(fmt::Error)?;
             let port = u16::from_ne_bytes(*port);
@@ -72,12 +57,7 @@ unsafe impl CustomEncode for Address {
                     SocketAddrV6::new(Ipv6Addr::from(*ip), port, 0, scope).into()
                 }
             };
-            let scheme = match kind {
-                CLIENT => return write!(out, r#""{addr}""#),
-                HTTP => "http",
-                _ => "https",
-            };
-            write!(out, r#""{addr}","ServiceURL":"{scheme}://{addr}""#)
+            write!(out, r#""{addr}""#)
         }
     }
 }

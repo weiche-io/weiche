@@ -176,10 +176,16 @@ impl ProxyService {
         if tls_listener.is_some_and(|selected| selected != pattern) {
             return Err(ProxyError::Misdirected);
         }
+        if let Some(access) = &mut guard.access {
+            access.listener = Some(router.listener.clone());
+        }
         let selection = router
             .find(&hostname, request, is_grpc(request), start, &view.clusters)
             .ok_or(ProxyError::NoRoute)?;
         guard.metrics = guard.metrics.matched(&view.snapshot.routes[selection.route]);
+        if let Some(access) = &mut guard.access {
+            access.rule_index = Some(selection.rule_index);
+        }
         Ok(selection)
     }
 
@@ -215,28 +221,33 @@ impl ProxyService {
             || (version == Version::HTTP_3
                 && request.headers().contains_key(header::UPGRADE))
         {
-            return finish(ProxyError::UnsupportedUpgrade.response(false)?, None);
+            return finish(guard.error(ProxyError::UnsupportedUpgrade, false)?, None);
         }
         if !wire::decoded(request.headers()) {
-            return finish(ProxyError::UnsupportedCoding.response(false)?, None);
+            return finish(guard.error(ProxyError::UnsupportedCoding, false)?, None);
         }
         let authority = match normalize_authority(&mut request) {
             Ok(authority) => authority,
-            Err(error) => return finish(error.response(false)?, None),
+            Err(error) => return finish(guard.error(error, false)?, None),
         };
         join_cookies(request.headers_mut());
         let selection =
             match self.select(listener, tls_listener, &authority, &request, start, guard)
             {
                 Ok(selection) => selection,
-                Err(error) => return finish(error.response(is_grpc(&request))?, None),
+                Err(error) => {
+                    return finish(guard.error(error, is_grpc(&request))?, None);
+                }
             };
         let exchange = if selection.cors.as_ref().is_some_and(|c| c.preflight) {
+            if let Some(access) = &mut guard.access {
+                access.outcome = "preflight";
+            }
             Exchange::local(StatusCode::NO_CONTENT, "")
         } else {
             self.forward(listener, peer, request, &authority, &selection, guard)
                 .await
-                .or_else(|error| error.response(selection.grpc))?
+                .or_else(|error| guard.error(error, selection.grpc))?
         };
         finish(exchange, Some(selection))
     }
@@ -260,15 +271,18 @@ impl ProxyService {
         if let Some(r) =
             rule.redirect.as_ref().or_else(|| backend?.filters.redirect.as_ref())
         {
+            if let Some(access) = &mut guard.access {
+                access.outcome = "redirect";
+            }
             let location = filter::location(r, listener, original, request.uri())?;
             let mut exchange = Exchange::local(r.status, "");
             exchange.headers_mut().insert(header::LOCATION, location);
             return Ok(exchange);
         }
-        let backend = backend.ok_or(ProxyError::InvalidBackend)?;
         if let Some(access) = &mut guard.access {
-            access.service_name = backend.service_name.clone();
+            access.service_name = selection.service_name.clone();
         }
+        let backend = backend.ok_or(ProxyError::InvalidBackend)?;
         let filters = &backend.filters;
         let cluster = &backend.cluster;
         let upgrade = Upgrade::request(&request, cluster.spec.protocol)
@@ -304,6 +318,9 @@ impl ProxyService {
         let request = Request::from_parts(head, body);
         let mut exchange =
             self.dispatch(cluster, request, upgrade, selection, guard).await?;
+        if let Some(access) = &mut guard.access {
+            access.outcome = "backend";
+        }
         strip_hop_headers(exchange.headers_mut());
         Ok(exchange)
     }

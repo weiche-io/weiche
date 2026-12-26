@@ -2707,6 +2707,7 @@ dependencies = [
  "http-body-util",
  "http-serde-ext",
  "insomnilog",
+ "itoa",
  "k8s-openapi",
  "kube",
  "kube-lease-manager",
