@@ -40,6 +40,9 @@ pub struct Binding {
     pub port: u16,
     /// identity of the gateway that accepted the connection.
     pub gateway_uid: String,
+    /// namespaced Gateway identity retained even on a pre-routing failure.
+    pub gateway_namespace: Arc<str>,
+    pub gateway: Arc<str>,
     /// whether the listener terminates TLS.
     pub tls: bool,
 }

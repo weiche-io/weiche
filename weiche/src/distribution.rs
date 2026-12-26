@@ -16,7 +16,7 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 /// a distinct protocol name prevents interpreting an incompatible frame format.
-pub const ALPN: &[u8] = b"weiche/2";
+pub const ALPN: &[u8] = b"weiche/3";
 /// server name verified against the private root even when dialing a pod IP.
 pub const SERVER: &str = "controller.weiche";
 /// control listener advertised with the leader pod address.

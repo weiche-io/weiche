@@ -2,7 +2,7 @@
 use super::{
     super::control::ProxySettings,
     admission::ClusterSpec,
-    http::server::Listener,
+    http::{router::Route, server::Listener},
     net::route::{StreamListener, TlsSocket, Transport},
 };
 use anyhow::Context;
@@ -164,6 +164,8 @@ pub struct GatewaySnapshot {
     pub sockets: BTreeMap<SocketAddr, Listener>,
     /// each upstream membership and TLS configuration travels once.
     pub clusters: Vec<Arc<ClusterSpec>>,
+    /// resource names shared by rule indices across HTTP listeners.
+    pub routes: Vec<Arc<Route>>,
     pub streams: BTreeMap<(Transport, SocketAddr), StreamListener>,
     pub tls: BTreeMap<SocketAddr, Arc<TlsSocket>>,
 }
