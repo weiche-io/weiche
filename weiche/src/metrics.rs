@@ -2,21 +2,24 @@
 pub mod server;
 
 mod route;
-pub use route::WorkerMetrics;
-use route::{BUCKETS_LE, BUCKETS_NS, PROTOCOLS, STATUSES};
+use super::proxy::http::router::Route;
+pub use route::{Shards, WorkerMetrics};
 pub use server::{listen_addr, start};
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 /// shared proxy metrics registry aggregated only on Prometheus scrapes.
 pub struct ProxyMetrics {
-    /// one cache-line-aligned shard per Stellio worker.
-    workers: Box<[Arc<WorkerMetrics>]>,
+    /// requests that never selected a rule, including early resets.
+    unmatched: Shards,
+    /// only snapshot publication and scrapes need the resource index.
+    routes: Mutex<BTreeMap<Arc<Route>, Shards>>,
     /// last applied gateway snapshot revision.
     snapshot_revision: AtomicU64,
     /// successful snapshot reloads.
@@ -30,12 +33,9 @@ pub struct ProxyMetrics {
 impl ProxyMetrics {
     /// allocate one metric shard per worker thread.
     pub fn new(workers: usize) -> Arc<Self> {
-        let shards = (0..workers)
-            .map(|_| Arc::new(WorkerMetrics::default()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
         Arc::new(Self {
-            workers: shards,
+            unmatched: route::shards(workers, None),
+            routes: Mutex::default(),
             snapshot_revision: AtomicU64::new(0),
             snapshot_reloads_ok: AtomicU64::new(0),
             snapshot_reloads_err: AtomicU64::new(0),
@@ -45,7 +45,7 @@ impl ProxyMetrics {
 
     /// return the shard owned by the given worker index.
     pub fn worker(&self, id: usize) -> Arc<WorkerMetrics> {
-        self.workers[id].clone()
+        self.unmatched[id].clone()
     }
 
     /// record a snapshot reload outcome and revision.
@@ -72,80 +72,7 @@ impl ProxyMetrics {
         directory: &super::proxy::net::steering::Directory,
     ) -> String {
         let mut out = String::with_capacity(4096);
-        let mut in_flight: i64 = 0;
-        let mut requests = [[0u64; 6]; 3];
-        let mut buckets = [[0u64; BUCKETS_NS.len() + 1]; 3];
-        let mut duration_ns = [0u64; 3];
-        let mut retries = 0u64;
-        for shard in &self.workers {
-            in_flight += shard.in_flight.load(Ordering::Relaxed);
-            retries += shard.retries.load(Ordering::Relaxed);
-            for p in 0..3 {
-                duration_ns[p] += shard.duration_ns[p].load(Ordering::Relaxed);
-                for s in 0..6 {
-                    requests[p][s] += shard.requests[p][s].load(Ordering::Relaxed);
-                }
-                for (total, local) in buckets[p].iter_mut().zip(&shard.buckets[p]) {
-                    *total += local.load(Ordering::Relaxed);
-                }
-            }
-        }
-        let _ = writeln!(
-            out,
-            "# HELP weiche_http_requests_total Downstream HTTP request outcomes, including cancelled streams."
-        );
-        let _ = writeln!(out, "# TYPE weiche_http_requests_total counter");
-        for (p, proto) in PROTOCOLS.iter().enumerate() {
-            for (s, status) in STATUSES.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "weiche_http_requests_total{{protocol=\"{proto}\",status=\"{status}\"}} {}",
-                    requests[p][s]
-                );
-            }
-        }
-        let _ = writeln!(
-            out,
-            "# HELP weiche_http_request_duration_seconds Time from request handling to downstream response encoding for completed requests."
-        );
-        let _ = writeln!(out, "# TYPE weiche_http_request_duration_seconds histogram");
-        for (p, proto) in PROTOCOLS.iter().enumerate() {
-            let mut cumulative = 0u64;
-            for (b, le) in BUCKETS_LE.iter().enumerate() {
-                cumulative += buckets[p][b];
-                let _ = writeln!(
-                    out,
-                    "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"{le}\"}} {cumulative}"
-                );
-            }
-            // derive count and +Inf from the same bucket reads as the finite buckets.
-            let total = cumulative + buckets[p][BUCKETS_NS.len()];
-            let _ = writeln!(
-                out,
-                "weiche_http_request_duration_seconds_bucket{{protocol=\"{proto}\",le=\"+Inf\"}} {total}"
-            );
-            let _ = writeln!(
-                out,
-                "weiche_http_request_duration_seconds_sum{{protocol=\"{proto}\"}} {:.9}",
-                duration_ns[p] as f64 / 1e9
-            );
-            let _ = writeln!(
-                out,
-                "weiche_http_request_duration_seconds_count{{protocol=\"{proto}\"}} {total}"
-            );
-        }
-        let _ = writeln!(
-            out,
-            "# HELP weiche_http_requests_in_flight Currently executing HTTP requests."
-        );
-        let _ = writeln!(out, "# TYPE weiche_http_requests_in_flight gauge");
-        let _ = writeln!(out, "weiche_http_requests_in_flight {}", in_flight.max(0));
-        let _ = writeln!(
-            out,
-            "# HELP weiche_upstream_retries_total Total upstream HTTP retry attempts."
-        );
-        let _ = writeln!(out, "# TYPE weiche_upstream_retries_total counter");
-        let _ = writeln!(out, "weiche_upstream_retries_total {retries}");
+        self.render_routes(&mut out);
         let _ = writeln!(
             out,
             "# HELP weiche_downstream_connections_active Active downstream connection permits."

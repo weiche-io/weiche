@@ -1,6 +1,9 @@
 //! configure the workers and publish immutable gateway snapshots.
 use super::{
-    super::control::ProxySettings,
+    super::{
+        control::ProxySettings,
+        metrics::{ProxyMetrics, Shards},
+    },
     admission::ClusterSpec,
     http::{router::Route, server::Listener},
     net::route::{StreamListener, TlsSocket, Transport},
@@ -187,10 +190,13 @@ pub struct PublishedSnapshot {
     pub revision: Revision,
     /// configuration installed at this revision.
     pub gateway: GatewaySnapshot,
+    /// resource slots shared with the metrics registry for this revision.
+    pub routes: Vec<Shards>,
 }
 
 /// single-writer handle owned by the proxy watch thread.
 pub struct Writer {
+    metrics: Arc<ProxyMetrics>,
     /// publishes the current snapshot to all workers.
     tx: watch::Sender<Arc<PublishedSnapshot>>,
 }
@@ -199,11 +205,15 @@ pub struct Writer {
 pub type Reader = watch::Receiver<Arc<PublishedSnapshot>>;
 
 /// create a snapshot publication channel starting at revision one.
-pub fn channel(initial: GatewaySnapshot) -> (Writer, Reader) {
+pub fn channel(metrics: Arc<ProxyMetrics>) -> (Writer, Reader) {
     // zero identifies workers that have not reported a snapshot or have stopped.
-    let initial = Arc::new(PublishedSnapshot { revision: 1, gateway: initial });
+    let initial = Arc::new(PublishedSnapshot {
+        revision: 1,
+        gateway: GatewaySnapshot::default(),
+        routes: vec![],
+    });
     let (tx, rx) = watch::channel(initial);
-    (Writer { tx }, rx)
+    (Writer { tx, metrics }, rx)
 }
 
 impl Writer {
@@ -218,8 +228,12 @@ impl Writer {
             .checked_add(1)
             .expect("configuration revision exhausted");
         drop(current);
-        self.tx
-            .send_replace(Arc::new(PublishedSnapshot { revision: next, gateway }));
+        let routes = self.metrics.bind_routes(&gateway.routes);
+        self.tx.send_replace(Arc::new(PublishedSnapshot {
+            revision: next,
+            gateway,
+            routes,
+        }));
         next
     }
 }

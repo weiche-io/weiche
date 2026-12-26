@@ -17,7 +17,7 @@ use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
 use asyncband::shutdown::{self, Shutdown, ShutdownGuard, ShutdownWatch};
-use config::{GatewaySnapshot, RuntimeConfig};
+use config::RuntimeConfig;
 use net::ListenerGroup;
 use std::{mem::DropGuard, num::NonZeroUsize, sync::Arc, thread};
 use stellio::{MAX_RELAYS, Runtime};
@@ -166,7 +166,8 @@ pub async fn run(
     placement: Placement,
 ) -> anyhow::Result<()> {
     let policy = Arc::new(policy);
-    let (writer, reader) = config::channel(GatewaySnapshot::default());
+    let metrics = ProxyMetrics::new(policy.workers.get());
+    let (writer, reader) = config::channel(metrics.clone());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
     let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
     let traffic = Arc::new(super::traffic::Capture::new(
@@ -174,7 +175,6 @@ pub async fn run(
         admission.clone(),
         listeners.steering.clone(),
     ));
-    let metrics = ProxyMetrics::new(policy.workers.get());
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
     let metrics_directory = listeners.steering.clone();
