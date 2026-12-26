@@ -222,7 +222,7 @@ pub async fn run(
         let policy = policy.clone();
         let admission = admission.clone();
         let listeners = listeners.clone();
-        let worker_metrics = metrics.worker(id);
+        let worker_metrics = metrics.clone();
         let cpu = placement.worker_cpu(id);
         let started = threads.spawn(&guard, format!("weiche-worker-{id}"), move |stop| {
             affinity::pin(cpu)?;
@@ -248,7 +248,7 @@ pub async fn run(
         policy,
         admission,
         listeners.clone(),
-        metrics.worker(0),
+        metrics,
         guard.watch(),
     )
     .await;

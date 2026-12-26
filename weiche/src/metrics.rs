@@ -24,8 +24,14 @@ pub struct ProxyMetrics {
     snapshot_revision: AtomicU64,
     /// successful snapshot reloads.
     snapshot_reloads_ok: AtomicU64,
-    /// failed snapshot reloads.
+    /// snapshots rejected during decoding.
     snapshot_reloads_err: AtomicU64,
+    /// workers that scheduled a retry after failing to bind a listener.
+    bind_retries: AtomicU64,
+    /// live controller stream, independent of retained data-plane readiness.
+    connected: AtomicU64,
+    /// a nonempty desired snapshot has not yet reached all workers.
+    pending: AtomicU64,
     /// 1 when all workers have bound the active snapshot, else 0.
     ready: AtomicU64,
 }
@@ -39,6 +45,9 @@ impl ProxyMetrics {
             snapshot_revision: AtomicU64::new(0),
             snapshot_reloads_ok: AtomicU64::new(0),
             snapshot_reloads_err: AtomicU64::new(0),
+            connected: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            bind_retries: AtomicU64::new(0),
             ready: AtomicU64::new(0),
         })
     }
@@ -48,14 +57,29 @@ impl ProxyMetrics {
         self.unmatched[id].clone()
     }
 
-    /// record a snapshot reload outcome and revision.
-    pub fn snapshot_reloaded(&self, revision: Option<usize>) {
-        if let Some(rev) = revision {
-            self.snapshot_revision.store(rev as u64, Ordering::Relaxed);
+    /// count each fully acknowledged routing revision once, including across reconnects.
+    pub fn snapshot_state(&self, desired: Option<usize>, serving: Option<usize>) {
+        self.pending.store(u64::from(desired != serving), Ordering::Relaxed);
+        if let Some(rev) = serving
+            && self.snapshot_revision.swap(rev as u64, Ordering::Relaxed) != rev as u64
+        {
             self.snapshot_reloads_ok.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.snapshot_reloads_err.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// count an undecodable snapshot independently of transport reconnects.
+    pub fn snapshot_rejected(&self) {
+        self.snapshot_reloads_err.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// report each worker reconciliation that needs to retry a bind.
+    pub fn bind_retry(&self) {
+        self.bind_retries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// reflect the lifetime of the authenticated subscription.
+    pub fn set_connected(&self, connected: bool) {
+        self.connected.store(u64::from(connected), Ordering::Relaxed);
     }
 
     /// record whether the proxy readiness marker is active.
@@ -107,7 +131,7 @@ impl ProxyMetrics {
         );
         let _ = writeln!(
             out,
-            "# HELP weiche_snapshot_reloads_total Total gateway snapshot reload attempts."
+            "# HELP weiche_snapshot_reloads_total Fully bound local revisions or snapshot decode failures."
         );
         let _ = writeln!(out, "# TYPE weiche_snapshot_reloads_total counter");
         let _ = writeln!(
@@ -119,6 +143,24 @@ impl ProxyMetrics {
             out,
             "weiche_snapshot_reloads_total{{result=\"error\"}} {}",
             self.snapshot_reloads_err.load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP weiche_controller_connected Whether the proxy has an authenticated controller stream.\n# TYPE weiche_controller_connected gauge\n");
+        let _ = writeln!(
+            out,
+            "weiche_controller_connected {}",
+            self.connected.load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP weiche_snapshot_pending Whether a desired routing revision is awaiting workers.\n# TYPE weiche_snapshot_pending gauge\n");
+        let _ = writeln!(
+            out,
+            "weiche_snapshot_pending {}",
+            self.pending.load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP weiche_listener_bind_retries_total Worker reconciliations requiring another listener bind attempt.\n# TYPE weiche_listener_bind_retries_total counter\n");
+        let _ = writeln!(
+            out,
+            "weiche_listener_bind_retries_total {}",
+            self.bind_retries.load(Ordering::Relaxed)
         );
         let _ = writeln!(out, "# HELP weiche_ready Whether the proxy is ready to serve.");
         let _ = writeln!(out, "# TYPE weiche_ready gauge");

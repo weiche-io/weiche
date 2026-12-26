@@ -1,7 +1,7 @@
 //! reconcile all listeners on the worker's Stellio runtime.
 use super::super::{log, traffic};
 use super::{
-    super::metrics::WorkerMetrics,
+    super::metrics::ProxyMetrics,
     admission::Admission,
     config::{GatewaySnapshot, PublishedSnapshot, Reader, Revision, RuntimeConfig},
     http::{
@@ -384,7 +384,7 @@ pub async fn run(
     runtime: Arc<RuntimeConfig>,
     admission: Arc<Admission>,
     group: Arc<ListenerGroup>,
-    metrics: Arc<WorkerMetrics>,
+    metrics: Arc<ProxyMetrics>,
     stop: ShutdownWatch,
 ) -> anyhow::Result<()> {
     // record the resident ring after setup so fallback is visible on every worker.
@@ -402,7 +402,7 @@ pub async fn run(
     let drain = runtime.worker_drain_timeout;
     let incoming = group.steering.start(id, stop.clone());
     let snapshot = config.borrow_and_update().clone();
-    let service = ProxyService::new(snapshot, &runtime, metrics);
+    let service = ProxyService::new(snapshot, &runtime, metrics.worker(id));
     let server = Rc::new(Server::new(service, &runtime));
     let worker = Worker {
         id,
@@ -419,6 +419,9 @@ pub async fn run(
     'worker: loop {
         let snapshot = config.borrow_and_update().clone();
         let mut retry = listeners.reconcile(&worker, snapshot);
+        if retry {
+            metrics.bind_retry();
+        }
         let mut timer = std::pin::pin!(sleep(retry_interval));
         loop {
             tokio::select! {
