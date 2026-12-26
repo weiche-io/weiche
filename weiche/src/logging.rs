@@ -13,7 +13,7 @@ use std::{
         OnceLock,
         atomic::{
             AtomicBool, AtomicU64,
-            Ordering::{Relaxed, Release},
+            Ordering::{Relaxed, Release, SeqCst},
         },
         mpsc,
     },
@@ -33,6 +33,9 @@ static LOGS: OnceLock<Logs> = OnceLock::new();
 struct Logs {
     access: Box<[OnceLock<Queue<Event>>]>,
     operational: Queue<Box<[u8]>>,
+    /// producers only signal the writer when it has exhausted all queues.
+    writer: thread::Thread,
+    idle: AtomicBool,
     stopping: AtomicBool,
     /// only the writer updates these totals, once per successful batch.
     access_written: AtomicU64,
@@ -55,11 +58,16 @@ impl<T> Queue<T> {
             dropped: AtomicU64::new(0),
         }
     }
+}
 
+impl Logs {
     /// preserve older records and release the rejected event immediately.
-    fn push(&self, event: T) {
-        if self.events.push(event).is_err() {
-            self.dropped.fetch_add(1, Relaxed);
+    fn push<T>(&self, queue: &Queue<T>, event: T) {
+        if queue.events.push(event).is_err() {
+            queue.dropped.fetch_add(1, Relaxed);
+        } else if self.idle.load(SeqCst) {
+            // the token survives a wake between the last queue check and park.
+            self.writer.unpark();
         }
     }
 }
@@ -67,9 +75,8 @@ impl<T> Queue<T> {
 /// transfer ownership of a completed exchange to its worker's queue.
 pub fn access(worker: usize, event: Event) {
     if let Some(logs) = LOGS.get() {
-        logs.access[worker]
-            .get_or_init(|| Queue::new(ACCESS_CAPACITY))
-            .push(event);
+        let queue = logs.access[worker].get_or_init(|| Queue::new(ACCESS_CAPACITY));
+        logs.push(queue, event);
     }
 }
 
@@ -78,7 +85,7 @@ struct Diagnostic(&'static Logs);
 
 impl io::Write for Diagnostic {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.operational.push(bytes.into());
+        self.0.push(&self.0.operational, bytes.into());
         Ok(bytes.len())
     }
 
@@ -90,32 +97,40 @@ impl io::Write for Diagnostic {
 
 /// start before any producers and join after the role and all its workers exit.
 pub fn init(cpu: Option<usize>, workers: usize) -> anyhow::Result<impl Drop> {
-    let logs = LOGS.get_or_init(|| Logs {
-        access: (0..workers).map(|_| OnceLock::new()).collect(),
-        operational: Queue::new(DIAGNOSTIC_CAPACITY),
-        stopping: AtomicBool::new(false),
-        access_written: AtomicU64::new(0),
-        operational_written: AtomicU64::new(0),
-        write_errors: AtomicU64::new(0),
-    });
     let output = output::Output::open()?;
     let (ready, started) = mpsc::channel();
     let handle = thread::Builder::new().name("weiche-log".into()).spawn(move || {
         // report affinity failures to the launcher before accepting traffic.
-        let pinned = cpu.map_or(Ok(()), super::affinity::pin);
-        let run = pinned.is_ok();
-        if ready.send(pinned).is_ok() && run {
+        if let Some(cpu) = cpu
+            && let Err(error) = super::affinity::pin(cpu)
+        {
+            let _ = ready.send(Err(error));
+            return;
+        }
+        let logs = LOGS.get_or_init(|| Logs {
+            access: (0..workers).map(|_| OnceLock::new()).collect(),
+            operational: Queue::new(DIAGNOSTIC_CAPACITY),
+            writer: thread::current(),
+            idle: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            access_written: AtomicU64::new(0),
+            operational_written: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+        });
+        if ready.send(Ok(logs)).is_ok() {
             writer::run(logs, output);
         }
     })?;
-    let guard = DropGuard::new(handle, move |handle| {
-        logs.stopping.store(true, Release);
-        handle.thread().unpark();
+    let guard = DropGuard::new(handle, |handle| {
+        if let Some(logs) = LOGS.get() {
+            logs.stopping.store(true, Release);
+            handle.thread().unpark();
+        }
         if handle.join().is_err() {
             eprintln!("weiche: log writer panicked");
         }
     });
-    started.recv()??;
+    let logs = started.recv()??;
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()

@@ -2,9 +2,8 @@
 use super::super::proxy::http::access::Clock;
 use super::{Logs, output::Output};
 use std::{
-    sync::atomic::Ordering::{Acquire, Relaxed},
+    sync::atomic::Ordering::{Acquire, Relaxed, SeqCst},
     thread,
-    time::Duration,
 };
 
 /// give each worker a turn before returning to a continuously full queue.
@@ -74,7 +73,20 @@ pub fn run(logs: &Logs, mut stdout: Output) {
             if stopping {
                 return;
             }
-            thread::park_timeout(Duration::from_millis(2));
+            // publish idle before the final scan. either a producer has
+            // already queued work or it will see idle and wake the writer.
+            logs.idle.store(true, SeqCst);
+            if !logs.stopping.load(Acquire)
+                && logs.operational.events.is_empty()
+                && logs
+                    .access
+                    .iter()
+                    .filter_map(|slot| slot.get())
+                    .all(|q| q.events.is_empty())
+            {
+                thread::park();
+            }
+            logs.idle.store(false, SeqCst);
         }
     }
 }
