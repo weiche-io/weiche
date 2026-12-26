@@ -280,7 +280,6 @@ impl Capture {
             let writer = thread::Builder::new().name("weiche-traffic".into()).spawn(
                 move || {
                     let _ = super::affinity::pin(cpu);
-                    super::logging::prepare_thread();
                     storage::run(r, directory(), epoch);
                 },
             )?;

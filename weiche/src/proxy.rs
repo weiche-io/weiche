@@ -200,7 +200,6 @@ pub async fn run(
         watch_affinity
             .apply()
             .context("restore snapshot subscription CPU affinity")?;
-        super::logging::prepare_thread();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -226,7 +225,6 @@ pub async fn run(
         let cpu = placement.worker_cpu(id);
         let started = threads.spawn(&guard, format!("weiche-worker-{id}"), move |stop| {
             affinity::pin(cpu)?;
-            super::logging::prepare_thread();
             let mut io = runtime(&policy, id).context("create Stellio worker")?;
             io.block_on(worker::run(
                 id,

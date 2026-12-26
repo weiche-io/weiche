@@ -388,7 +388,7 @@ pub async fn run(
     let drain = runtime.worker_drain_timeout;
     let incoming = group.steering.start(id, stop.clone());
     let snapshot = config.borrow_and_update().clone();
-    let service = ProxyService::new(snapshot, &runtime, metrics.worker(id));
+    let service = ProxyService::new(id, snapshot, &runtime, metrics.worker(id));
     let server = Rc::new(Server::new(service, &runtime));
     let worker = Worker {
         id,

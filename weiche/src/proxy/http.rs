@@ -75,6 +75,8 @@ impl WorkerView {
 
 /// worker-local HTTP routing and upstream forwarding service.
 pub struct ProxyService {
+    /// index of the worker that owns the access queue.
+    worker: usize,
     /// current route snapshot for new requests.
     view: RefCell<WorkerView>,
     /// pool reconciled when the active snapshot changes.
@@ -89,6 +91,7 @@ pub struct ProxyService {
 impl ProxyService {
     /// initialize a service and its active endpoint generations.
     pub fn new(
+        worker: usize,
         snapshot: Arc<PublishedSnapshot>,
         runtime: &RuntimeConfig,
         metrics: Option<Arc<WorkerMetrics>>,
@@ -106,6 +109,7 @@ impl ProxyService {
         });
         pool.reconcile(&endpoints, |key| connector::origin(key, tcp));
         Self {
+            worker,
             view: RefCell::new(view),
             advertised: RefCell::default(),
             pool,
