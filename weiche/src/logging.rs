@@ -1,4 +1,5 @@
 //! bounded worker queues and a single owner for process stdout.
+mod output;
 mod writer;
 
 use super::proxy::http::access::Event;
@@ -31,6 +32,8 @@ struct Logs {
     access: Box<[OnceLock<Queue<Event>>]>,
     operational: Queue<Box<[u8]>>,
     stopping: AtomicBool,
+    /// stdout batches that could not be delivered completely.
+    write_errors: AtomicU64,
 }
 
 /// count rejected records locally so a saturated queue never blocks a worker.
@@ -86,14 +89,16 @@ pub fn init(cpu: Option<usize>, workers: usize) -> anyhow::Result<impl Drop> {
         access: (0..workers).map(|_| OnceLock::new()).collect(),
         operational: Queue::new(DIAGNOSTIC_CAPACITY),
         stopping: AtomicBool::new(false),
+        write_errors: AtomicU64::new(0),
     });
+    let output = output::Output::open()?;
     let (ready, started) = mpsc::channel();
     let handle = thread::Builder::new().name("weiche-log".into()).spawn(move || {
         // report affinity failures to the launcher before accepting traffic.
         let pinned = cpu.map_or(Ok(()), super::affinity::pin);
         let run = pinned.is_ok();
         if ready.send(pinned).is_ok() && run {
-            writer::run(logs);
+            writer::run(logs, output);
         }
     })?;
     let guard = DropGuard::new(handle, move |handle| {

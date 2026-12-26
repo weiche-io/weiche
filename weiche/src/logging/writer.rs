@@ -1,9 +1,8 @@
 //! fairly drain all producer queues and batch complete JSON lines.
 use super::super::proxy::http::access::Clock;
-use super::Logs;
+use super::{Logs, output::Output};
 use std::{
-    io::{self, Write},
-    sync::atomic::Ordering::Acquire,
+    sync::atomic::Ordering::{Acquire, Relaxed},
     thread,
     time::Duration,
 };
@@ -14,8 +13,7 @@ const QUANTUM: usize = 32;
 const BATCH: usize = 64 * 1024;
 
 /// keep a reusable output buffer and sleep only after a completely idle round.
-pub fn run(logs: &Logs) {
-    let mut stdout = io::stdout().lock();
+pub fn run(logs: &Logs, mut stdout: Output) {
     let mut batch = Vec::with_capacity(BATCH);
     let mut clock = Clock::default();
     loop {
@@ -28,7 +26,7 @@ pub fn run(logs: &Logs) {
             busy = true;
             batch.extend_from_slice(&line);
             if batch.len() >= BATCH {
-                flush(&mut stdout, &mut batch);
+                flush(logs, &mut stdout, &mut batch);
             }
         }
         for queue in logs.access.iter().filter_map(|slot| slot.get()) {
@@ -37,12 +35,12 @@ pub fn run(logs: &Logs) {
                 busy = true;
                 event.write(&mut clock, &mut batch);
                 if batch.len() >= BATCH {
-                    flush(&mut stdout, &mut batch);
+                    flush(logs, &mut stdout, &mut batch);
                 }
             }
         }
         if !batch.is_empty() {
-            flush(&mut stdout, &mut batch);
+            flush(logs, &mut stdout, &mut batch);
         }
         if !busy {
             if stopping {
@@ -53,8 +51,10 @@ pub fn run(logs: &Logs) {
     }
 }
 
-/// stdout is line buffered. submit all complete records in one call.
-fn flush(stdout: &mut impl Write, batch: &mut Vec<u8>) {
-    let _ = stdout.write_all(batch);
+/// never report errors through this same sink or retry a partially written batch.
+fn flush(logs: &Logs, stdout: &mut Output, batch: &mut Vec<u8>) {
+    if stdout.write(batch, &logs.stopping).is_err() {
+        logs.write_errors.fetch_add(1, Relaxed);
+    }
     batch.clear();
 }
