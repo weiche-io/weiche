@@ -11,7 +11,7 @@ use super::{
     hub::Hub,
     provision::{self, Applied},
     service::{Plan, Programming},
-    status::{update_gateway, update_status},
+    status::{route_conditions, update_gateway, update_status},
 };
 use anyhow::Context;
 use k8s_openapi::api::rbac::v1::RoleBinding;
@@ -200,6 +200,7 @@ async fn reconcile(
             // give lease renewal and watch delivery time during a large cached resync.
             tokio::task::yield_now().await;
         }
+        metrics.set_route_conditions(route_conditions(&inputs, &reports));
         drop(inputs);
         let active = plans
             .iter()

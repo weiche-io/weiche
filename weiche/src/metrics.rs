@@ -138,12 +138,23 @@ pub struct ControlMetrics {
     gateways_total: AtomicU64,
     gateways_accepted: AtomicU64,
     gateways_programmed: AtomicU64,
+    /// immutable parent decisions from the latest completed compilation.
+    route_conditions: Mutex<Arc<str>>,
 }
 
 impl ControlMetrics {
     /// record whether this controller replica holds the writer lease.
     pub fn set_leader(&self, leader: bool) {
         self.leader.store(u64::from(leader), Ordering::Relaxed);
+        if !leader {
+            self.set_route_conditions(String::new());
+        }
+    }
+
+    /// replace all parents at once so removed routes disappear on the next scrape.
+    pub fn set_route_conditions(&self, conditions: String) {
+        let text = conditions.into();
+        *self.route_conditions.lock().unwrap() = text;
     }
 
     /// record the outcome and gateway counts of one reconcile pass.
@@ -204,6 +215,9 @@ impl ControlMetrics {
             "weiche_control_gateways{{state=\"programmed\"}} {}",
             self.gateways_programmed.load(Ordering::Relaxed)
         );
+        let conditions = self.route_conditions.lock().unwrap().clone();
+        out.push_str("# HELP weiche_control_route_condition Gateway API route parent condition from the latest compilation.\n# TYPE weiche_control_route_condition gauge\n");
+        out.push_str(&conditions);
         out
     }
 }
