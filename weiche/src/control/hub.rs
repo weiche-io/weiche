@@ -1,9 +1,6 @@
 //! own the current snapshot and live proxy acknowledgements for each gateway.
 use super::{
-    super::{
-        distribution::{self, ALPN, HEARTBEAT, REVOKED},
-        log,
-    },
+    super::distribution::{self, ALPN, HEARTBEAT, REVOKED},
     authority::Authority,
 };
 use anyhow::{Context, ensure};
@@ -172,7 +169,7 @@ impl<'a> Hub<'a> {
             match listener.accept().await {
                 Ok((socket, _)) => return socket,
                 Err(error) => {
-                    log!(warn, "control accept failed", error = error.to_string());
+                    tracing::warn!(%error, "control accept failed");
                     sleep(Duration::from_millis(250)).await;
                 }
             }
@@ -186,7 +183,7 @@ impl<'a> Hub<'a> {
                 }
                 Some(result) = sessions.next(), if !sessions.is_empty() => {
                     if let Err(error) = result {
-                        log!(debug, "proxy session closed", error = error.to_string());
+                        tracing::debug!(%error, "proxy session closed");
                     }
                 }
             }

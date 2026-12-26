@@ -45,13 +45,12 @@ fn main() -> anyhow::Result<()> {
             affinity::pin(cpu)?;
             let _logs = logging::init(Some(placement.background_cpu()))?;
             let mut io = proxy::runtime(&runtime, 0).context("create proxy runtime")?;
-            log!(
-                info,
-                "starting data plane",
+            tracing::info!(
                 workers = runtime.workers.get(),
                 cpu = cpu,
                 background_cpu = placement.background_cpu(),
-                runtime = "stellio"
+                runtime = "stellio",
+                "starting data plane"
             );
             let proxy = io.block_on(proxy::run(settings, runtime, placement));
             drop(io);

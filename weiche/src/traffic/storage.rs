@@ -115,11 +115,7 @@ fn drain(r: &Recorder, dir: &Path, config: Config, epoch: u64, generation: u64) 
         if let Some(error) = error {
             r.errors.fetch_add(1, Relaxed);
             if !unavailable {
-                super::super::log!(
-                    warn,
-                    "traffic storage unavailable",
-                    error = error.to_string()
-                );
+                tracing::warn!(%error, "traffic storage unavailable");
             }
         }
         unavailable = error.is_some();

@@ -332,13 +332,12 @@ pub fn join_writer() -> io::Result<()> {
         .unwrap()
         .join()
         .map_err(|_| io::Error::other("traffic writer panicked"))?;
-    super::log!(
-        info,
-        "traffic recorder stopped",
+    tracing::info!(
         written = r.written.load(Relaxed),
         dropped = r.dropped.load(Relaxed),
         errors = r.errors.load(Relaxed),
-        drained = true
+        drained = true,
+        "traffic recorder stopped"
     );
     Ok(())
 }
