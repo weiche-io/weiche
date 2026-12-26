@@ -15,8 +15,9 @@ use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 /// one lifetime for the in-flight gauge, request counters and optional access log.
 /// dropping the routing future or delivery callback records a cancellation.
-pub struct RequestGuard<'a> {
-    metrics: &'a WorkerMetrics,
+pub struct RequestGuard {
+    /// current worker shard, retained until delivery even after a reload.
+    pub metrics: Arc<WorkerMetrics>,
     version: Version,
     start: Instant,
     status: Option<StatusCode>,
@@ -24,17 +25,17 @@ pub struct RequestGuard<'a> {
     pub access: Option<Access>,
 }
 
-impl<'a> RequestGuard<'a> {
+impl RequestGuard {
     /// start before the handler's first poll so an immediate reset is counted.
     pub fn new<B>(
-        metrics: &'a WorkerMetrics,
+        metrics: &Arc<WorkerMetrics>,
         peer: SocketAddr,
         request: &Request<B>,
     ) -> Self {
         let start = Instant::now();
         metrics.start_request();
         Self {
-            metrics,
+            metrics: metrics.clone(),
             version: request.version(),
             start,
             status: None,
@@ -49,7 +50,7 @@ impl<'a> RequestGuard<'a> {
     }
 }
 
-impl Drop for RequestGuard<'_> {
+impl Drop for RequestGuard {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.metrics.finish_request(self.version, self.status, elapsed);

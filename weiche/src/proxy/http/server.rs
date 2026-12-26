@@ -263,13 +263,7 @@ impl Service for Handler<'_> {
         async move {
             let exchange = self
                 .service
-                .call(
-                    self.listener,
-                    self.tls_listener,
-                    peer,
-                    request,
-                    guard.access.as_mut(),
-                )
+                .call(self.listener, self.tls_listener, peer, request, &mut guard)
                 .await?;
             let status = exchange.status();
             Ok((exchange, move || guard.finish(status)))
