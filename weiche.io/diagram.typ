@@ -6,15 +6,15 @@
 // contributors, derived from Docsy, Copyright 2018 Google LLC and Docsy
 // contributors. Licensed under the Apache License, Version 2.0.
 #let palette = (
-  panel: rgb("#f9fcff"),
-  inset: rgb("#eaf0f5"),
-  ink: rgb("#0f2942"),
-  muted: rgb("#465f73"),
-  line: rgb("#bdccd7"),
-  accent: rgb("#18577c"),
-  accent-soft: rgb("#e0eef8"),
-  copper: rgb("#b03c17"),
-  copper-soft: rgb("#fff0e9"),
+  panel: rgb("#fffefa"),
+  inset: rgb("#edf1ef"),
+  ink: rgb("#1c3038"),
+  muted: rgb("#4e6061"),
+  line: rgb("#b6c9c6"),
+  accent: rgb("#236d70"),
+  accent-soft: rgb("#deefeb"),
+  copper: rgb("#ad402c"),
+  copper-soft: rgb("#fbece5"),
 )
 
 #let r-group = 0.22

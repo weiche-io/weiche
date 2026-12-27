@@ -3,15 +3,14 @@
 
 :root {
   color-scheme: light dark;
-  --paper: light-dark(#fcfbf7, #0c1926);
-  --ink: light-dark(#0f2942, #eef4f7);
-  --text: light-dark(#34485b, #c5d3df);
-  --muted: light-dark(#576d7c, #9eb1c2);
-  --rule: 1px solid light-dark(#d5dce0, #304456);
-  --wash: light-dark(#f0f2f1, #162738);
-  --orange: light-dark(#f95725, #ff8451);
-  --rust: light-dark(#b03c17, #ff946c);
-  --link: light-dark(#145681, #96cafa);
+  --paper: light-dark(#fcfbf7, #101517);
+  --ink: light-dark(#1c3038, #edf0ee);
+  --text: light-dark(#2e3235, #d5d9d7);
+  --muted: light-dark(#596566, #a7b3b2);
+  --rule: 1px solid light-dark(#d3dbd8, #354143);
+  --wash: light-dark(#edf1ef, #1d2729);
+  --rust: light-dark(#bd4933, #ff8369);
+  --link: light-dark(#236d70, #72c8bf);
   --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   background: var(--paper);
   color: var(--text);
@@ -126,7 +125,7 @@ footer.site-bar {
   color: var(--rust);
 }
 
-header [aria-current] { box-shadow: 0 2px var(--orange); }
+header [aria-current] { box-shadow: 0 2px var(--rust); }
 
 @media (max-width: 48rem) {
   header.site-bar { position: relative; }
@@ -172,7 +171,7 @@ header [aria-current] { box-shadow: 0 2px var(--orange); }
 .breadcrumb a:not(:hover) { color: var(--link); }
 .breadcrumb a:hover { text-decoration: none; }
 
-.breadcrumb span[aria-hidden] { color: var(--orange); }
+.breadcrumb span[aria-hidden] { color: var(--rust); }
 
 .docs h1 { margin-top: 1rem; }
 
@@ -302,8 +301,8 @@ pre code[data-lang="sh"] {
 pre {
   padding: 1.2rem 1.4rem;
   border-radius: 0.55rem;
-  background: #1e1e2e;
-  color: #cdd6f4;
+  background: #1b2224;
+  color: #e3ebe9;
 }
 
 code { font: 0.9em/1.6 var(--mono); }
@@ -324,10 +323,21 @@ figure svg {
   height: auto !important;
 }
 
+/* Typst emits the diagram.typ palette as SVG attributes. Recolor those
+   directly so the small labels stay sharp at fractional zoom levels. */
 @media (prefers-color-scheme: dark) {
-  figure svg {
-    filter: invert(0.92) hue-rotate(180deg);
-  }
+  figure svg [fill="#1c3038"] { fill: var(--ink); }
+  figure svg [fill="#4e6061"] { fill: var(--muted); }
+  figure svg [stroke="#4e6061"] { stroke: var(--muted); }
+  figure svg [fill="#236d70"] { fill: var(--link); }
+  figure svg [stroke="#236d70"] { stroke: var(--link); }
+  figure svg [fill="#ad402c"] { fill: var(--rust); }
+  figure svg [stroke="#ad402c"] { stroke: var(--rust); }
+  figure svg [fill="#fffefa"] { fill: var(--paper); }
+  figure svg [fill="#edf1ef"] { fill: var(--wash); }
+  figure svg [fill="#deefeb"] { fill: #193436; }
+  figure svg [fill="#fbece5"] { fill: #392522; }
+  figure svg [stroke="#b6c9c6"] { stroke: #506466; }
 }
 
 /* overview */
@@ -335,7 +345,7 @@ figure svg {
   content: "";
   width: 1.8rem;
   height: 2px;
-  background: var(--orange);
+  background: var(--rust);
 }
 
 .hero {
@@ -357,7 +367,7 @@ figure svg {
   margin-top: 1.3rem;
 }
 
-.hero h1 span { color: var(--orange); }
+.hero h1 span { color: var(--rust); }
 
 .hero p {
   max-width: 27rem;

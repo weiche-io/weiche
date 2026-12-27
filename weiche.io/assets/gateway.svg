@@ -2,13 +2,13 @@
      stroke-linejoin="round" stroke-linecap="round">
   <style>
     :root {
-      --line: #183952; --paper: #fcfbf7; --side: #e5ebec; --shade: #c6d4dc;
-      --trace: #f95725; --guide: #96a9b6; --dark: #12334d; --top: #fffefa;
+      --line: #264248; --paper: #fcfbf7; --side: #e6edeb; --shade: #c4d5d1;
+      --trace: #bd4933; --guide: #92aba8; --dark: #1c3038; --top: #fffefa;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --line: #bfd5e6; --paper: #0c1926; --side: #233f57; --shade: #16344b;
-        --trace: #ff8451; --guide: #53738f; --dark: #112637; --top: #193248;
+        --line: #c4d9d5; --paper: #101517; --side: #304445; --shade: #213335;
+        --trace: #ff8369; --guide: #536f70; --dark: #141e21; --top: #233032;
       }
     }
     .wire { stroke: var(--line); stroke-width: 1.65 }
