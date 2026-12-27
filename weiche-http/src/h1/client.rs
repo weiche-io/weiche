@@ -3,7 +3,7 @@ use super::{
     super::wire::decoded, Incoming, Input, Socket, WriteFailure, Writer, normalize_length,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use futures::future::LocalBoxFuture;
+use futures::{FutureExt, future::LocalBoxFuture};
 use http::{Method, Request, Response, Version};
 use http_body::Body;
 use http_kit_h1::proto::{self, RequestTarget};
@@ -47,7 +47,7 @@ impl Socket {
         let method = head.method.clone();
         // only the first send can prove that a stale connection accepted no bytes.
         let bytes = buf.freeze();
-        let BufResult(result, mut bytes) = match &*self.writer {
+        let BufResult(result, mut bytes) = match &self.writer.io {
             Writer::Plain(writer, _) => writer.send(bytes).await,
             Writer::Tls(tls) => {
                 let result = poll_fn(|cx| {
@@ -68,7 +68,7 @@ impl Socket {
             }
         };
         bytes.advance(n);
-        if !bytes.is_empty() || matches!(&*self.writer, Writer::Tls(_)) {
+        if !bytes.is_empty() || matches!(&self.writer.io, Writer::Tls(_)) {
             // rustls may have accepted the entire head into its record queue.
             self.writer.write_bytes(bytes).await?;
         }
@@ -82,7 +82,7 @@ impl Socket {
         let writer = self.writer.clone();
         let mut send =
             Box::pin(async move { writer.write_body(plan.encoder, body).await });
-        let (mut reply, pending) = tokio::select! {
+        let (mut reply, mut pending) = tokio::select! {
             biased;
             reply = &mut receive => (reply?, Some(send)),
             result = &mut send => match result {
@@ -97,6 +97,15 @@ impl Socket {
         // a switch cannot overtake the request body (RFC 9110 §7.8).
         let status = reply.response.status();
         anyhow::ensure!(!status.is_informational(), "upgrade during upload");
+        // both completions can arrive in one turn. only a successful final
+        // write permits reuse, and an early reply must never wait for it.
+        if reply.keep_alive
+            && self.writer.finishing.get()
+            && let Some(result) = pending.as_mut().and_then(FutureExt::now_or_never)
+        {
+            reply.keep_alive = result.is_ok();
+            return Ok(reply);
+        }
         // a closing error response asks us to stop sending (RFC 9112 §9.5).
         let rejected =
             !reply.keep_alive && (status.is_client_error() || status.is_server_error());
@@ -108,7 +117,7 @@ impl Socket {
             let writer = self.writer.clone();
             let upload: LocalBoxFuture<'static, ()> = Box::pin(async move {
                 if send.await.is_err() {
-                    let _ = writer.shutdown().await;
+                    let _ = writer.io.shutdown().await;
                 }
             });
             reply.upload = Some(Rc::new(RefCell::new(upload)));

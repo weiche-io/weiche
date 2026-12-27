@@ -137,6 +137,47 @@ fn http1_reuses_a_connection_after_consuming_the_body() {
 }
 
 #[test]
+fn http1_reuses_the_socket_when_reply_and_final_write_are_ready_together() {
+    run(async {
+        let listener = listen();
+        let address = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let client = client();
+        // preconnect so the first poll submits the head without waiting for a dial.
+        let stream = std::rc::Rc::new(std::cell::Cell::new(Some(stream)));
+        client.reconcile(&[()].into(), |_| {
+            let stream = stream.clone();
+            Origin::new(address, Protocol::Http1, move || {
+                // a second dial would hide the loss of the reusable connection.
+                let stream = stream.take().expect("unexpected redial");
+                async move { Ok(Io::plain(stream)) }
+            })
+        });
+
+        for response in [
+            b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        ] {
+            let request = post(&client, Protocol::Http1, Bytes::from_static(b"!"));
+            let mut send = std::pin::pin!(client.send(&(), request, budget(), false));
+            // submit the head and then the body. leave the final write completion
+            // unobserved until the peer has read the body and replied.
+            assert!(futures::poll!(&mut send).is_pending());
+            read_head(&peer).await;
+            assert!(futures::poll!(&mut send).is_pending());
+            peer.read_exact(&mut [0]).await.unwrap();
+            peer.write_all(response).await.unwrap();
+            let (reply, _) = send.await;
+            // an empty response must release its lease without a body poll.
+            assert_eq!(reply.unwrap().status(), StatusCode::NO_CONTENT);
+        }
+        // a successful final write cannot override the peer's explicit close.
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    });
+}
+
+#[test]
 fn empty_responses_release_capacity_before_delivery() {
     for protocol in [Protocol::Http1, Protocol::Http2] {
         run(async {

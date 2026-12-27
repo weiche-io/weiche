@@ -18,7 +18,7 @@ use http_kit_h1::{
 };
 pub use incoming::Incoming;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::poll_fn,
     io,
     rc::Rc,
@@ -63,7 +63,13 @@ pub struct Socket {
     /// input shared with the current message body.
     input: Rc<RefCell<Input>>,
     /// output can outlive the request head during a duplex upload.
-    writer: Rc<Writer>,
+    writer: Rc<Output>,
+}
+
+/// share the last write's state with the response reader without borrowing the upload.
+struct Output {
+    io: Writer,
+    finishing: Cell<bool>,
 }
 
 /// preserve read-ahead across message boundaries and protocol switches.
@@ -90,7 +96,7 @@ impl Socket {
                 limits,
                 decoder: BodyDecoder::new(BodyKind::Empty),
             })),
-            writer: Rc::new(io.writer),
+            writer: Rc::new(Output { io: io.writer, finishing: Cell::new(false) }),
         }
     }
 
@@ -121,7 +127,7 @@ impl Socket {
     /// socket with unread uploads can reset the connection before the client
     /// receives the response. never compete with a live body for reads.
     pub async fn close(mut self) -> io::Result<()> {
-        self.writer.shutdown().await?;
+        self.writer.io.shutdown().await?;
         if !self.finished() && Rc::get_mut(&mut self.input).is_some() {
             loop {
                 self.input.borrow_mut().buf.clear();
@@ -215,11 +221,11 @@ impl Socket {
             let bytes = self.input.borrow_mut().buf.split().freeze();
             destination.writer.write_bytes(bytes).await?;
         }
-        destination.writer.shutdown().await
+        destination.writer.io.shutdown().await
     }
 }
 
-impl Writer {
+impl Output {
     /// keep at most one body frame in flight. the encoder supplies framing slices.
     async fn write_body<B>(
         &self,
@@ -251,18 +257,26 @@ impl Writer {
                     break;
                 }
             }
+            // keep the final frame with any terminating chunk. once framed, the
+            // last write can complete without polling the body for more input.
+            if body.is_end_stream() {
+                break;
+            }
             self.write_batch(&mut batch).await.context(WriteFailure)?;
         }
         batch.parts().extend(encoder.finish()?);
         if !batch.is_empty() {
-            self.write_batch(&mut batch).await.context(WriteFailure)?;
+            self.finishing.set(true);
+            let result = self.write_batch(&mut batch).await;
+            self.finishing.set(false);
+            result.context(WriteFailure)?;
         }
         Ok(())
     }
 
     /// keep the batch alive until its final completion.
     async fn write_batch(&self, batch: &mut Batch) -> io::Result<()> {
-        poll_fn(|cx| batch.poll_write(cx, self)).await
+        poll_fn(|cx| batch.poll_write(cx, &self.io)).await
     }
 
     /// complete one encoded head or one block of upgraded protocol data.
