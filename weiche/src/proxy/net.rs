@@ -8,7 +8,6 @@ pub mod steering;
 pub mod tcp;
 pub mod udp;
 
-use super::super::log;
 use super::config::{Revision, RuntimeConfig, SocketBuffers, TcpConfig};
 pub use group::BoundUdp;
 use group::DatagramMode;
@@ -143,13 +142,12 @@ fn bind_socket(
     socket.set_reuse_port(true)?;
     socket.bind(&address.into())?;
     if worker_id == 0 && (clamped.recv.is_some() || clamped.send.is_some()) {
-        log!(
-            info,
-            "listener socket buffers limited by kernel",
-            address = address.to_string(),
-            protocol = format!("{protocol:?}"),
-            buffers = format!("{buffers:?}"),
-            clamped = format!("{clamped:?}")
+        tracing::info!(
+            %address,
+            ?protocol,
+            ?buffers,
+            ?clamped,
+            "listener socket buffers limited by kernel"
         );
     }
     Ok(socket)

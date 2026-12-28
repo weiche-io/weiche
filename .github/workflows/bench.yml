@@ -11,7 +11,8 @@ permissions:
   contents: read
 jobs:
   bench:
-    runs-on: ubuntu-24.04
+    # h2load needs OpenSSL 3.5 or later to offer X25519MLKEM768.
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
       KUBECONFIG: ${{ github.workspace }}/target/bench.kubeconfig

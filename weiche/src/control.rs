@@ -13,7 +13,6 @@ mod service;
 mod status;
 mod tls;
 
-use super::log;
 pub use config::ProxySettings;
 use inputs::Inputs;
 pub use reconcile::run;
@@ -139,14 +138,14 @@ impl GatewayWatch {
 
     /// notify the compiler after a reflector commits an update to a visible store.
     pub async fn run(self, changes: watch::Sender<()>) {
-        log!(info, "starting kubernetes resource watches");
+        tracing::info!("starting kubernetes resource watches");
         select_all(self.watches)
             .for_each(|()| {
                 changes.send_replace(());
                 ready(())
             })
             .await;
-        log!(info, "kubernetes resource watches stopped");
+        tracing::info!("kubernetes resource watches stopped");
     }
 }
 
@@ -200,23 +199,21 @@ where
                 Ok(
                     watcher::Event::Apply(resource) | watcher::Event::Delete(resource),
                 ) => {
-                    log!(
-                        debug,
-                        "observed resource change",
-                        kind = K::kind(&()),
+                    tracing::debug!(
+                        kind = %K::kind(&()),
                         namespace = resource.namespace().unwrap_or_default(),
-                        name = resource.name_any()
+                        name = resource.name_any(),
+                        "observed resource change"
                     );
                     Some(())
                 }
                 Ok(watcher::Event::InitDone) => Some(()),
                 Ok(watcher::Event::Init | watcher::Event::InitApply(_)) => None,
                 Err(error) => {
-                    log!(
-                        error,
-                        "kubernetes resource watch failed",
-                        kind = K::kind(&()),
-                        error = error.to_string()
+                    tracing::error!(
+                        kind = %K::kind(&()),
+                        %error,
+                        "kubernetes resource watch failed"
                     );
                     None
                 }

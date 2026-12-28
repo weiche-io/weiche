@@ -1042,12 +1042,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "964de6e86d545b246d84badc0fef527924ace5134f30641c203ef52ba83f58d5"
 
 [[package]]
-name = "insomnilog"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e396374230730c69fdb8bf1c31e0a7d9e4acb6aa80097fde9d0b8949bd8d8647"
-
-[[package]]
 name = "io-uring"
 version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2693,7 +2687,7 @@ dependencies = [
 
 [[package]]
 name = "weiche"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "asyncband",
@@ -2706,7 +2700,6 @@ dependencies = [
  "http",
  "http-body-util",
  "http-serde-ext",
- "insomnilog",
  "k8s-openapi",
  "kube",
  "kube-lease-manager",

@@ -1,7 +1,7 @@
 //! reconcile all listeners on the worker's Stellio runtime.
-use super::super::{log, traffic};
+use super::super::traffic;
 use super::{
-    super::metrics::WorkerMetrics,
+    super::metrics::ProxyMetrics,
     admission::Admission,
     config::{GatewaySnapshot, PublishedSnapshot, Reader, Revision, RuntimeConfig},
     http::{
@@ -91,30 +91,18 @@ impl Key {
             return;
         }
         match self {
-            Self::Http(address) => log!(
-                warn,
-                "listener failed",
-                address = address.to_string(),
-                error = error.to_string()
+            Self::Http(address) => tracing::warn!(%address, %error, "listener failed"),
+            Self::Quic(address) => tracing::warn!(
+                %address,
+                %error,
+                "http/3 listener failed"
             ),
-            Self::Quic(address) => log!(
-                warn,
-                "http/3 listener failed",
-                address = address.to_string(),
-                error = error.to_string()
-            ),
-            Self::Tls(address) => log!(
-                warn,
-                "tls listener failed",
-                address = address.to_string(),
-                error = error.to_string()
-            ),
-            Self::Stream((transport, address)) => log!(
-                warn,
-                "transport listener failed",
-                address = address.to_string(),
-                transport = format!("{transport:?}"),
-                error = error.to_string()
+            Self::Tls(address) => tracing::warn!(%address, %error, "tls listener failed"),
+            Self::Stream((transport, address)) => tracing::warn!(
+                %address,
+                ?transport,
+                %error,
+                "transport listener failed"
             ),
         }
     }
@@ -253,10 +241,9 @@ impl Listeners {
             }
             let explicit = gateway.streams.contains_key(&(Transport::Udp, address));
             if explicit && changed && worker.id == 0 {
-                log!(
-                    warn,
-                    "explicit udp listener takes precedence over http/3",
-                    address = address.to_string()
+                tracing::warn!(
+                    %address,
+                    "explicit udp listener takes precedence over http/3"
                 );
             }
             !explicit
@@ -384,25 +371,24 @@ pub async fn run(
     runtime: Arc<RuntimeConfig>,
     admission: Arc<Admission>,
     group: Arc<ListenerGroup>,
-    metrics: Arc<WorkerMetrics>,
+    metrics: Arc<ProxyMetrics>,
     stop: ShutdownWatch,
 ) -> anyhow::Result<()> {
     // record the resident ring after setup so fallback is visible on every worker.
     let handle = stellio::Handle::current();
-    log!(
-        info,
-        "starting proxy worker",
+    tracing::info!(
         runtime = "stellio",
         worker = id,
         relay = traffic::driver_label(handle.driver()),
         fallback = handle.setup_error().is_some(),
-        capacity = handle.capacity().capacity
+        capacity = handle.capacity().capacity,
+        "starting proxy worker"
     );
     let retry_interval = runtime.listener_retry_interval;
     let drain = runtime.worker_drain_timeout;
     let incoming = group.steering.start(id, stop.clone());
     let snapshot = config.borrow_and_update().clone();
-    let service = ProxyService::new(snapshot, &runtime, metrics);
+    let service = ProxyService::new(id, snapshot, &runtime, metrics.worker(id));
     let server = Rc::new(Server::new(service, &runtime));
     let worker = Worker {
         id,
@@ -419,6 +405,9 @@ pub async fn run(
     'worker: loop {
         let snapshot = config.borrow_and_update().clone();
         let mut retry = listeners.reconcile(&worker, snapshot);
+        if retry {
+            metrics.bind_retry();
+        }
         let mut timer = std::pin::pin!(sleep(retry_interval));
         loop {
             tokio::select! {

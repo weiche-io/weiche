@@ -1,114 +1,143 @@
-//! enqueue application and dependency logs on the calling thread's insomnilog queue.
-use insomnilog::{ConsoleSink, LogLevel, Logger, PatternFormatter, ShutdownGuard};
+//! bounded worker queues and a single owner for process stdout.
+mod metrics;
+mod output;
+mod writer;
+
+use super::proxy::http::access::Event;
+use crossbeam_queue::ArrayQueue;
+pub use metrics::render;
 use std::{
     io,
-    sync::{Arc, OnceLock},
+    mem::DropGuard,
+    sync::{
+        OnceLock,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Relaxed, Release, SeqCst},
+        },
+        mpsc,
+    },
     thread,
 };
-/// apply the existing target and span filters to native insomnilog events.
-pub use tracing::{Level, event_enabled};
-use tracing_subscriber::{EnvFilter, fmt::MakeWriter};
+use tracing_subscriber::EnvFilter;
 
-#[doc(hidden)]
-pub use insomnilog::{log_debug, log_error, log_info, log_warn};
+/// one fixed-capacity access queue per HTTP worker, allocated on first use.
+const ACCESS_CAPACITY: usize = 512;
+/// reserve separate space for operational events even during a traffic spike.
+const DIAGNOSTIC_CAPACITY: usize = 1024;
 
-mod field;
-pub use field::{Argument, Timestamp};
+/// the process installs one subscriber and one writer for its entire role.
+static LOGS: OnceLock<Logs> = OnceLock::new();
 
-/// logger shared by producers, absent until a backend is installed.
-pub static LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
-
-/// enqueue a named event, evaluating fields once and only when its filter matches.
-#[macro_export]
-macro_rules! log {
-    (debug, $($args:tt)*) => { $crate::log!(@emit DEBUG log_debug, $($args)*) };
-    (info, $($args:tt)*) => { $crate::log!(@emit INFO log_info, $($args)*) };
-    (warn, $($args:tt)*) => { $crate::log!(@emit WARN log_warn, $($args)*) };
-    (error, $($args:tt)*) => { $crate::log!(@emit ERROR log_error, $($args)*) };
-    (@emit $level:ident $emit:ident, $message:literal $($rest:tt)*) => {
-        $crate::log!(@emit $level $emit, target: module_path!(), $message $($rest)*)
-    };
-    (@emit $level:ident $emit:ident, target: $target:expr, $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
-        if $crate::logging::event_enabled!(target: $target, $crate::logging::Level::$level, message $(, $key)*)
-            && let Some(logger) = $crate::logging::LOGGER.get()
-        {
-            use $crate::logging::Argument as _;
-            let timestamp = $crate::logging::Timestamp::now();
-            // bind arguments once since insomnilog sizes each value before copying it.
-            let ($($key,)*) = ($($value,)*);
-            $(let $key = $key.argument();)*
-            let message = $message.argument();
-            let target = $target.argument();
-            $crate::logging::$emit!(logger, concat!(
-                r#"{"timestamp":"{}","level":""#, stringify!($level),
-                r#"","target":{},"fields":{"message":{}"#,
-                $(r#",""#, stringify!($key), r#"":{}"#,)* "}}"
-            ), timestamp, target, message $(, $key)*);
-        }
-    }};
+/// independent queues prevent a busy worker from consuming another worker's slots.
+struct Logs {
+    access: Box<[OnceLock<Queue<Event>>]>,
+    operational: Queue<Box<[u8]>>,
+    /// producers only signal the writer when it has exhausted all queues.
+    writer: thread::Thread,
+    idle: AtomicBool,
+    stopping: AtomicBool,
+    /// only the writer updates these totals, once per successful batch.
+    access_written: AtomicU64,
+    operational_written: AtomicU64,
+    /// stdout batches that could not be delivered completely.
+    write_errors: AtomicU64,
 }
 
-/// pass already formatted dependency events through the same producer queue and sink.
-struct DependencyWriter(Arc<Logger>);
+/// count rejected records locally so a saturated queue never blocks a worker.
+struct Queue<T> {
+    events: ArrayQueue<T>,
+    dropped: AtomicU64,
+}
 
-impl<'a> MakeWriter<'a> for DependencyWriter {
-    type Writer = &'a Self;
-
-    /// borrow the shared logger without updating its reference count on each event.
-    fn make_writer(&'a self) -> Self::Writer {
-        self
+impl<T> Queue<T> {
+    /// allocate the ring once, without a per-event queue node.
+    fn new(capacity: usize) -> Self {
+        Self {
+            events: ArrayQueue::new(capacity),
+            dropped: AtomicU64::new(0),
+        }
     }
 }
 
-impl io::Write for &DependencyWriter {
-    /// the fmt layer submits a complete UTF-8 event with its trailing newline.
+impl Logs {
+    /// preserve older records and release the rejected event immediately.
+    fn push<T>(&self, queue: &Queue<T>, event: T) {
+        if queue.events.push(event).is_err() {
+            queue.dropped.fetch_add(1, Relaxed);
+        } else if self.idle.load(SeqCst) {
+            // the token survives a wake between the last queue check and park.
+            self.writer.unpark();
+        }
+    }
+}
+
+/// transfer ownership of a completed exchange to its worker's queue.
+pub fn access(worker: usize, event: Event) {
+    if let Some(logs) = LOGS.get() {
+        let queue = logs.access[worker].get_or_init(|| Queue::new(ACCESS_CAPACITY));
+        logs.push(queue, event);
+    }
+}
+
+/// tracing formats one complete JSON line per write, including its newline.
+struct Diagnostic(&'static Logs);
+
+impl io::Write for Diagnostic {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let line = str::from_utf8(bytes).map_err(io::Error::other)?;
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        insomnilog::log_info!(self.0, "{}", line);
+        self.0.push(&self.0.operational, bytes.into());
         Ok(bytes.len())
     }
 
-    /// the insomnilog backend flushes stdout after draining each batch.
+    /// the writer owns flushing for both event types.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
-/// register a supervised thread before it begins handling requests or watch events.
-pub fn prepare_thread() {
-    if LOGGER.get().is_some() {
-        insomnilog::preallocate_thread();
-    }
-}
-
-/// start the backend and retain its shutdown guard until the process role returns.
-pub fn init(cpu: Option<usize>) -> anyhow::Result<ShutdownGuard> {
-    let guard = if let Some(cpu) = cpu {
-        // the backend inherits the launcher thread's affinity mask.
-        thread::Builder::new()
-            .name("weiche-log-init".into())
-            .spawn(move || -> anyhow::Result<_> {
-                super::affinity::pin(cpu)?;
-                Ok(insomnilog::start(Default::default())?)
-            })?
-            .join()
-            .map_err(|_| anyhow::anyhow!("log backend startup panicked"))??
-    } else {
-        insomnilog::start(Default::default())?
-    };
-    let sink =
-        Arc::new(ConsoleSink::new(PatternFormatter::new("{message}")?, LogLevel::Trace));
-    let logger = insomnilog::create_logger("weiche", vec![sink], LogLevel::Trace)?;
+/// start before any producers and join after the role and all its workers exit.
+pub fn init(cpu: Option<usize>, workers: usize) -> anyhow::Result<impl Drop> {
+    let output = output::Output::open()?;
+    let (ready, started) = mpsc::channel();
+    let handle = thread::Builder::new().name("weiche-log".into()).spawn(move || {
+        // report affinity failures to the launcher before accepting traffic.
+        if let Some(cpu) = cpu
+            && let Err(error) = super::affinity::pin(cpu)
+        {
+            let _ = ready.send(Err(error));
+            return;
+        }
+        let logs = LOGS.get_or_init(|| Logs {
+            access: (0..workers).map(|_| OnceLock::new()).collect(),
+            operational: Queue::new(DIAGNOSTIC_CAPACITY),
+            writer: thread::current(),
+            idle: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            access_written: AtomicU64::new(0),
+            operational_written: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+        });
+        if ready.send(Ok(logs)).is_ok() {
+            writer::run(logs, output);
+        }
+    })?;
+    let guard = DropGuard::new(handle, |handle| {
+        if let Some(logs) = LOGS.get() {
+            logs.stopping.store(true, Release);
+            handle.thread().unpark();
+        }
+        if handle.join().is_err() {
+            eprintln!("weiche: log writer panicked");
+        }
+    });
+    let logs = started.recv()??;
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(filter)
-        .with_writer(DependencyWriter(logger.clone()))
+        .with_writer(move || Diagnostic(logs))
         .try_init()
         .map_err(anyhow::Error::msg)?;
-    LOGGER.get_or_init(|| logger);
-    insomnilog::preallocate_thread();
     Ok(guard)
 }

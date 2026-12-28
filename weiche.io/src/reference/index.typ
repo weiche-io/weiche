@@ -249,13 +249,20 @@ namespaces. See #link("../operations/#metrics")[Operations] for example queries
 and #link("../traffic/#prometheus")[Traffic capture] for Stellio relay issuer
 and capture health metrics.
 
-The chart creates a ConfigMap labeled `grafana_dashboard: "1"` from the bundled
-#link(blob + "charts/weiche/grafana/weiche.json")[Weiche dashboard]. A Grafana
-dashboard sidecar watching the release namespace loads it automatically. Set
-`monitoring.dashboard.enabled` to `false` to opt out. Use the *Proxy namespace*
-and *Gateway* variables to filter data-plane traffic and readiness panels, and
-*Controller namespace* to filter leadership, reconciliation, and Gateway status
-panels.
+The chart puts two dashboards in one ConfigMap labeled `grafana_dashboard: "1"`.
+A Grafana dashboard sidecar watching the release namespace can load both. Set
+`monitoring.dashboard.enabled` to `false` to opt out.
+
+- #link(blob + "charts/weiche/grafana/weiche.json")[Weiche · Gateways]
+  aggregates route traffic for each Gateway, including unmatched requests. Use
+  *Proxy namespace* and *Gateway* to filter the data plane and *Controller
+  namespace* to filter the control plane. Expand *Logging* to check queue depth,
+  throughput, dropped records and failed writes.
+- Select *Explore routes* to open #link(
+    blob + "charts/weiche/grafana/routes.json",
+  )[Weiche · Routes]. Filter by route kind, namespace and name to compare
+  HTTPRoute and GRPCRoute traffic with the conditions the controller reports for
+  each parent.
 
 = CLI and environment variables <cli>
 
@@ -306,41 +313,70 @@ The `weiche` binary accepts one subcommand with no positional arguments.
 
 = HTTP access logs <logs>
 
-The proxy emits one JSON info-level event on the `weiche::access` target for
-each parsed HTTP/1, HTTP/2, or HTTP/3 request:
+At the default `info` level, the proxy records one `weiche::access` event for
+each parsed HTTP/1, HTTP/2 or HTTP/3 request. This example follows the #link(
+  "../guide/",
+)[guide]'s `echo` HTTPRoute through the `public` Gateway.
 
 ```json
 {
+  "timestamp": "2026-11-29T01:02:03.000000Z",
   "level": "INFO",
   "target": "weiche::access",
   "message": "http request",
-  "StartUTC": "2026-11-29T01:02:03.000000Z",
-  "ClientAddr": "[2001:db8::1]:50123",
-  "RequestMethod": "GET",
-  "RequestPath": "/orders",
-  "RequestProtocol": "HTTP/2.0",
-  "ServiceName": "shop/orders",
-  "ServiceAddr": "[2001:db8::2]:8443",
-  "ServiceURL": "https://[2001:db8::2]:8443",
-  "DownstreamStatus": 200,
-  "Duration": 1523000
+  "gateway_namespace": "edge-gateways",
+  "gateway": "public",
+  "listener": "http",
+  "route_kind": "HTTPRoute",
+  "route_namespace": "default",
+  "route": "echo",
+  "rule_index": 0,
+  "backend_namespace": "default",
+  "backend": "echo",
+  "backend_addr": "[2001:db8::2]:8080",
+  "backend_tls": false,
+  "client_addr": "[2001:db8::1]:50123",
+  "method": "GET",
+  "path": "/hostname",
+  "protocol": "HTTP/1.1",
+  "status": 200,
+  "outcome": "backend",
+  "retries": 0,
+  "duration_ns": 1523000
 }
 ```
 
-`ServiceName` identifies the resolved Kubernetes Service as `namespace/name`.
-`ServiceAddr` and `ServiceURL` identify the endpoint used for the last upstream
-attempt, even when the connection fails. A Service with no ready endpoints has a
-name and null endpoint fields. A local redirect or an unmatched route has null
-target fields.
+`gateway_namespace`, `gateway` and `listener` identify the Gateway and the
+selected listener. The listener is `null` if the request ended before selection.
 
-`RequestPath` contains the original path and excludes the query string.
-`Duration` is measured in nanoseconds. A cancelled request has a null
-`DownstreamStatus`.
+`route_kind`, `route_namespace` and `route` identify the selected HTTPRoute or
+GRPCRoute. `rule_index` gives the matched rule's zero-based position in
+`spec.rules`. These four fields are `null` when no rule matched. A local
+redirect keeps the matched route and leaves the backend fields `null`.
 
-Controller and proxy operational logs also use JSON. Access events are enabled
-at the default `info` level. Set `RUST_LOG=info,weiche::access=off` to keep
-operational logs only. Each producer thread has a bounded insomnilog queue. When
-it fills, new records are dropped and the backend reports the total at shutdown.
+`backend_namespace` and `backend` identify the selected Service reference.
+`backend_addr` and `backend_tls` describe the last attempted endpoint, even if
+the connection failed. Both are `null` when no endpoint was attempted. `retries`
+counts additional upstream attempts.
+
+`timestamp` records the request start in UTC. `path` preserves the original path
+without the query string. `duration_ns` measures elapsed nanoseconds. A
+cancelled request has `outcome="cancelled"` and a `null` HTTP `status`.
+
+== Log delivery <log-delivery>
+
+The controller and proxy write JSON lines to stdout. Set
+`RUST_LOG=info,weiche::access=off` to keep operational logs only. Access logging
+and Prometheus metrics can be enabled independently.
+
+Each HTTP worker has room for 512 access events. Each process has a separate
+queue for 1,024 operational records. A background thread serializes access
+events and writes both streams in batches. A full queue drops new records so
+requests can continue. During shutdown the writer allows up to 500 ms to drain
+the remaining batches to a pipe or socket.
+
+See #link("../operations/#log-health")[log delivery metrics] to distinguish
+queue drops from stdout failures.
 
 = Built-in proxy runtime defaults <defaults>
 

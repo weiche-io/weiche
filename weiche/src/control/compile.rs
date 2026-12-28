@@ -6,7 +6,7 @@ use std::{
 
 use super::super::proxy::{
     hostname_matches,
-    http::router::{Action, Http, Router},
+    http::router::{Action, Http, Route, Router},
     net::route::{SniRoutes, StreamRoute, Transport},
     tls::ServerTls,
 };
@@ -203,12 +203,17 @@ pub fn compile<'a>(
     }
     /// adapt HTTP and gRPC rule lists to the same hostname and rule precedence.
     macro_rules! http {
-        ($store:ident, $resolve:ident) => {
+        ($store:ident, $resolve:ident, $kind:literal) => {
             collect!(
                 $store,
                 Binding::Http { routes, .. },
                 |r, report| {
                     let ns = r.metadata.namespace.as_deref().unwrap_or_default();
+                    let route = Arc::new(Route {
+                        kind: $kind.into(),
+                        namespace: ns.into(),
+                        name: r.name_any(),
+                    });
                     bind_rules(
                         &host,
                         routes,
@@ -216,7 +221,9 @@ pub fn compile<'a>(
                         r.spec.hostnames.as_deref(),
                         r.spec.rules.as_deref().unwrap_or_default(),
                         |rule, report| {
-                            inputs.$resolve(ns, rule, policies, clusters, report)
+                            let (matches, action) =
+                                inputs.$resolve(ns, rule, policies, clusters, report)?;
+                            Ok((matches, clusters.route(route.clone()), action))
                         },
                     )
                 },
@@ -224,8 +231,8 @@ pub fn compile<'a>(
             );
         };
     }
-    http!(http_routes, resolve_http);
-    http!(grpc_routes, resolve_grpc);
+    http!(http_routes, resolve_http, "HTTPRoute");
+    http!(grpc_routes, resolve_grpc, "GRPCRoute");
     collect!(
         tcp_routes,
         Binding::Stream(_, route),
@@ -330,7 +337,10 @@ fn bind_rules<R>(
     report: &mut RouteReport,
     hostnames: Option<&[String]>,
     rules: &[R],
-    mut resolve: impl FnMut(&R, &mut RouteReport) -> Result<(Vec<Http>, Action), ResolveError>,
+    mut resolve: impl FnMut(
+        &R,
+        &mut RouteReport,
+    ) -> Result<(Vec<Http>, usize, Action), ResolveError>,
 ) -> Result<(), ResolveError> {
     let hosts = intersecting_hosts(listener_host, hostnames.unwrap_or_default(), report);
     if hosts.is_empty() {
@@ -339,7 +349,7 @@ fn bind_rules<R>(
     let mut dropped = Vec::new();
     let mut rejection = None;
     for (index, rule) in rules.iter().enumerate() {
-        let (matches, action) = match resolve(rule, report) {
+        let (matches, route, action) = match resolve(rule, report) {
             Ok(rule) => rule,
             Err(error) => {
                 dropped.push(format!("rules[{index}] ({})", error.reason()));
@@ -347,7 +357,7 @@ fn bind_rules<R>(
                 continue;
             }
         };
-        routes.add(&hosts, matches, action);
+        routes.add(&hosts, matches, route, index, action);
     }
     if let Some(error) = rejection {
         if dropped.len() == rules.len() {

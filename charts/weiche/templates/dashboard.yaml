@@ -9,4 +9,6 @@ metadata:
 data:
   weiche.json: |
     {{- .Files.Get "grafana/weiche.json" | nindent 4 }}
+  weiche-routes.json: |
+    {{- .Files.Get "grafana/routes.json" | nindent 4 }}
 {{- end }}

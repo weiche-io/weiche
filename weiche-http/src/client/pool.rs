@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stellio as runtime;
-use tokio::sync::{Notify, futures::Notified};
+use tokio::sync::{Notify, Semaphore, futures::Notified};
 
 /// worker-wide connection slot counter and admission notifications.
 #[derive(Default)]
@@ -60,8 +60,8 @@ pub struct Endpoint {
     pub changed: Notify,
     /// multiplexed HTTP/2 transports.
     pub http2: RefCell<Vec<Rc<Http2Connection>>>,
-    /// whether an HTTP/2 handshake is already in progress.
-    pub connecting: Cell<bool>,
+    /// only the oldest blocked HTTP/2 request watches capacity or dials.
+    pub admission: Semaphore,
     /// shared socket capacity on this worker.
     budget: Rc<Budget>,
 }
@@ -70,6 +70,8 @@ impl Endpoint {
     /// stop new handshakes and release idle transports for this generation.
     fn retire(self: &Rc<Self>) {
         self.retired.set();
+        // queued requests must fail even if the current waiter is never polled again.
+        self.admission.close();
         self.idle.borrow_mut().clear();
         self.http2.borrow_mut().clear();
         self.refresh();
@@ -246,7 +248,7 @@ impl<K: Eq + std::hash::Hash + Clone> Client<K> {
                     retired: ManualResetEvent::new(),
                     idle: RefCell::default(),
                     http2: RefCell::new(Vec::new()),
-                    connecting: Cell::new(false),
+                    admission: Semaphore::new(1),
                     budget: self.pool.budget.clone(),
                 })
             });

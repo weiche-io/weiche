@@ -43,6 +43,13 @@ destinations prevent TCP port exhaustion on one protocol from consuming
 the other's port space. Only 8081 sets `appProtocol: kubernetes.io/h2c`.
 TLS terminates at the gateway.
 
+Both profiles offer only the hybrid X25519MLKEM768 key exchange on the
+client side. This keeps the exchange and initial key share the same for
+all four listeners, even when their default group preferences differ.
+h2load also offers only TLS_AES_128_GCM_SHA256 for TLS 1.3. The shared
+ECDSA certificate authenticates the listener. The two cleartext origin
+protocols and the gateways' production TLS settings are unchanged.
+
 | Profile | Client protocol | Clients (-c) | Max streams per client (-m) | Requests (-n) |
 | --- | --- | ---: | ---: | ---: |
 | protocol-matrix | HTTP/1.1 keep-alive | 8 | 1 | 1,024 |
@@ -68,6 +75,13 @@ Before each process, the runner sends a separate one-byte POST. It checks
 certificate trust, TLS 1.3, ALPN, response status, route and origin headers,
 the observed upstream protocol and the entire 1 KiB trial-specific body.
 Preflight connections are closed before the measured process starts.
+
+The CSV field `preflight_group` records the group negotiated on that Go
+connection. The v3 audit requires X25519MLKEM768, checks the single-group
+and cipher arguments of every measured command and checks the cipher in
+h2load output. Some versions omit the hybrid group from their output.
+An unsupported group fails the run. Older v2 artifacts used client
+defaults and need the matching v2 audit.
 
 Under load every request in a trial uses that same path and body. The
 origin rejects a protocol mismatch with HTTP 505, invalidating the trial
@@ -115,6 +129,7 @@ result. CI uploads only `results.csv`, including failed trials.
 
 On a prepared kind-weiche-bench cluster with the observer installed at
 /bench in the node, use a fresh output directory. h2load appends to logs.
+Use h2load linked against OpenSSL 3.5 or later with X25519MLKEM768 support.
 
 ```sh
 target/runner -kind docker -ca "$CERT" -profile http2-stream-limits -out target/stream-limits

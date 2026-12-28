@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" id="dark"
-     role="img" aria-label="weiche" color="#0F2942" stroke="#F95725">
+     role="img" aria-label="weiche" color="#1c3038" stroke="#bd4933">
   <style>
     @media (prefers-color-scheme: dark) {
-      :root { color: #ece9e3; stroke: #ff8451 }
+      :root { color: #edf0ee; stroke: #ff8369 }
     }
-    #dark:target { color: #F1F5F9; stroke: #FF6B35 }
+    #dark:target { color: #edf0ee; stroke: #ff8369 }
     #mono:target { stroke: currentColor }
   </style>
   <g id="mono" fill="none" stroke-width="10" stroke-linecap="butt">

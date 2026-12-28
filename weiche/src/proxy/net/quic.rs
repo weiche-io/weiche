@@ -1,6 +1,5 @@
 //! maintain one QUIC endpoint per terminating HTTPS socket on each worker.
 //! Stellio drives Quinn packet I/O, connection tasks and timers.
-use super::super::super::log;
 use super::super::driver::{Driver, datagrams};
 use super::super::{
     super::traffic::{Flow, Protocol},
@@ -210,7 +209,7 @@ async fn serve(
                     // the first packet may predate a reload. pin the resolver used by this handshake.
                     match incoming.accept_with(Arc::new(config.clone())) {
                         Ok(connecting) => connections.push(sessions.connection(connecting, keys.clone(), permit)),
-                        Err(error) => log!(debug, "quic accept failed", error = error.to_string()),
+                        Err(error) => tracing::debug!(%error, "quic accept failed"),
                     }
                 } else {
                     incoming.refuse();
@@ -263,8 +262,8 @@ impl Sessions {
             _ = &mut stopping => return,
             result = timeout(self.handshake, handshake) => match result {
                 Ok(Ok(session)) => session,
-                Ok(Err(error)) => { log!(debug, "quic handshake failed", error = error.to_string()); return; }
-                Err(_) => { log!(debug, "quic handshake timed out"); return; }
+                Ok(Err(error)) => { tracing::debug!(%error, "quic handshake failed"); return; }
+                Err(_) => { tracing::debug!("quic handshake timed out"); return; }
             }
         };
         session

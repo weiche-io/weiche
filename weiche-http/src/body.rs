@@ -8,8 +8,9 @@ use super::{
     upload::Upload,
 };
 use bytes::Bytes;
+use futures::FutureExt;
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use std::{
     io,
     pin::Pin,
@@ -20,6 +21,8 @@ use std::{
 /// upload received from the downstream transport.
 pub struct RequestBody {
     pub(crate) source: RequestKind,
+    /// a split first frame already seen by the recorder, with its original length hint.
+    first: Option<Box<(u64, Frame<Bytes>)>>,
     /// a streaming upload has at most one recorder, regardless of retry count.
     pub(crate) recording: Option<Box<Recording>>,
 }
@@ -49,7 +52,24 @@ impl From<Incoming> for RequestBody {
 
 impl RequestBody {
     pub(crate) fn new(source: RequestKind) -> Self {
-        Self { source, recording: None }
+        Self { source, first: None, recording: None }
+    }
+
+    /// take a complete fixed-length upload without waiting for DATA or FIN.
+    pub(crate) fn ready_data(&mut self, length: u64) -> io::Result<Option<Bytes>> {
+        let Some(Some(frame)) = self.frame().now_or_never() else {
+            return Ok(None);
+        };
+        let frame = frame?;
+        // only a single DATA frame matching Content-Length can go straight
+        // onto the wire. leave all other framing to the streaming encoder.
+        if self.is_end_stream()
+            && frame.data_ref().is_some_and(|data| data.len() as u64 == length)
+        {
+            return Ok(frame.into_data().ok());
+        }
+        self.first = Some(Box::new((length, frame)));
+        Ok(None)
     }
 
     /// expose validated HTTP/2 frames to the framing adapter.
@@ -73,6 +93,10 @@ impl Body for RequestBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let this = self.get_mut();
+        // returning a peeked frame through the recorder again would duplicate it.
+        if let Some(first) = this.first.take() {
+            return Poll::Ready(Some(Ok(first.1)));
+        }
         let frame = ready!(Pin::new(&mut this.source).poll_frame(cx));
         if let Some(recording) = this.recording.take() {
             this.recording =
@@ -82,11 +106,14 @@ impl Body for RequestBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.source.is_end_stream()
+        self.first.is_none() && self.source.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.source.size_hint()
+        match &self.first {
+            Some(first) => SizeHint::with_exact(first.0),
+            None => self.source.size_hint(),
+        }
     }
 }
 

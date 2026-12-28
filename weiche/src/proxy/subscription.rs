@@ -1,7 +1,7 @@
 //! follow one leader stream, reloading the mounted identity on every reconnect.
 use super::super::{
     distribution::{self, HEARTBEAT, Identity, MAX_SNAPSHOT, REVOKED, Snapshot},
-    log,
+    metrics::ProxyMetrics,
 };
 use std::time::Duration;
 use tokio::{
@@ -21,10 +21,11 @@ pub async fn follow(
     pod: &str,
     updates: mpsc::Sender<Update>,
     mut ack: watch::Receiver<Option<String>>,
+    metrics: &ProxyMetrics,
 ) -> ! {
     loop {
-        if let Err(error) = session(uid, pod, &updates, &mut ack).await {
-            log!(warn, "controller disconnected", error = error.to_string());
+        if let Err(error) = session(uid, pod, &updates, &mut ack, metrics).await {
+            tracing::warn!(%error, "controller disconnected");
         }
         // stagger reconnects when a leader change refreshes every projected identity.
         sleep(Duration::from_millis(fastrand::u64(1000..3000))).await;
@@ -36,9 +37,12 @@ async fn session(
     pod: &str,
     updates: &mpsc::Sender<Update>,
     ack: &mut watch::Receiver<Option<String>>,
+    metrics: &ProxyMetrics,
 ) -> anyhow::Result<()> {
     let mut stream = timeout(Duration::from_secs(5), Identity::connect(uid)).await??;
     distribution::write(&mut stream, pod.as_bytes()).await?;
+    metrics.set_connected(true);
+    let _connected = std::mem::DropGuard::new(metrics, |m| m.set_connected(false));
     let (mut reader, mut writer) = tokio::io::split(stream);
     let receive = async {
         loop {
@@ -52,7 +56,8 @@ async fn session(
                 }
                 _ => Update::Snapshot(
                     distribution::version(&bytes),
-                    rmp_serde::from_slice(&bytes)?,
+                    rmp_serde::from_slice(&bytes)
+                        .inspect_err(|_| metrics.snapshot_rejected())?,
                 ),
             };
             updates.send(next).await?;

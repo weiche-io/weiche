@@ -9,7 +9,6 @@ use http::Request;
 use http_body::Body;
 use std::{
     cell::Cell,
-    mem::DropGuard,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -27,22 +26,27 @@ impl ConnectionPool {
         &self,
         endpoint: &Rc<Endpoint>,
     ) -> anyhow::Result<Http2Lease> {
+        // no other request can enqueue between this check and a synchronous
+        // lease on the same worker. never jump ahead of an existing waiter.
+        if endpoint.admission.available_permits() != 0
+            && let Admission::Reuse(lease) = self.http2_admission(endpoint)
+        {
+            return Ok(lease);
+        }
+        // cancellation hands the turn to the next waiter. release it before
+        // sending so active streams still make progress independently.
+        let _turn = endpoint.admission.acquire().await?;
         loop {
             let changed = self.watch_capacity(endpoint)?;
             let admission = self.http2_admission(endpoint);
             if let Admission::Reuse(lease) = admission {
                 return Ok(lease);
             }
-            if !matches!(admission, Admission::Dial) || endpoint.connecting.get() {
+            if !matches!(admission, Admission::Dial) {
                 changed.await;
                 continue;
             }
             if let Some(slot) = self.try_reserve() {
-                endpoint.connecting.set(true);
-                let _connecting = DropGuard::new(endpoint, |endpoint| {
-                    endpoint.connecting.set(false);
-                    endpoint.changed.notify_waiters();
-                });
                 // an existing connection can regain capacity while a
                 // new socket is still waiting on TCP, TLS or SETTINGS.
                 let dial = self.connect_http2(endpoint, slot);

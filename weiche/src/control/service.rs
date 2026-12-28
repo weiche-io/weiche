@@ -152,18 +152,25 @@ impl Plan {
                                 address,
                                 port: listener.port,
                                 gateway_uid: uid.clone(),
+                                gateway_namespace: gateway
+                                    .namespace()
+                                    .unwrap_or_default()
+                                    .into(),
+                                gateway: gateway.name_any().into(),
                                 tls: tls.is_some(),
                             },
                             tls: vec![],
                             routes: Default::default(),
                         });
                     socket.tls.extend(tls);
+                    routes.listener = listener.name.as_str().into();
                     routes.rank();
                     *socket.routes.entry(&hostname()) = routes;
                 }
             }
         }
         snapshot.clusters = clusters.specs;
+        snapshot.routes = clusters.routes;
         self.policies = policies.reports;
         // only an explicit opt-in lets trusted TCP peers supply connection identity.
         snapshot.proxy_protocol = gateway

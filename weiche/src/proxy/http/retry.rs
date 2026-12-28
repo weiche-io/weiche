@@ -1,7 +1,7 @@
 //! apply the selected rule's retry policy to transport outcomes.
 use super::{
-    Access, Cluster, Exchange, ProxyError, ProxyService, RequestBody, Selection, Upgrade,
-    wire::timed_out,
+    Cluster, Exchange, ProxyError, ProxyService, RequestBody, RequestGuard, Selection,
+    Upgrade, wire::timed_out,
 };
 use http::Request;
 use weiche_http::Failure;
@@ -14,7 +14,7 @@ impl ProxyService {
         request: Request<RequestBody>,
         upgrade: Option<Upgrade>,
         selection: &Selection,
-        mut access: Option<&mut Access>,
+        guard: &mut RequestGuard,
     ) -> Result<Exchange, ProxyError> {
         let policy = selection.retry.as_deref();
         let mut remaining = policy.map_or(0, |p| p.attempts);
@@ -23,8 +23,17 @@ impl ProxyService {
         let mut next = self.pool.dispatch(request, upgrade, remaining > 0);
         loop {
             let key = cluster.select().ok_or(ProxyError::NoEndpoints)?;
-            if let Some(access) = access.as_deref_mut() {
+            if let Some(access) = &mut guard.access {
                 access.forwarding(&key);
+            }
+            // a cancellation during backoff never dispatched another attempt.
+            if policy.is_some_and(|p| remaining < p.attempts) {
+                if let Some(metrics) = &guard.metrics {
+                    metrics.retry();
+                }
+                if let Some(access) = &mut guard.access {
+                    access.retries += 1;
+                }
             }
             let (result, retry_body) =
                 self.pool.send(&key, next, budget, policy.is_none()).await;
@@ -46,7 +55,6 @@ impl ProxyService {
                 // release this response stream and its pool capacity before sleeping.
                 drop(result);
                 next = request;
-                self.metrics.retry();
                 remaining -= 1;
                 budget.backoff(retry.backoff).await.map_err(|_| ProxyError::Timeout)?;
                 continue;

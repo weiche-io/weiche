@@ -66,7 +66,7 @@ impl<S: Side> Connection<S> {
         let mut proto = self.proto.borrow_mut();
         loop {
             // an empty END_STREAM needs a frame header but no window credit.
-            let room = output.room();
+            let room = output.room::<S>();
             if room < HEADER {
                 return Ok(false);
             }
@@ -168,5 +168,59 @@ impl<S: Side> Connection<S> {
             // continue is generated at the downstream hop before reading its upload.
             InformationalResponse { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::super::batch::Batch, *};
+    use bytes::BytesMut;
+    use http::{Request, Response};
+    use http_kit_h2::{ClientConfig, ServerConfig};
+    use std::time::Instant;
+
+    #[test]
+    fn only_responses_can_stage_bounded_data_during_a_write() {
+        let now = Instant::now();
+        let client =
+            Connection::new(ProtoConn::new_client(&ClientConfig::default(), now), 4096);
+        let request = Request::post("https://example.test/").body(()).unwrap();
+        let id = client
+            .update(|p| p.open_request(&request.into_parts().0, Some(1), false))
+            .unwrap();
+        let mut head = Batch::default();
+        client.output.borrow_mut().begin(&mut head);
+
+        // a busy upstream must block both new requests and the current upload.
+        let mut upload = Bytes::from_static(b"!");
+        assert!(matches!(client.capacity(), Capacity::Blocked));
+        assert!(!client.try_data(id, &mut upload, true).unwrap());
+        assert_eq!(upload, "!");
+
+        let mut input = BytesMut::new();
+        for part in head.parts() {
+            input.extend_from_slice(part);
+        }
+        let mut proto = ProtoConn::new_server(&ServerConfig::default(), now);
+        while proto.poll_recv(&mut input, now).unwrap().is_some() {}
+        let server = Connection::new(proto, 16);
+        let (response, _) = Response::new(()).into_parts();
+        server
+            .update(|p| p.send_response(id, &response, Some(8), false, None))
+            .unwrap();
+        let mut headers = Batch::default();
+        server.output.borrow_mut().begin(&mut headers);
+
+        // with HEADERS still in flight, one nine-byte frame header leaves
+        // seven bytes for DATA. the eighth must wait for the next batch.
+        let mut body = Bytes::from_static(b"abcdefgh");
+        assert!(!server.try_data(id, &mut body, true).unwrap());
+        assert_eq!(body, "h");
+        server.flushed();
+        let mut first = Batch::default();
+        server.output.borrow_mut().begin(&mut first);
+        // the final byte can now queue without modifying the in-flight frame.
+        assert!(server.try_data(id, &mut body, true).unwrap());
+        assert_eq!(&first.parts().concat()[9..], b"abcdefg");
     }
 }

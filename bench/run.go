@@ -20,14 +20,15 @@ import (
 
 // h2load records status and duration, not response contents. Verify one
 // real POST to the same route and origin before starting the counters.
-func (t trial) preflight(roots *x509.CertPool) error {
+func (t trial) preflight(roots *x509.CertPool, o *observation) error {
 	h2 := t.Scenario.ALPN == "h2"
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(!h2)
 	protocols.SetHTTP2(h2)
 	tr := &http.Transport{Protocols: protocols, TLSClientConfig: &tls.Config{
 		RootCAs: roots, ServerName: payload.Host, MinVersion: tls.VersionTLS13,
-		NextProtos: []string{t.Scenario.ALPN},
+		CurvePreferences: []tls.CurveID{benchmarkGroup},
+		NextProtos:       []string{t.Scenario.ALPN},
 	}}
 	defer tr.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -42,6 +43,12 @@ func (t trial) preflight(roots *x509.CertPool) error {
 		return err
 	}
 	defer res.Body.Close()
+	// h2load can omit the hybrid group in its output. Keep the negotiated
+	// group from the independently verified connection to this listener.
+	o.PreflightGroup = res.TLS.CurveID.String()
+	if res.TLS.CurveID != benchmarkGroup {
+		return fmt.Errorf("negotiated %s, expected %s", o.PreflightGroup, benchmarkGroup)
+	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, payload.Size+1))
 	if err != nil {
 		return err
@@ -59,6 +66,7 @@ func (t trial) preflight(roots *x509.CertPool) error {
 
 type observation struct {
 	Trial                        int
+	PreflightGroup               string
 	Failure                      string
 	OriginStart, OriginStop      int64
 	ClientCPUUS, ClientMaxRSSKiB int64
@@ -67,7 +75,7 @@ type observation struct {
 
 func (t trial) execute(dir string, roots *x509.CertPool, m *monitor) observation {
 	o := observation{Trial: t.ID, OriginStart: -1, OriginStop: -1}
-	if err := t.preflight(roots); err != nil {
+	if err := t.preflight(roots, &o); err != nil {
 		o.Failure = "preflight: " + err.Error()
 		return o
 	}

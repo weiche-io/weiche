@@ -2,7 +2,6 @@
 use super::{
     super::{
         distribution::{self, Snapshot},
-        log,
         proxy::config::GatewaySnapshot,
         traffic::Config,
     },
@@ -147,7 +146,7 @@ pub async fn reconcile(
         gateway = GatewaySnapshot::default();
     }
     let capture = Config::parse(g.annotations()).unwrap_or_else(|error| {
-        log!(warn, "ignoring invalid traffic trace settings", error = error.to_string());
+        tracing::warn!(%error, "ignoring invalid traffic trace settings");
         None
     });
     let serving = !gateway.is_empty();

@@ -3,9 +3,11 @@ use asyncband::shutdown;
 use bytes::Bytes;
 use http::{Request, StatusCode, Version, header};
 use http_body_util::BodyExt;
+use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
 use std::{
     io,
     net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use stellio::{
@@ -15,7 +17,8 @@ use stellio::{
 };
 use weiche_http::{
     Client, Deadlines, Dispatch, Exchange, Origin, PoolConfig, Protocol, RequestBody,
-    Server, Service, Timeouts, Upgrade, io::Io,
+    Server, Service, Timeouts, Trace, Upgrade,
+    io::{AcceptedTls, Io, TlsIo},
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -120,6 +123,74 @@ async fn echo(client: &Client<()>, protocol: Protocol, bytes: Bytes) {
 }
 
 #[test]
+fn tls_handshake_preserves_the_first_request_and_allows_reuse() {
+    run(async {
+        // trust only this loopback peer, using the same TLS provider on both ends.
+        let identity =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+        let mut roots = RootCertStore::empty();
+        roots.add(identity.cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![identity.cert.into()], key.into())
+            .unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = server.alpn_protocols.clone();
+        let config = Arc::new(config);
+        let listener = listen();
+        let addr = listener.local_addr().unwrap();
+        let client = client();
+        client.reconcile(&[()].into(), |_| {
+            let config = config.clone();
+            Origin::new(addr, Protocol::Http1, move || {
+                let config = config.clone();
+                async move {
+                    let socket = TcpStream::connect(addr).await?;
+                    let name = "localhost".try_into().unwrap();
+                    Ok(Io::tls(TlsIo::connect(socket, name, config).await?))
+                }
+            })
+        });
+        let serve = async {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let hello = AcceptedTls::accept(socket, Trace::default()).await.unwrap();
+            let stream = hello.into_stream(Arc::new(server)).await.unwrap();
+            // the HTTP codec must agree with the protocol negotiated on this socket.
+            assert_eq!(stream.negotiated_alpn(), Some(b"http/1.1".as_slice()));
+            let (_stop, guard) = shutdown::new();
+            let guard = guard.into_watch();
+            let server = Server::new(64, 16384, 2, LIMIT, LIMIT, LIMIT);
+            server
+                .serve_http1(
+                    Io::tls(stream),
+                    &Echo(None),
+                    peer,
+                    &guard,
+                    Instant::now() + LIMIT,
+                )
+                .await
+                .unwrap();
+        };
+        tokio::select! {
+            _ = serve => panic!("unexpected close"),
+            _ = async {
+                echo(&client, Protocol::Http1, Bytes::from_static(b"!")).await;
+                echo(&client, Protocol::Http1, Bytes::from(vec![7; 32768])).await;
+            } => {}
+        }
+    });
+}
+
+#[test]
 fn http1_reuses_a_connection_after_consuming_the_body() {
     run(async {
         let listener = listen();
@@ -133,6 +204,119 @@ fn http1_reuses_a_connection_after_consuming_the_body() {
                 echo(&client, Protocol::Http1, Bytes::from_static(b"second")).await;
             } => {}
         }
+    });
+}
+
+/// preconnect so the first poll submits the head without waiting for a dial.
+fn preconnected(stream: TcpStream) -> Client<()> {
+    let client = client();
+    let address = stream.peer_addr().unwrap();
+    let stream = std::rc::Rc::new(std::cell::Cell::new(Some(stream)));
+    client.reconcile(&[()].into(), |_| {
+        let stream = stream.clone();
+        Origin::new(address, Protocol::Http1, move || {
+            // a second dial would hide the loss of the reusable connection.
+            let stream = stream.take().expect("unexpected redial");
+            async move { Ok(Io::plain(stream)) }
+        })
+    });
+    client
+}
+
+#[test]
+fn http1_sends_ready_data_with_the_head_and_reuses_the_socket() {
+    run(async {
+        let listener = listen();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let client = preconnected(stream);
+
+        for size in [1, 4096] {
+            let bytes = Bytes::from(vec![b'x'; size]);
+            let request = post(&client, Protocol::Http1, bytes.clone());
+            let mut send = std::pin::pin!(client.send(&(), request, budget(), false));
+            // without a second poll the peer can only see the first submission.
+            assert!(futures::poll!(&mut send).is_pending());
+            let head = read_head(&peer).await;
+            assert!(head.contains(&format!("content-length: {size}\r\n")));
+            let mut data = vec![0; size];
+            peer.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, bytes);
+            peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            send.await.0.unwrap();
+        }
+    });
+}
+
+#[test]
+fn http1_response_gathers_ready_data_but_never_waits_to_send_the_head() {
+    run(async {
+        let listener = listen();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket =
+            weiche_http::h1::Socket::new(Io::plain(stream), Default::default());
+        for ready in [true, false] {
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let (info, _) = socket.request().await.unwrap().unwrap();
+            let (source, pending) = pending_upload().await;
+            let body = if ready {
+                RequestBody::from(Bytes::from_static(b"data"))
+            } else {
+                pending.into_body()
+            };
+            let response = http::Response::new(body);
+            let mut send = std::pin::pin!(socket.respond(&info, response, false));
+            // the first submission must contain the head in both cases.
+            assert!(futures::poll!(&mut send).is_pending());
+            let head = read_head(&peer).await;
+            assert!(head.contains("content-length: 4\r\n"));
+            let mut data = [0; 4];
+            if ready {
+                // a separate body submission would stall without another poll.
+                peer.read_exact(&mut data).await.unwrap();
+                assert!(send.await.unwrap());
+            } else {
+                // the response source cannot proceed until the head is delivered.
+                source.write_all(b"data").await.unwrap();
+                assert!(send.await.unwrap());
+                peer.read_exact(&mut data).await.unwrap();
+            }
+            assert_eq!(&data, b"data");
+        }
+    });
+}
+
+#[test]
+fn http1_reuses_the_socket_when_reply_and_final_write_are_ready_together() {
+    run(async {
+        let listener = listen();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let client = preconnected(stream);
+
+        for response in [
+            b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        ] {
+            // stay above the coalescing limit to exercise the separate final write.
+            let request = post(&client, Protocol::Http1, Bytes::from(vec![1; 4097]));
+            let mut send = std::pin::pin!(client.send(&(), request, budget(), false));
+            // submit the head and then the body. leave the final write completion
+            // unobserved until the peer has read the body and replied.
+            assert!(futures::poll!(&mut send).is_pending());
+            read_head(&peer).await;
+            assert!(futures::poll!(&mut send).is_pending());
+            peer.read_exact(&mut [0; 4097]).await.unwrap();
+            peer.write_all(response).await.unwrap();
+            let (reply, _) = send.await;
+            // an empty response must release its lease without a body poll.
+            assert_eq!(reply.unwrap().status(), StatusCode::NO_CONTENT);
+        }
+        // a successful final write cannot override the peer's explicit close.
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     });
 }
 
@@ -203,6 +387,67 @@ fn http1_releases_the_socket_on_trailers_without_an_eof_poll() {
                 .unwrap();
         };
         futures::join!(peer, requests);
+    });
+}
+
+#[test]
+fn http2_capacity_goes_to_the_oldest_live_waiter() {
+    run(async {
+        let listener = listen();
+        let client = limited_client(1, 1);
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let requests = async {
+            let send = |data| {
+                let request = post(&client, Protocol::Http2, Bytes::from_static(data));
+                Box::pin(client.send(&(), request, budget(), false))
+            };
+            let held = send(b"held").await.0.unwrap();
+            let mut cancelled = send(b"cancelled");
+            let mut first = send(b"first");
+            let mut last = send(b"last");
+            // queue all three behind the only lease, then cancel the head.
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut last).is_pending());
+            drop(cancelled);
+            assert_eq!(collect(held).await, "held");
+            // deliberately poll in reverse order after capacity becomes available.
+            let reply = tokio::select! {
+                biased;
+                _ = &mut last => panic!("newer request overtook the first waiter"),
+                (reply, _) = &mut first => reply.unwrap(),
+            };
+            assert_eq!(collect(reply).await, "first");
+            assert_eq!(collect(last.await.0.unwrap()).await, "last");
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &Echo(None)) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+#[test]
+fn retiring_http2_wakes_waiters_without_polling_the_dialer() {
+    run(async {
+        let client = client();
+        let address = listen().local_addr().unwrap();
+        client.reconcile(&[()].into(), |_| {
+            Origin::new(address, Protocol::Http2, std::future::pending)
+        });
+        let send = || {
+            let request = post(&client, Protocol::Http2, Bytes::from_static(b"data"));
+            client.send(&(), request, budget(), false)
+        };
+        let mut dial = std::pin::pin!(send());
+        let mut queued = std::pin::pin!(send());
+        // neither request has sent bytes when this generation is removed.
+        assert!(futures::poll!(&mut dial).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        client.reconcile(&Default::default(), |_| unreachable!());
+        let (result, retry) = queued.await;
+        assert!(matches!(result, Err(weiche_http::Failure::Unsent(_))));
+        assert!(retry.request().is_some());
     });
 }
 
@@ -317,6 +562,74 @@ async fn downstream_upload(head: &[u8]) -> (TcpStream, Request<RequestBody>) {
         weiche_http::h1::Socket::new(Io::plain(socket), Default::default());
     let (_, request) = downstream.request().await.unwrap().unwrap();
     (source, request.map(RequestBody::from))
+}
+
+#[test]
+fn http1_failed_first_write_returns_the_complete_unrecorded_upload() {
+    run(async {
+        let listener = listen();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        // reject the first submission before the socket can accept any bytes.
+        stream.shutdown(std::net::Shutdown::Write).await.unwrap();
+        let failed = preconnected(stream);
+        let (_source, request) = downstream_upload(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+        )
+        .await;
+        let dispatch = failed.dispatch(request, None, false);
+        let (result, retry) = failed.send(&(), dispatch, budget(), false).await;
+        // no recorder can mask a lost frame when the first write fails.
+        assert!(matches!(result, Err(weiche_http::Failure::Unsent(_))));
+        let target = listen();
+        let client = client();
+        connect(&client, target.local_addr().unwrap(), Protocol::Http1);
+        let retry = retry.request().expect("unsent body");
+        tokio::select! {
+            _ = serve_one(&target, Protocol::Http1, &Echo(None)) => panic!("unexpected close"),
+            _ = async {
+                let (reply, _) = client.send(&(), retry, budget(), false).await;
+                assert_eq!(collect(reply.unwrap()).await, "body");
+            } => {}
+        }
+    });
+}
+
+#[test]
+fn http1_split_upload_streams_and_records_the_first_frame_once() {
+    run(async {
+        let (source, request) = downstream_upload(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab",
+        )
+        .await;
+        let listener = listen();
+        let client = client();
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http1);
+        let upstream = async {
+            let (peer, _) = listener.accept().await.unwrap();
+            for attempt in 0..2 {
+                read_head(&peer).await;
+                let mut data = [0; 4];
+                peer.read_exact(&mut data[..2]).await.unwrap();
+                // require forward progress before the rest of the upload exists.
+                if attempt == 0 {
+                    source.write_all(b"cd").await.unwrap();
+                }
+                peer.read_exact(&mut data[2..]).await.unwrap();
+                // a duplicated prefix would corrupt either the live stream or replay.
+                assert_eq!(&data, b"abcd");
+                peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            }
+        };
+        let proxy = async {
+            let dispatch = client.dispatch(request, None, true);
+            let (reply, retry) = client.send(&(), dispatch, budget(), false).await;
+            reply.unwrap();
+            let replay = retry.request().expect("complete capture");
+            client.send(&(), replay, budget(), false).await.0.unwrap();
+        };
+        futures::join!(upstream, proxy);
+    });
 }
 
 struct CheckTrailers;

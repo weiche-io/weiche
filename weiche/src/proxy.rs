@@ -17,7 +17,7 @@ use super::metrics::{self, ProxyMetrics};
 use admission::Admission;
 use anyhow::Context;
 use asyncband::shutdown::{self, Shutdown, ShutdownGuard, ShutdownWatch};
-use config::{GatewaySnapshot, RuntimeConfig};
+use config::RuntimeConfig;
 use net::ListenerGroup;
 use std::{mem::DropGuard, num::NonZeroUsize, sync::Arc, thread};
 use stellio::{MAX_RELAYS, Runtime};
@@ -27,7 +27,7 @@ pub use watch::ready;
 pub struct Placement {
     /// full mask inherited by the process, also used by the snapshot subscription.
     allowed: Affinity,
-    /// logical CPUs available to the data plane in ascending order.
+    /// allowed CPUs in worker assignment order, spreading across cores first.
     worker_cpus: Vec<usize>,
     /// logical CPU shared by logging and metrics.
     background: usize,
@@ -37,16 +37,21 @@ impl Placement {
     /// capture the deployment's existing affinity and cpuset restrictions.
     pub fn detect(workers: NonZeroUsize) -> anyhow::Result<Self> {
         let allowed = Affinity::current().context("read proxy CPU affinity")?;
-        let mut cpus: Vec<_> = allowed.cpus().collect();
-        let background = cpus[cpus.len() - 1];
-        // reserve a CPU only when every worker can still have its own CPU.
-        if cpus.len() > workers.get() {
-            cpus.pop();
-        }
-        Ok(Self { allowed, worker_cpus: cpus, background })
+        let mut worker_cpus = allowed.worker_order();
+        // reserving the highest CPU up front could take the only allowed
+        // thread on a core. share a CPU only when all of them have workers.
+        let background = worker_cpus
+            .iter()
+            .skip(workers.get())
+            .max()
+            .or_else(|| worker_cpus.iter().max())
+            .copied()
+            .expect("nonempty CPU affinity mask");
+        worker_cpus.truncate(workers.get());
+        Ok(Self { allowed, worker_cpus, background })
     }
 
-    /// use the last allowed CPU for logs and metrics.
+    /// use the highest spare CPU for logs and metrics when one is available.
     pub fn background_cpu(&self) -> usize {
         self.background
     }
@@ -166,7 +171,8 @@ pub async fn run(
     placement: Placement,
 ) -> anyhow::Result<()> {
     let policy = Arc::new(policy);
-    let (writer, reader) = config::channel(GatewaySnapshot::default());
+    let metrics = ProxyMetrics::new(policy.workers.get(), policy.metrics_addr.is_some());
+    let (writer, reader) = config::channel(metrics.clone());
     let (listeners, state) = ListenerGroup::new(policy.workers.get());
     let admission = Arc::new(Admission::new(policy.downstream_connections_global.get()));
     let traffic = Arc::new(super::traffic::Capture::new(
@@ -174,7 +180,6 @@ pub async fn run(
         admission.clone(),
         listeners.steering.clone(),
     ));
-    let metrics = ProxyMetrics::new(policy.workers.get());
     let watch_metrics = metrics.clone();
     let metrics_registry = metrics.clone();
     let metrics_directory = listeners.steering.clone();
@@ -200,7 +205,6 @@ pub async fn run(
         watch_affinity
             .apply()
             .context("restore snapshot subscription CPU affinity")?;
-        super::logging::prepare_thread();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -222,11 +226,10 @@ pub async fn run(
         let policy = policy.clone();
         let admission = admission.clone();
         let listeners = listeners.clone();
-        let worker_metrics = metrics.worker(id);
+        let worker_metrics = metrics.clone();
         let cpu = placement.worker_cpu(id);
         let started = threads.spawn(&guard, format!("weiche-worker-{id}"), move |stop| {
             affinity::pin(cpu)?;
-            super::logging::prepare_thread();
             let mut io = runtime(&policy, id).context("create Stellio worker")?;
             io.block_on(worker::run(
                 id,
@@ -248,7 +251,7 @@ pub async fn run(
         policy,
         admission,
         listeners.clone(),
-        metrics.worker(0),
+        metrics,
         guard.watch(),
     )
     .await;

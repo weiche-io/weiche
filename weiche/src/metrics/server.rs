@@ -1,5 +1,5 @@
 //! serve Prometheus scrapes over a dual-stack HTTP/1.1 listener.
-use super::super::{affinity, log};
+use super::super::affinity;
 use anyhow::Context as _;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
@@ -80,10 +80,9 @@ pub fn start(
                             io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
                         ) =>
                     {
-                        log!(
-                            warn,
-                            "metrics disabled because io_uring is unavailable",
-                            error = error.to_string()
+                        tracing::warn!(
+                            %error,
+                            "metrics disabled because io_uring is unavailable"
                         );
                         return Ok(None);
                     }
@@ -98,7 +97,7 @@ pub fn start(
             match setup() {
                 Ok(Some((mut io, listener))) => {
                     let _ = bound.send(Ok(true));
-                    log!(info, "serving prometheus metrics", address = addr.to_string());
+                    tracing::info!(address = %addr, "serving prometheus metrics");
                     if let Err(error) = io.block_on(async {
                         tokio::select! {
                             biased;
@@ -106,7 +105,7 @@ pub fn start(
                             _ = serve(listener, render) => {},
                         }
                     }) {
-                        log!(warn, "metrics runtime stopped", error = error.to_string());
+                        tracing::warn!(%error, "metrics runtime stopped");
                     }
                 }
                 Ok(None) => {
@@ -134,7 +133,7 @@ async fn serve(listener: TcpListener, render: impl Fn() -> String + 'static) {
             match listener.accept().await {
                 Ok((stream, _)) => return Some((Io::plain(stream), listener)),
                 Err(error) => {
-                    log!(warn, "metrics accept failed", error = error.to_string());
+                    tracing::warn!(%error, "metrics accept failed");
                     sleep(ACCEPT_RETRY).await;
                 }
             }

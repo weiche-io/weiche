@@ -1,12 +1,13 @@
 //! drive an HTTP/1 request and response concurrently on one connection.
 use super::{
-    super::wire::decoded, Incoming, Input, Socket, WriteFailure, Writer, normalize_length,
+    super::{RequestBody, wire::decoded},
+    Incoming, Input, Socket, WriteFailure, Writer, normalize_length,
 };
-use bytes::{Buf, Bytes, BytesMut};
-use futures::future::LocalBoxFuture;
+use bytes::{Buf, BytesMut};
+use futures::{FutureExt, future::LocalBoxFuture};
 use http::{Method, Request, Response, Version};
 use http_body::Body;
-use http_kit_h1::proto::{self, RequestTarget};
+use http_kit_h1::proto::{self, Framing, RequestTarget};
 use std::{
     cell::RefCell,
     future::poll_fn,
@@ -28,26 +29,32 @@ pub struct Reply {
 
 impl Socket {
     /// retry a stale connection only after a failed first send.
-    pub(crate) async fn send<B>(
+    pub(crate) async fn send(
         &mut self,
-        pending: &mut Option<Request<B>>,
-    ) -> anyhow::Result<Reply>
-    where
-        B: Body<Data = Bytes> + Unpin + 'static,
-        B::Error: Into<anyhow::Error>,
-    {
-        let (head, body) = pending.take().expect("pending upload").into_parts();
+        pending: &mut Option<Request<RequestBody>>,
+    ) -> anyhow::Result<Reply> {
+        let (head, mut body) = pending.take().expect("pending upload").into_parts();
         let mut buf = BytesMut::new();
-        let plan = proto::encode_request_head(
+        let mut plan = proto::encode_request_head(
             &head,
             RequestTarget::Origin,
             body.size_hint().exact(),
             &mut buf,
         )?;
         let method = head.method.clone();
+        let head_len = buf.len();
+        // bound the copy and never delay the head for a streaming upload or
+        // a continue handshake. fixed-length DATA needs no framing bytes.
+        if let Framing::Length(length @ 1..=4096) = plan.encoder.framing()
+            && !plan.expect_continue
+            && let Some(data) = body.ready_data(length)?
+        {
+            buf.extend_from_slice(&data);
+        }
+        let combined = buf.len() > head_len;
         // only the first send can prove that a stale connection accepted no bytes.
         let bytes = buf.freeze();
-        let BufResult(result, mut bytes) = match &*self.writer {
+        let BufResult(result, mut bytes) = match &self.writer.io {
             Writer::Plain(writer, _) => writer.send(bytes).await,
             Writer::Tls(tls) => {
                 let result = poll_fn(|cx| {
@@ -60,6 +67,10 @@ impl Socket {
         let n = match result {
             Ok(n) if n > 0 => n,
             unsent => {
+                // restore exactly the payload consumed before the failed send.
+                if combined {
+                    body = RequestBody::from(bytes.slice(head_len..));
+                }
                 *pending = Some(Request::from_parts(head, body));
                 return Err(unsent
                     .err()
@@ -68,21 +79,29 @@ impl Socket {
             }
         };
         bytes.advance(n);
-        if !bytes.is_empty() || matches!(&*self.writer, Writer::Tls(_)) {
-            // rustls may have accepted the entire head into its record queue.
+        if combined {
+            // only count accepted DATA. on a short write let the remaining
+            // upload race an early response once the head is complete.
+            plan.encoder.region_start(n.saturating_sub(head_len) as u64)?;
+            if !bytes.is_empty() {
+                body = bytes.split_off(head_len.saturating_sub(n)).into();
+            }
+        }
+        if !bytes.is_empty() || matches!(&self.writer.io, Writer::Tls(_)) {
+            // rustls may have accepted the entire write into its record queue.
             self.writer.write_bytes(bytes).await?;
         }
 
         if body.is_end_stream() {
             // even an empty chunked message needs its terminating chunk.
-            self.writer.write_body(plan.encoder, body).await?;
+            self.writer.write_body(plan.encoder, body, None).await?;
             return self.response(&method, plan.keep_alive).await;
         }
         let mut receive = pin!(self.response(&method, plan.keep_alive));
         let writer = self.writer.clone();
         let mut send =
-            Box::pin(async move { writer.write_body(plan.encoder, body).await });
-        let (mut reply, pending) = tokio::select! {
+            Box::pin(async move { writer.write_body(plan.encoder, body, None).await });
+        let (mut reply, mut pending) = tokio::select! {
             biased;
             reply = &mut receive => (reply?, Some(send)),
             result = &mut send => match result {
@@ -97,6 +116,15 @@ impl Socket {
         // a switch cannot overtake the request body (RFC 9110 §7.8).
         let status = reply.response.status();
         anyhow::ensure!(!status.is_informational(), "upgrade during upload");
+        // both completions can arrive in one turn. only a successful final
+        // write permits reuse, and an early reply must never wait for it.
+        if reply.keep_alive
+            && self.writer.finishing.get()
+            && let Some(result) = pending.as_mut().and_then(FutureExt::now_or_never)
+        {
+            reply.keep_alive = result.is_ok();
+            return Ok(reply);
+        }
         // a closing error response asks us to stop sending (RFC 9112 §9.5).
         let rejected =
             !reply.keep_alive && (status.is_client_error() || status.is_server_error());
@@ -108,7 +136,7 @@ impl Socket {
             let writer = self.writer.clone();
             let upload: LocalBoxFuture<'static, ()> = Box::pin(async move {
                 if send.await.is_err() {
-                    let _ = writer.shutdown().await;
+                    let _ = writer.io.shutdown().await;
                 }
             });
             reply.upload = Some(Rc::new(RefCell::new(upload)));

@@ -3,6 +3,7 @@
 from collections import defaultdict
 import json
 
+from comparison import GROUP
 from metrics import output, requests, resources
 
 
@@ -34,10 +35,14 @@ def replay(root, plan, config):
         costs = resources(samples[tid], config["pods"], plan["TicksPerSecond"], issues)
         attempts = None
         obs = observations[tid]
+        result["preflight_group"] = ""
         if len(obs) != 1:
             issues.add("missing or duplicate observation")
         else:
             o = obs[0]
+            result["preflight_group"] = o.get("PreflightGroup", "")
+            if result["preflight_group"] != GROUP:
+                issues.add("missing or unexpected TLS key exchange in preflight")
             if o["Failure"]:
                 issues.add(o["Failure"])
             if o["OriginStart"] < 0 or o["OriginStop"] < 0:
