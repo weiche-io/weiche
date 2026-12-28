@@ -194,7 +194,7 @@ impl Connection<ClientSide> {
 
     fn state(&self) -> Capacity {
         let proto = self.proto.borrow();
-        if self.output.borrow().room() == 0 {
+        if self.output.borrow().room::<ClientSide>() == 0 {
             Capacity::Blocked
         } else if proto.is_handshake_complete()
             && proto.can_open_stream()

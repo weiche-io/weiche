@@ -1,11 +1,10 @@
 //! bounded, ordered output shared by the codec and the transport.
-use super::super::batch::Batch;
+use super::{super::batch::Batch, Side};
 use bytes::Bytes;
 use std::mem;
 use tokio::sync::Notify;
 
-/// one batch being written and one staging area for control traffic.
-/// only a flushed transport accepts new requests and payloads.
+/// one batch owned by the transport and one staging area for the next write.
 pub struct Output {
     pending: Vec<Bytes>,
     bytes: usize,
@@ -50,8 +49,14 @@ impl Output {
         self.bytes >= self.limit
     }
 
-    pub fn room(&self) -> usize {
-        if self.writing { 0 } else { self.limit.saturating_sub(self.bytes) }
+    /// responses can fill the next batch while the driver writes the previous
+    /// one. keep upstream admission and uploads blocked until the write drains.
+    pub fn room<S: Side>(&self) -> usize {
+        if S::IS_CLIENT && self.writing {
+            0
+        } else {
+            self.limit.saturating_sub(self.bytes)
+        }
     }
 
     pub fn begin(&mut self, batch: &mut Batch) {
