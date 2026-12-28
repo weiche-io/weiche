@@ -279,6 +279,67 @@ fn http1_releases_the_socket_on_trailers_without_an_eof_poll() {
 }
 
 #[test]
+fn http2_capacity_goes_to_the_oldest_live_waiter() {
+    run(async {
+        let listener = listen();
+        let client = limited_client(1, 1);
+        connect(&client, listener.local_addr().unwrap(), Protocol::Http2);
+        let requests = async {
+            let send = |data| {
+                let request = post(&client, Protocol::Http2, Bytes::from_static(data));
+                Box::pin(client.send(&(), request, budget(), false))
+            };
+            let held = send(b"held").await.0.unwrap();
+            let mut cancelled = send(b"cancelled");
+            let mut first = send(b"first");
+            let mut last = send(b"last");
+            // queue all three behind the only lease, then cancel the head.
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut last).is_pending());
+            drop(cancelled);
+            assert_eq!(collect(held).await, "held");
+            // deliberately poll in reverse order after capacity becomes available.
+            let reply = tokio::select! {
+                biased;
+                _ = &mut last => panic!("newer request overtook the first waiter"),
+                (reply, _) = &mut first => reply.unwrap(),
+            };
+            assert_eq!(collect(reply).await, "first");
+            assert_eq!(collect(last.await.0.unwrap()).await, "last");
+        };
+        tokio::select! {
+            _ = serve_one(&listener, Protocol::Http2, &Echo(None)) => panic!("unexpected close"),
+            _ = requests => {}
+        }
+    });
+}
+
+#[test]
+fn retiring_http2_wakes_waiters_without_polling_the_dialer() {
+    run(async {
+        let client = client();
+        let address = listen().local_addr().unwrap();
+        client.reconcile(&[()].into(), |_| {
+            Origin::new(address, Protocol::Http2, std::future::pending)
+        });
+        let send = || {
+            let request = post(&client, Protocol::Http2, Bytes::from_static(b"data"));
+            client.send(&(), request, budget(), false)
+        };
+        let mut dial = std::pin::pin!(send());
+        let mut queued = std::pin::pin!(send());
+        // neither request has sent bytes when this generation is removed.
+        assert!(futures::poll!(&mut dial).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        client.reconcile(&Default::default(), |_| unreachable!());
+        let (result, retry) = queued.await;
+        assert!(matches!(result, Err(weiche_http::Failure::Unsent(_))));
+        assert!(retry.request().is_some());
+    });
+}
+
+#[test]
 fn http2_reuse_cancels_the_losing_handshake_and_frees_its_slot() {
     run(async {
         let listener = listen();
