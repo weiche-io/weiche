@@ -51,7 +51,7 @@ func main() {
 	}
 	trials := plan(*profile, *blocks)
 	manifest := map[string]any{
-		"Schema": "weiche.bench.h2load.v2", "ID": runID, "Profile": *profile, "Recorded": time.Now().UTC(),
+		"Schema": "weiche.bench.h2load.v3", "ID": runID, "Profile": *profile, "Recorded": time.Now().UTC(),
 		"Revision": command("git", "rev-parse", "HEAD"), "StellioRevision": stellio,
 		"H2load": version, "Go": runtime.Version(), "Kernel": command("uname", "-srmo"),
 		"ClientCPU": json.RawMessage(command("lscpu", "-J")), "TicksPerSecond": number(command("getconf", "CLK_TCK")),

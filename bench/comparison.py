@@ -7,7 +7,9 @@ from cluster import check_workers
 
 PORTS = {"Weiche": 30081, "Traefik": 30082, "Envoy": 30084, "NGINX": 30085}
 GATEWAYS = list(PORTS)
-SCHEMA = "weiche.bench.h2load.v2"
+SCHEMA = "weiche.bench.h2load.v3"
+GROUP = "X25519MLKEM768"
+CIPHER = "TLS_AES_128_GCM_SHA256"
 UPSTREAMS = ("h1", "h2")
 
 
@@ -44,7 +46,8 @@ def audit(plan, config):
         protocol = {"http/1.1": "--h1", "h2": "--alpn-list=h2"}[s["ALPN"]]
         if t["ID"] != i or t["Command"] != [
             "h2load", "-t", "1", "-c", str(s["Clients"]), "-m", str(s["Streams"]),
-            "-n", str(s["Requests"]), protocol, f'--connect-to=127.0.0.1:{PORTS[t["Gateway"]]}',
+            "-n", str(s["Requests"]), protocol, f"--groups={GROUP}", f"--tls13-ciphers={CIPHER}",
+            f'--connect-to=127.0.0.1:{PORTS[t["Gateway"]]}',
             "-d", "post.txt", f"--log-file={stem}.tsv", f"https://bench.example.test/{upstream}/echo/{stem}",
         ]:
             raise ValueError(f"command and workload differ for {stem}")

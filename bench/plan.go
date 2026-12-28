@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"fmt"
 	"strconv"
 
@@ -10,6 +11,10 @@ import (
 const (
 	protocolMatrix = "protocol-matrix"
 	streamLimits   = "http2-stream-limits"
+	// Offer a single hybrid group so different server preferences cannot
+	// change the key exchange or induce a retry for a different share.
+	benchmarkGroup  = tls.X25519MLKEM768
+	benchmarkCipher = "TLS_AES_128_GCM_SHA256"
 )
 
 type scenario struct {
@@ -58,7 +63,8 @@ func (t trial) command() []string {
 	}
 	return []string{"h2load", "-t", "1", "-c", strconv.Itoa(s.Clients),
 		"-m", strconv.Itoa(s.Streams), "-n", strconv.Itoa(s.Requests),
-		protocol, "--connect-to=" + targets[t.Gateway], "-d", "post.txt",
+		protocol, "--groups=" + benchmarkGroup.String(), "--tls13-ciphers=" + benchmarkCipher,
+		"--connect-to=" + targets[t.Gateway], "-d", "post.txt",
 		"--log-file=" + t.id() + ".tsv", "https://" + payload.Host + t.path()}
 }
 

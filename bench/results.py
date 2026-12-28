@@ -12,7 +12,7 @@ from replay import replay
 COLUMNS = """
 run_id recorded_at profile weiche_revision stellio_revision h2load
 nginx_worker_connections nginx_upstream_keepalive
-trial block gateway gateway_image scenario client_alpn upstream clients streams
+trial block gateway gateway_image scenario client_alpn preflight_group upstream clients streams
 verified valid passed paired issues
 requested started unstarted done recorded http200 other_http_statuses stream_errors
 succeeded failed errored timeout origin_attempts body_bytes

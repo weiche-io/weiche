@@ -3,6 +3,8 @@
 from collections import Counter
 import re
 
+from comparison import CIPHER
+
 
 def requests(path, issues):
     """Use the documented first three TSV fields. Later releases can add columns."""
@@ -43,6 +45,8 @@ def output(path, scenario, payload, result, issues):
     lines = text.splitlines()
     if "TLS Protocol: TLSv1.3" not in lines or f'Application protocol: {scenario["ALPN"]}' not in lines:
         issues.add("unexpected or missing TLS / ALPN")
+    if f"Cipher: {CIPHER}" not in lines:
+        issues.add("unexpected or missing TLS cipher")
     stats = re.search(r"^requests: (\d+) total, (\d+) started, (\d+) done, (\d+) succeeded, "
                       r"(\d+) failed, (\d+) errored, (\d+) timeout", text, re.M)
     speed = re.search(r"^finished in [^,]+, (\d+(?:\.\d+)?) req/s,", text, re.M)
