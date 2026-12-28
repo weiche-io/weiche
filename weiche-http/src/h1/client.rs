@@ -94,13 +94,13 @@ impl Socket {
 
         if body.is_end_stream() {
             // even an empty chunked message needs its terminating chunk.
-            self.writer.write_body(plan.encoder, body).await?;
+            self.writer.write_body(plan.encoder, body, None).await?;
             return self.response(&method, plan.keep_alive).await;
         }
         let mut receive = pin!(self.response(&method, plan.keep_alive));
         let writer = self.writer.clone();
         let mut send =
-            Box::pin(async move { writer.write_body(plan.encoder, body).await });
+            Box::pin(async move { writer.write_body(plan.encoder, body, None).await });
         let (mut reply, mut pending) = tokio::select! {
             biased;
             reply = &mut receive => (reply?, Some(send)),

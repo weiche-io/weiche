@@ -249,6 +249,47 @@ fn http1_sends_ready_data_with_the_head_and_reuses_the_socket() {
 }
 
 #[test]
+fn http1_response_gathers_ready_data_but_never_waits_to_send_the_head() {
+    run(async {
+        let listener = listen();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket =
+            weiche_http::h1::Socket::new(Io::plain(stream), Default::default());
+        for ready in [true, false] {
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let (info, _) = socket.request().await.unwrap().unwrap();
+            let (source, pending) = pending_upload().await;
+            let body = if ready {
+                RequestBody::from(Bytes::from_static(b"data"))
+            } else {
+                pending.into_body()
+            };
+            let response = http::Response::new(body);
+            let mut send = std::pin::pin!(socket.respond(&info, response, false));
+            // the first submission must contain the head in both cases.
+            assert!(futures::poll!(&mut send).is_pending());
+            let head = read_head(&peer).await;
+            assert!(head.contains("content-length: 4\r\n"));
+            let mut data = [0; 4];
+            if ready {
+                // a separate body submission would stall without another poll.
+                peer.read_exact(&mut data).await.unwrap();
+                assert!(send.await.unwrap());
+            } else {
+                // the response source cannot proceed until the head is delivered.
+                source.write_all(b"data").await.unwrap();
+                assert!(send.await.unwrap());
+                peer.read_exact(&mut data).await.unwrap();
+            }
+            assert_eq!(&data, b"data");
+        }
+    });
+}
+
+#[test]
 fn http1_reuses_the_socket_when_reply_and_final_write_are_ready_together() {
     run(async {
         let listener = listen();

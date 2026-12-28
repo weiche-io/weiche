@@ -9,6 +9,7 @@ use super::{
 use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
 pub(crate) use client::{Reply, Upload};
+use futures::FutureExt;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, header};
 use http_body::Body;
 use http_body_util::BodyExt;
@@ -210,8 +211,7 @@ impl Socket {
             None,
             &mut buf,
         )?;
-        self.writer.write_bytes(buf.freeze()).await?;
-        self.writer.write_body(plan.encoder, body).await?;
+        self.writer.write_body(plan.encoder, body, Some(buf.freeze())).await?;
         Ok(plan.keep_alive)
     }
 
@@ -231,17 +231,34 @@ impl Output {
         &self,
         mut encoder: BodyEncoder,
         mut body: B,
+        response_head: Option<Bytes>,
     ) -> anyhow::Result<()>
     where
         B: Body<Data = Bytes> + Unpin,
         B::Error: Into<anyhow::Error>,
     {
         if !encoder.sends_body() {
+            if let Some(head) = response_head {
+                self.write_bytes(head).await?;
+            }
             return Ok(());
         }
         let mut batch = Batch::default();
+        if let Some(head) = response_head {
+            batch.parts().push(head);
+        }
         while !body.is_end_stream() {
-            let Some(frame) = body.frame().await else { break };
+            // gather ready DATA with the response head. a streaming peer may
+            // need the head before it can make the first body frame available.
+            let next = if batch.is_empty() {
+                body.frame().await
+            } else if let Some(frame) = body.frame().now_or_never() {
+                frame
+            } else {
+                self.write_batch(&mut batch).await?;
+                body.frame().await
+            };
+            let Some(frame) = next else { break };
             match frame.map_err(Into::into)?.into_data() {
                 Ok(data) => encoder.data(data, batch.parts())?,
                 Err(frame) => {
