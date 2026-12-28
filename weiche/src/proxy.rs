@@ -27,7 +27,7 @@ pub use watch::ready;
 pub struct Placement {
     /// full mask inherited by the process, also used by the snapshot subscription.
     allowed: Affinity,
-    /// logical CPUs available to the data plane in ascending order.
+    /// allowed CPUs in worker assignment order, spreading across cores first.
     worker_cpus: Vec<usize>,
     /// logical CPU shared by logging and metrics.
     background: usize,
@@ -37,16 +37,21 @@ impl Placement {
     /// capture the deployment's existing affinity and cpuset restrictions.
     pub fn detect(workers: NonZeroUsize) -> anyhow::Result<Self> {
         let allowed = Affinity::current().context("read proxy CPU affinity")?;
-        let mut cpus: Vec<_> = allowed.cpus().collect();
-        let background = cpus[cpus.len() - 1];
-        // reserve a CPU only when every worker can still have its own CPU.
-        if cpus.len() > workers.get() {
-            cpus.pop();
-        }
-        Ok(Self { allowed, worker_cpus: cpus, background })
+        let mut worker_cpus = allowed.worker_order();
+        // reserving the highest CPU up front could take the only allowed
+        // thread on a core. share a CPU only when all of them have workers.
+        let background = worker_cpus
+            .iter()
+            .skip(workers.get())
+            .max()
+            .or_else(|| worker_cpus.iter().max())
+            .copied()
+            .expect("nonempty CPU affinity mask");
+        worker_cpus.truncate(workers.get());
+        Ok(Self { allowed, worker_cpus, background })
     }
 
-    /// use the last allowed CPU for logs and metrics.
+    /// use the highest spare CPU for logs and metrics when one is available.
     pub fn background_cpu(&self) -> usize {
         self.background
     }

@@ -1,6 +1,6 @@
 //! read and set Linux thread affinity within the process's initial CPU mask.
 use anyhow::Context;
-use std::io;
+use std::{collections::HashSet, fs, io};
 
 /// kernel affinity bitmap, stored in native words for the libc affinity calls.
 #[derive(Clone)]
@@ -36,9 +36,27 @@ impl Affinity {
     }
 
     /// enumerate actual logical CPU IDs in ascending order, including sparse masks.
-    pub fn cpus(&self) -> impl Iterator<Item = usize> + '_ {
+    fn cpus(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.0.len() * WORD_BITS)
             .filter(|&cpu| self.0[cpu / WORD_BITS] & (1 << (cpu % WORD_BITS)) != 0)
+    }
+
+    /// use one allowed thread per physical core before its SMT siblings.
+    pub fn worker_order(&self) -> Vec<usize> {
+        let mut cores = HashSet::new();
+        let (mut first, siblings): (Vec<_>, Vec<_>) = self.cpus().partition(|cpu| {
+            // Linux reports the same list for all threads on one core. use it
+            // only as an identity: some listed CPUs may be outside our cpuset.
+            let path =
+                format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list");
+            match fs::read_to_string(path) {
+                Ok(group) => cores.insert(group),
+                // preserve CPU order when the container hides the topology.
+                Err(_) => true,
+            }
+        });
+        first.extend(siblings);
+        first
     }
 
     /// apply the mask to the calling thread only.
