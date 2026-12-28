@@ -44,10 +44,14 @@ impl TlsIo {
         let result: io::Result<()> = async {
             session.conn.process_new_packets().map_err(tls_error)?;
             while session.conn.is_handshaking() {
-                poll_fn(|cx| session.poll_output(cx, false)).await?;
-                if !poll_fn(|cx| session.poll_packet(&mut input, cx)).await?
-                    && session.conn.is_handshaking()
-                {
+                // submit the receive with this flight. process the peer's
+                // records only after the preceding flight has been flushed.
+                futures::future::try_join(
+                    poll_fn(|cx| session.poll_output(cx, false)),
+                    poll_fn(|cx| input.poll_input(cx)),
+                )
+                .await?;
+                if !session.process_packet(&mut input)? && session.conn.is_handshaking() {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
             }
@@ -68,15 +72,10 @@ impl TlsIo {
 
 impl Session {
     /// feed one record fragment to rustls, reporting EOF or close_notify to the handshake.
-    fn poll_packet(
-        &mut self,
-        input: &mut Input,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<bool>> {
-        ready!(input.poll_input(cx))?;
+    fn process_packet(&mut self, input: &mut Input) -> io::Result<bool> {
         let n = self.conn.read_tls(&mut input.records)?;
         let state = self.conn.process_new_packets().map_err(tls_error)?;
-        Poll::Ready(Ok(n != 0 && !state.peer_has_closed()))
+        Ok(n != 0 && !state.peer_has_closed())
     }
 
     /// drive pending writes from either half without making reads wait on backpressure.
@@ -143,7 +142,9 @@ impl Session {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
-            if let Err(error) = ready!(self.poll_packet(input, cx)) {
+            if let Err(error) =
+                ready!(input.poll_input(cx)).and_then(|()| self.process_packet(input))
+            {
                 input.error = Some(Arc::new(error));
             }
         }

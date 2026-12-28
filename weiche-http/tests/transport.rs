@@ -3,9 +3,11 @@ use asyncband::shutdown;
 use bytes::Bytes;
 use http::{Request, StatusCode, Version, header};
 use http_body_util::BodyExt;
+use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
 use std::{
     io,
     net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use stellio::{
@@ -15,7 +17,8 @@ use stellio::{
 };
 use weiche_http::{
     Client, Deadlines, Dispatch, Exchange, Origin, PoolConfig, Protocol, RequestBody,
-    Server, Service, Timeouts, Upgrade, io::Io,
+    Server, Service, Timeouts, Trace, Upgrade,
+    io::{AcceptedTls, Io, TlsIo},
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -117,6 +120,74 @@ async fn echo(client: &Client<()>, protocol: Protocol, bytes: Bytes) {
     let exchange = result.unwrap();
     assert_eq!(exchange.status(), StatusCode::OK);
     assert_eq!(collect(exchange).await, bytes);
+}
+
+#[test]
+fn tls_handshake_preserves_the_first_request_and_allows_reuse() {
+    run(async {
+        // trust only this loopback peer, using the same TLS provider on both ends.
+        let identity =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+        let mut roots = RootCertStore::empty();
+        roots.add(identity.cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![identity.cert.into()], key.into())
+            .unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = server.alpn_protocols.clone();
+        let config = Arc::new(config);
+        let listener = listen();
+        let addr = listener.local_addr().unwrap();
+        let client = client();
+        client.reconcile(&[()].into(), |_| {
+            let config = config.clone();
+            Origin::new(addr, Protocol::Http1, move || {
+                let config = config.clone();
+                async move {
+                    let socket = TcpStream::connect(addr).await?;
+                    let name = "localhost".try_into().unwrap();
+                    Ok(Io::tls(TlsIo::connect(socket, name, config).await?))
+                }
+            })
+        });
+        let serve = async {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let hello = AcceptedTls::accept(socket, Trace::default()).await.unwrap();
+            let stream = hello.into_stream(Arc::new(server)).await.unwrap();
+            // the HTTP codec must agree with the protocol negotiated on this socket.
+            assert_eq!(stream.negotiated_alpn(), Some(b"http/1.1".as_slice()));
+            let (_stop, guard) = shutdown::new();
+            let guard = guard.into_watch();
+            let server = Server::new(64, 16384, 2, LIMIT, LIMIT, LIMIT);
+            server
+                .serve_http1(
+                    Io::tls(stream),
+                    &Echo(None),
+                    peer,
+                    &guard,
+                    Instant::now() + LIMIT,
+                )
+                .await
+                .unwrap();
+        };
+        tokio::select! {
+            _ = serve => panic!("unexpected close"),
+            _ = async {
+                echo(&client, Protocol::Http1, Bytes::from_static(b"!")).await;
+                echo(&client, Protocol::Http1, Bytes::from(vec![7; 32768])).await;
+            } => {}
+        }
+    });
 }
 
 #[test]
