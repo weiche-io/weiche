@@ -205,6 +205,38 @@
     the Service.]
 })
 
+#html.section(aria-labelledby: "benchmarks", {
+  html.small[Benchmarks]
+  html.h2(id: "benchmarks")[HTTP/2 throughput and latency]
+  html.p[Each proxy had two CPUs and 1 GiB of memory. We ran `h2load` with 32
+    HTTP/2 connections. The horizontal axis shows the maximum number of requests
+    in flight per connection.]
+  for (src, alt) in (
+    (
+      "benchmark-throughput.svg",
+      "At 16 streams per connection, Weiche handled 101,900 requests per second with HTTP/1.1 upstreams and 96,000 with h2c.",
+    ),
+    (
+      "benchmark-p99.svg",
+      "At 16 streams per connection, Weiche's P99 latency was 7.8 ms with HTTP/1.1 upstreams and 8.8 ms with h2c.",
+    ),
+  ) {
+    html.figure(html.a(href: src, html.img(
+      src: src,
+      alt: alt,
+      width: 1120,
+      height: 560,
+      loading: "lazy",
+      decoding: "async",
+    )))
+  }
+  html.p[Points show medians across groups where all four gateways passed every
+    trial. Error bars span the 16th to 84th percentiles. P99 latency excludes
+    the TLS handshake. #link(
+      site.repository + "/blob/0.6.2/bench/method.md",
+    )[Benchmark method]]
+})
+
 #html.section(aria-labelledby: "operate", {
   html.small[Operations]
   html.h2(id: "operate")[Run Weiche on your cluster]

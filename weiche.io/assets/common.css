@@ -424,6 +424,11 @@ figure svg {
 
 .home figure { margin: 2.75rem 0 0; }
 
+.home figure img {
+  display: block;
+  min-width: 42rem;
+}
+
 .home ul {
   list-style: none;
   padding: 0;
